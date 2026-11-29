@@ -373,6 +373,60 @@ bool GetNotificationAreaRect(HWND hMMTaskbarWnd, RECT* rcResult) {
     return true;
 }
 
+enum class MultiTrayHitTestResult {
+    unavailable,
+    outside,
+    tray,
+    volumeIcon,
+};
+
+UINT g_multiTrayHitTestMsg =
+    RegisterWindowMessage(L"Windhawk.TaskbarMultiTray.HitTest.v1");
+
+// Asks the Taskbar multi-tray mod what's at a screen point of the tray it shows
+// on a secondary taskbar.
+MultiTrayHitTestResult MultiTrayHitTest(HWND hMMTaskbarWnd, POINT pt) {
+    if (hMMTaskbarWnd == g_hTaskbarWnd || !g_multiTrayHitTestMsg) {
+        return MultiTrayHitTestResult::unavailable;
+    }
+
+    RECT rcTaskbar;
+    if (!GetWindowRect(hMMTaskbarWnd, &rcTaskbar)) {
+        return MultiTrayHitTestResult::unavailable;
+    }
+
+    if (!PtInRect(&rcTaskbar, pt)) {
+        return MultiTrayHitTestResult::outside;
+    }
+
+    DWORD_PTR result;
+    if (!SendMessageTimeout(hMMTaskbarWnd, g_multiTrayHitTestMsg, (WPARAM)pt.x,
+                            (LPARAM)pt.y, SMTO_ABORTIFHUNG | SMTO_BLOCK, 25,
+                            &result) ||
+        result > (DWORD_PTR)MultiTrayHitTestResult::volumeIcon) {
+        return MultiTrayHitTestResult::unavailable;
+    }
+
+    return (MultiTrayHitTestResult)result;
+}
+
+bool IsPointInsideNotificationArea(HWND hMMTaskbarWnd, POINT pt) {
+    switch (MultiTrayHitTest(hMMTaskbarWnd, pt)) {
+        case MultiTrayHitTestResult::unavailable:
+            break;
+
+        case MultiTrayHitTestResult::outside:
+            return false;
+
+        case MultiTrayHitTestResult::tray:
+        case MultiTrayHitTestResult::volumeIcon:
+            return true;
+    }
+
+    RECT rc;
+    return GetNotificationAreaRect(hMMTaskbarWnd, &rc) && PtInRect(&rc, pt);
+}
+
 bool IsPointInsideTaskbarScrollArea(HWND hMMTaskbarWnd, POINT pt) {
     switch (g_settings.scrollArea) {
         case ScrollArea::taskbar: {
@@ -380,17 +434,13 @@ bool IsPointInsideTaskbarScrollArea(HWND hMMTaskbarWnd, POINT pt) {
             return GetWindowRect(hMMTaskbarWnd, &rc) && PtInRect(&rc, pt);
         }
 
-        case ScrollArea::notificationArea: {
-            RECT rc;
-            return GetNotificationAreaRect(hMMTaskbarWnd, &rc) &&
-                   PtInRect(&rc, pt);
-        }
+        case ScrollArea::notificationArea:
+            return IsPointInsideNotificationArea(hMMTaskbarWnd, pt);
 
         case ScrollArea::taskbarWithoutNotificationArea: {
             RECT rc;
             return GetWindowRect(hMMTaskbarWnd, &rc) && PtInRect(&rc, pt) &&
-                   (!GetNotificationAreaRect(hMMTaskbarWnd, &rc) ||
-                    !PtInRect(&rc, pt));
+                   !IsPointInsideNotificationArea(hMMTaskbarWnd, pt);
         }
 
         case ScrollArea::none:
