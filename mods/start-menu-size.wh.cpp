@@ -483,13 +483,15 @@ void ApplyStyleRedesignedStartMenu(FrameworkElement content) {
             }
 
             // The requested width is the overall visible width. MainMenu is
-            // nested inside frameRoot > AnimationRoot, so subtract any
-            // padding/margin between them to get the correct inner width.
+            // nested inside frameRoot > AnimationRoot, so subtract the padding
+            // between them to get the correct inner width. AnimationRoot is
+            // measured rather than MainMenu because it also holds the
+            // companion pane (e.g. Phone Link) next to MainMenu.
             double frameRootActualWidth = frameRoot.ActualWidth();
-            double mainMenuActualWidth = mainMenu.ActualWidth();
+            double animationRootActualWidth = animationRoot.ActualWidth();
             double padding = 0;
-            if (frameRootActualWidth > 0 && mainMenuActualWidth > 0) {
-                padding = frameRootActualWidth - mainMenuActualWidth;
+            if (frameRootActualWidth > 0 && animationRootActualWidth > 0) {
+                padding = frameRootActualWidth - animationRootActualWidth;
             }
 
             double width =
