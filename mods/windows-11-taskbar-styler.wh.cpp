@@ -21962,10 +21962,63 @@ void ReleaseUnadvisedVisualTreeWatcher(
     }
 }
 
+using VisualTreeHelper_GetChildrenCount_t =
+    HRESULT(STDMETHODCALLTYPE*)(void* pThis, void* reference, INT32* result);
+VisualTreeHelper_GetChildrenCount_t VisualTreeHelper_GetChildrenCount_Original;
+HRESULT STDMETHODCALLTYPE
+VisualTreeHelper_GetChildrenCount_Hook(void* pThis,
+                                       void* reference,
+                                       INT32* result) {
+    // SystemTray.dll looks up template parts of the tray buttons without a
+    // null check. If a style collapsed them before their templates were
+    // applied, the failure escapes a dispatcher callback and crashes explorer.
+    if (!reference && result) {
+        HMODULE callerModule;
+        if (GetModuleHandleEx(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                  GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                              static_cast<PCWSTR>(__builtin_return_address(0)),
+                              &callerModule) &&
+            callerModule == GetModuleHandle(L"SystemTray.dll")) {
+            Wh_Log(L"Null reference from SystemTray.dll, returning 0");
+            *result = 0;
+            return S_OK;
+        }
+    }
+
+    return VisualTreeHelper_GetChildrenCount_Original(pThis, reference,
+                                                      result);
+}
+
+void HookVisualTreeHelperGetChildrenCount() {
+    static std::atomic<bool> hooked;
+    if (hooked.exchange(true)) {
+        return;
+    }
+
+    try {
+        auto statics = winrt::get_activation_factory<
+            Media::VisualTreeHelper, Media::IVisualTreeHelperStatics>();
+        // After IInspectable: FindElementsInHostCoordinates (2),
+        // FindAllElementsInHostCoordinates (2), GetChild, GetChildrenCount.
+        auto vtable = *static_cast<void***>(winrt::get_abi(statics));
+        if (WindhawkUtils::SetFunctionHook(
+                reinterpret_cast<VisualTreeHelper_GetChildrenCount_t>(
+                    vtable[11]),
+                VisualTreeHelper_GetChildrenCount_Hook,
+                &VisualTreeHelper_GetChildrenCount_Original)) {
+            Wh_ApplyHookOperations();
+        }
+    } catch (winrt::hresult_error const& ex) {
+        Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+    }
+}
+
 void InitializeForCurrentThread() {
     if (g_initializedForThread) {
         return;
     }
+
+    HookVisualTreeHelperGetChildrenCount();
 
     EnsureTaskbarSurfaceSubclasses();
 
