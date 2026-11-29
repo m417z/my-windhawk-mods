@@ -946,6 +946,15 @@ void ApplyBatteryIconGrayscaleStyle(FrameworkElement batteryIconContent) {
     });
 }
 
+// A hidden icon has a local IsEnabled value of false. The effective value isn't
+// used, since it's also false if a parent control is disabled.
+bool IsControlCenterIconHidden(Controls::Control systemTrayIconElement) {
+    auto isEnabled = systemTrayIconElement
+                         .ReadLocalValue(Controls::Control::IsEnabledProperty())
+                         .try_as<bool>();
+    return isEnabled && !*isEnabled;
+}
+
 void SetItemContainerMargin(FrameworkElement container,
                             double before,
                             double after,
@@ -992,7 +1001,7 @@ bool UpdateControlCenterButtonStackPanel(FrameworkElement stackPanel) {
             return false;
         }
 
-        if (!systemTrayIconElement.IsEnabled()) {
+        if (IsControlCenterIconHidden(systemTrayIconElement)) {
             hiddenRun++;
             return false;
         }
@@ -1026,7 +1035,7 @@ void UpdateControlCenterButtonPanel(FrameworkElement panel) {
                     FindChildByName(container, L"SystemTrayIcon")
                         .try_as<Controls::Control>();
                 return systemTrayIconElement &&
-                       !systemTrayIconElement.IsEnabled();
+                       IsControlCenterIconHidden(systemTrayIconElement);
             });
         if (!visibleCount) {
             return;
@@ -1126,7 +1135,11 @@ void ApplyControlCenterButtonIconStyle(FrameworkElement systemTrayIconElement) {
         systemTrayTextIconContent.Visibility(hide ? Visibility::Collapsed
                                                   : Visibility::Visible);
         if (auto control = systemTrayIconElement.try_as<Controls::Control>()) {
-            control.IsEnabled(!hide);
+            if (hide) {
+                control.IsEnabled(false);
+            } else {
+                control.ClearValue(Controls::Control::IsEnabledProperty());
+            }
         } else {
             Wh_Log(L"Failed");
         }
