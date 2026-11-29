@@ -290,15 +290,22 @@ FrameworkElement FindTaskbarFrameRepeater(FrameworkElement xamlRootContent) {
     return nullptr;
 }
 
-// On newer builds, the system tray is hosted in an item of the taskbar frame
-// repeater.
-bool IsSystemTrayItem(FrameworkElement item) {
+// The content of an item which hosts a component of another module, such as the
+// system tray or the search box.
+FrameworkElement GetExtensionElementContent(FrameworkElement item) {
     if (winrt::get_class_name(item) != L"Taskbar.TaskbarExtensionElement") {
-        return false;
+        return nullptr;
     }
 
     auto contentControl = item.try_as<Controls::ContentControl>();
-    auto content = contentControl ? contentControl.Content() : nullptr;
+    return contentControl ? contentControl.Content().try_as<FrameworkElement>()
+                          : nullptr;
+}
+
+// On newer builds, the system tray is hosted in an item of the taskbar frame
+// repeater.
+bool IsSystemTrayItem(FrameworkElement item) {
+    auto content = GetExtensionElementContent(item);
     return content &&
            winrt::get_class_name(content) == L"SystemTray.SystemTrayFrame";
 }
@@ -314,13 +321,33 @@ double GetSystemTrayItemLength(FrameworkElement systemTrayItem, bool vertical) {
     return vertical ? size.Height : size.Width;
 }
 
+// The widgets button shows a card which is taller than a row, so it spans all
+// rows. It's the last item before the system tray, and the part of each row
+// that it occupies is kept clear of other items.
+bool IsWidgetItem(FrameworkElement item) {
+    return winrt::get_class_name(item) == L"Taskbar.AugmentedEntryPointButton";
+}
+
+double GetWidgetItemLength(FrameworkElement taskbarFrameRepeater,
+                           bool vertical) {
+    auto widgetItem = EnumChildElements(taskbarFrameRepeater, IsWidgetItem);
+    if (!widgetItem) {
+        return 0;
+    }
+
+    auto size = widgetItem.DesiredSize();
+    return vertical ? size.Height : size.Width;
+}
+
 // The length a single row of items can span, i.e. the taskbar frame length
-// without the part which is occupied by the system tray.
+// without the part at its end which is occupied by the system tray and the
+// widgets button.
 bool GetLengthWithoutExtent(FrameworkElement xamlRootContent,
                             bool vertical,
                             double* result) {
     auto taskbarFrameElement = FindTaskbarFrame(xamlRootContent);
-    if (!taskbarFrameElement) {
+    auto taskbarFrameRepeater = FindTaskbarFrameRepeater(xamlRootContent);
+    if (!taskbarFrameElement || !taskbarFrameRepeater) {
         return false;
     }
 
@@ -329,16 +356,15 @@ bool GetLengthWithoutExtent(FrameworkElement xamlRootContent,
             xamlRootContent, L"SystemTray.SystemTrayFrame")) {
         extent = GetElementLength(systemTrayFrame, vertical);
     } else {
-        auto taskbarFrameRepeater = FindTaskbarFrameRepeater(xamlRootContent);
-        auto systemTrayItem = taskbarFrameRepeater
-                                  ? FindSystemTrayItem(taskbarFrameRepeater)
-                                  : nullptr;
+        auto systemTrayItem = FindSystemTrayItem(taskbarFrameRepeater);
         if (!systemTrayItem) {
             return false;
         }
 
         extent = GetSystemTrayItemLength(systemTrayItem, vertical);
     }
+
+    extent += GetWidgetItemLength(taskbarFrameRepeater, vertical);
 
     *result = GetTaskbarFrameLength(taskbarFrameElement, vertical) - extent;
     return true;
@@ -410,6 +436,106 @@ void ClearItemContentWidthLimits(FrameworkElement taskbarFrameRepeater) {
     });
 }
 
+// The root panel of the search box, unless search is shown as an icon.
+Controls::Grid FindSearchBoxRootPanel(FrameworkElement item) {
+    auto content = GetExtensionElementContent(item);
+    if (!content || winrt::get_class_name(content) !=
+                        L"SearchUx.SearchUI.SearchButtonControl") {
+        return nullptr;
+    }
+
+    FrameworkElement child = content;
+    if ((child = FindChildByClassName(child, L"Windows.UI.Xaml.Controls.Grid")) &&
+        (child = FindChildByClassName(child,
+                                      L"SearchUx.SearchUI.SearchBoxButton")) &&
+        (child = FindChildByName(child, L"SearchBoxButtonRootPanel"))) {
+        return child.try_as<Controls::Grid>();
+    }
+
+    return nullptr;
+}
+
+// The search box pads its content vertically for the stock taskbar height,
+// which doesn't always fit in a row. A search box that doesn't fit is shrunk:
+// the vertical padding is dropped and the content is limited to the row
+// thickness. The padding of the search box is kept to restore it.
+struct ShrunkSearchBox {
+    winrt::weak_ref<Controls::Grid> rootPanel;
+    Thickness padding;
+};
+std::unordered_map<void*, ShrunkSearchBox> g_shrunkSearchBoxes;
+
+void RestoreSearchBox(Controls::Grid rootPanel, Thickness searchBoxPadding) {
+    auto padding = rootPanel.Padding();
+    padding.Top = searchBoxPadding.Top;
+    padding.Bottom = searchBoxPadding.Bottom;
+    rootPanel.Padding(padding);
+    rootPanel.ClearValue(FrameworkElement::MaxHeightProperty());
+}
+
+void RestoreSearchBoxes() {
+    for (const auto& [rootPanelAbi, searchBox] : g_shrunkSearchBoxes) {
+        if (auto rootPanel = searchBox.rootPanel.get()) {
+            RestoreSearchBox(rootPanel, searchBox.padding);
+        }
+    }
+
+    g_shrunkSearchBoxes.clear();
+}
+
+void FitSearchBoxToRow(Controls::Grid rootPanel,
+                       double itemHeight,
+                       double rowThickness) {
+    void* rootPanelAbi = winrt::get_abi(rootPanel);
+    auto it = g_shrunkSearchBoxes.find(rootPanelAbi);
+    bool shrunk = it != g_shrunkSearchBoxes.end();
+
+    auto padding = rootPanel.Padding();
+
+    // The search box applies its padding again on some changes, such as of the
+    // taskbar height.
+    if (shrunk && (padding.Top != 0 || padding.Bottom != 0)) {
+        it->second.padding = padding;
+    }
+
+    auto searchBoxPadding = shrunk ? it->second.padding : padding;
+    double searchBoxHeight = itemHeight - padding.Top - padding.Bottom +
+                             searchBoxPadding.Top + searchBoxPadding.Bottom;
+
+    // While shrunk, the height is capped at the row thickness, so a capped
+    // height means that the content alone fills the row. The margin of error
+    // covers layout rounding.
+    bool shrink = searchBoxHeight > rowThickness ||
+                  (shrunk && itemHeight + 1 > rowThickness);
+
+    if (!shrink) {
+        if (shrunk) {
+            RestoreSearchBox(rootPanel, searchBoxPadding);
+            g_shrunkSearchBoxes.erase(it);
+        }
+
+        return;
+    }
+
+    if (!shrunk) {
+        g_shrunkSearchBoxes[rootPanelAbi] = {winrt::make_weak(rootPanel),
+                                             padding};
+    }
+
+    auto margin = rootPanel.Margin();
+    double maxHeight =
+        std::max(rowThickness - margin.Top - margin.Bottom, 0.0);
+    if (rootPanel.MaxHeight() != maxHeight) {
+        rootPanel.MaxHeight(maxHeight);
+    }
+
+    if (padding.Top != 0 || padding.Bottom != 0) {
+        padding.Top = 0;
+        padding.Bottom = 0;
+        rootPanel.Padding(padding);
+    }
+}
+
 TaskbarState* GetTaskbarState(XamlRoot xamlRoot) {
     void* xamlRootAbi = winrt::get_abi(xamlRoot);
 
@@ -444,6 +570,8 @@ TaskbarState* GetTaskbarState(XamlRoot xamlRoot) {
 
             ClearItemContentWidthLimits(repeater);
         }
+
+        RestoreSearchBoxes();
     }
 
     // Update size in case it was just created as an empty vector or in case the
@@ -864,6 +992,10 @@ void ApplySettingsFromTaskbarThread() {
             return TRUE;
         },
         0);
+
+    if (g_unloading) {
+        RestoreSearchBoxes();
+    }
 
     // Touch a registry value to trigger a watcher for the settings.
     constexpr WCHAR kTempValueName[] = L"_temp_windhawk_" WH_MOD_ID;
@@ -1345,9 +1477,11 @@ HRESULT WINAPI IUIElement_Arrange_Hook(void* pThis,
     }
 
     bool isSystemTrayItem = IsSystemTrayItem(element);
+    bool isWidgetItem = !isSystemTrayItem && IsWidgetItem(element);
 
     int rows = static_cast<int>(taskbarState->rowOffsetAdjustment.size());
-    if (vertical && rows > 1 && layoutThickness > 0 && !isSystemTrayItem) {
+    if (vertical && rows > 1 && layoutThickness > 0 && !isSystemTrayItem &&
+        !isWidgetItem) {
         LimitItemContentWidth(element, layoutThickness / rows);
     }
 
@@ -1363,6 +1497,14 @@ HRESULT WINAPI IUIElement_Arrange_Hook(void* pThis,
         // pass are up to date.
         UpdateTaskbarFrameRepeaterMargin(taskbarFrameRepeater, taskbarState,
                                          lengthWithoutExtent);
+    } else if (isWidgetItem) {
+        displayedRect = SwapAxesIfVertical(rect, vertical);
+        displayedRect.X = lengthWithoutExtent;
+
+        // The margin depends on the widgets button length, which changes with
+        // its content.
+        UpdateTaskbarFrameRepeaterMargin(taskbarFrameRepeater, taskbarState,
+                                         lengthWithoutExtent);
     } else {
         displayedRect = MoveToDisplayedRow(
             SwapAxesIfVertical(rect, vertical), taskbarState,
@@ -1371,6 +1513,14 @@ HRESULT WINAPI IUIElement_Arrange_Hook(void* pThis,
         if (displayedRect.X + displayedRect.Width > lengthWithoutExtent) {
             UpdateTaskbarFrameRepeaterMargin(taskbarFrameRepeater, taskbarState,
                                              lengthWithoutExtent);
+        }
+
+        if (!vertical) {
+            if (auto searchBoxRootPanel = FindSearchBoxRootPanel(element)) {
+                FitSearchBoxToRow(searchBoxRootPanel,
+                                  element.DesiredSize().Height,
+                                  displayedRect.Height);
+            }
         }
     }
 
@@ -1429,6 +1579,9 @@ HRESULT WINAPI TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride_Hook(
 
     std::erase_if(g_arrangedItems,
                   [](const auto& item) { return !item.second.element.get(); });
+    std::erase_if(g_shrunkSearchBoxes, [](const auto& searchBox) {
+        return !searchBox.second.rootPanel.get();
+    });
 
     HRESULT ret = TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride_Original(
         pThis, context, size, resultSize);
@@ -1669,6 +1822,8 @@ void WINAPI TaskbarFrame_SystemTrayExtent_Hook(void* pThis, double value) {
     if (auto systemTrayItem = FindSystemTrayItem(taskbarFrameRepeater)) {
         extent = GetSystemTrayItemLength(systemTrayItem, vertical);
     }
+
+    extent += GetWidgetItemLength(taskbarFrameRepeater, vertical);
 
     double lengthWithoutExtent =
         GetTaskbarFrameLength(taskbarFrameElement, vertical) - extent;
