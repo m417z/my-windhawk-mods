@@ -12957,7 +12957,11 @@ XamlIslandViewAdapter_get_DesiredSizeInPhysicalPixels_Hook(void* pThis,
     return ret;
 }
 
-bool HookWindowsUIFileExplorerSymbols() {
+using DllGetClassObject_t = HRESULT(STDAPICALLTYPE*)(REFCLSID rclsid,
+                                                     REFIID riid,
+                                                     LPVOID* ppv);
+
+bool HookWindowsUIFileExplorer() {
     HMODULE module = LoadLibraryEx(L"Windows.UI.FileExplorer.dll", nullptr,
                                    LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!module) {
@@ -12965,19 +12969,53 @@ bool HookWindowsUIFileExplorerSymbols() {
         return false;
     }
 
-    // Windows.UI.FileExplorer.dll
-    WindhawkUtils::SYMBOL_HOOK hooks[] = {
-        {
-            {LR"(public: virtual long __cdecl XamlIslandViewAdapter::get_DesiredSizeInPhysicalPixels(struct tagSIZE *))"},
-            &XamlIslandViewAdapter_get_DesiredSizeInPhysicalPixels_Original,
-            XamlIslandViewAdapter_get_DesiredSizeInPhysicalPixels_Hook,
-        },
-    };
-
-    if (!HookSymbols(module, hooks, ARRAYSIZE(hooks))) {
-        Wh_Log(L"HookSymbols failed");
+    auto pDllGetClassObject =
+        (DllGetClassObject_t)GetProcAddress(module, "DllGetClassObject");
+    if (!pDllGetClassObject) {
+        Wh_Log(L"Couldn't find DllGetClassObject");
         return false;
     }
+
+    constexpr CLSID CLSID_XamlIslandViewAdapter = {
+        0x6480100b,
+        0x5a83,
+        0x4d1e,
+        {0x9f, 0x69, 0x8a, 0xe5, 0xa8, 0x8e, 0x9a, 0x33}};
+    constexpr IID IID_IXamlIslandViewAdapter = {
+        0xdeb24d3d,
+        0xd444,
+        0x4552,
+        {0x8e, 0x25, 0xa8, 0x57, 0x27, 0xe9, 0x1d, 0x84}};
+    // After IUnknown, Create, Destroy, get_Bounds, get_IsFocused and
+    // put_IsFocused.
+    constexpr size_t kGetDesiredSizeInPhysicalPixelsIndex = 8;
+
+    winrt::com_ptr<IClassFactory> classFactory;
+    HRESULT hr = pDllGetClassObject(CLSID_XamlIslandViewAdapter,
+                                    IID_PPV_ARGS(classFactory.put()));
+    if (FAILED(hr)) {
+        Wh_Log(L"DllGetClassObject failed: %08X", hr);
+        return false;
+    }
+
+    // Only the vtable is needed. The XAML island isn't created until
+    // IXamlIslandViewAdapter::Create is called.
+    winrt::com_ptr<IUnknown> adapter;
+    hr = classFactory->CreateInstance(nullptr, IID_IXamlIslandViewAdapter,
+                                      adapter.put_void());
+    if (FAILED(hr)) {
+        Wh_Log(L"CreateInstance failed: %08X", hr);
+        return false;
+    }
+
+    void** vtable = *(void***)adapter.get();
+    auto pGetDesiredSizeInPhysicalPixels =
+        (XamlIslandViewAdapter_get_DesiredSizeInPhysicalPixels_t)
+            vtable[kGetDesiredSizeInPhysicalPixelsIndex];
+    WindhawkUtils::SetFunctionHook(
+        pGetDesiredSizeInPhysicalPixels,
+        XamlIslandViewAdapter_get_DesiredSizeInPhysicalPixels_Hook,
+        &XamlIslandViewAdapter_get_DesiredSizeInPhysicalPixels_Original);
 
     return true;
 }
@@ -13273,7 +13311,7 @@ BOOL Wh_ModInit() {
     // Hook immediately if DLL is already loaded.
     HookInitializeXamlDiagnosticsExIfNeeded();
 
-    HookWindowsUIFileExplorerSymbols();
+    HookWindowsUIFileExplorer();
 
     StartStatsTimer();
 
