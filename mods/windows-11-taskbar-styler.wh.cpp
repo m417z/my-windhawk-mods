@@ -11636,6 +11636,9 @@ void QueueDiagnosticsRelease(InstanceHandle handle);
 
 void HandleClickThroughIslandRoot(
     winrt::Windows::Foundation::IInspectable const& inspectable);
+void TrackIslandRootWindow(
+    InstanceHandle handle,
+    winrt::Windows::Foundation::IInspectable const& inspectable);
 
 HMODULE GetCurrentModuleHandle() {
     HMODULE module;
@@ -11919,6 +11922,7 @@ HRESULT VisualTreeWatcher::OnVisualTreeChange(ParentChildRelation relation, Visu
             {
                 Wh_Log(L"Skipping non-FrameworkElement");
                 HandleClickThroughIslandRoot(inspectable);
+                TrackIslandRootWindow(element.Handle, inspectable);
             }
         }
         else if (mutationType == Remove)
@@ -20461,6 +20465,18 @@ bool ElementHasState(ElementId elementId) {
     return false;
 }
 
+// An element's diagnostics object belongs to its parent's, so releasing an
+// ancestor drops it too, and with it the removal report an element with state
+// waits for. Taking it again gives the element an object of its own.
+void RetakeDiagnosticsReferencesWithState(
+    VisualTreeWatcher& visualTreeWatcher) {
+    for (const auto& [elementId, elementCustomizationState] :
+         g_elementsCustomizationState) {
+        visualTreeWatcher.TakeDiagnosticsReference(
+            elementCustomizationState.element);
+    }
+}
+
 void FlushDiagnosticsReleases() {
     auto pending = std::move(g_pendingDiagnosticsRelease);
     g_pendingDiagnosticsRelease.clear();
@@ -20488,15 +20504,8 @@ void FlushDiagnosticsReleases() {
         released = true;
     }
 
-    // An element's diagnostics object belongs to its parent's, so releasing an
-    // ancestor drops it too, and with it the removal report an element with
-    // state waits for. Taking it again gives the element an object of its own.
     if (released) {
-        for (const auto& [elementId, elementCustomizationState] :
-             g_elementsCustomizationState) {
-            visualTreeWatcher->TakeDiagnosticsReference(
-                elementCustomizationState.element);
-        }
+        RetakeDiagnosticsReferencesWithState(*visualTreeWatcher);
     }
 
     // Here rather than anywhere else on the report path: the releases above are
@@ -20591,6 +20600,80 @@ void StopDiagnosticsReleases() {
     g_diagnosticsReleaseDrainTimerTickRevoker.revoke();
     g_diagnosticsReleaseDrainTimer = nullptr;
     g_diagnosticsReleaseDrainQueued = false;
+}
+
+// The island window of each root reported on this thread. A tree which is
+// discarded whole, Task View's for example, is closed by the final release of
+// its root, so holding the root keeps the island open after its window is
+// destroyed. XAML goes on laying out that island against the dead window, and
+// fails the process when DirectManipulation rejects the window. The drain can
+// be put off for as long as reports keep coming, so the root is released when
+// its window is destroyed instead.
+thread_local std::unordered_map<HWND, InstanceHandle> g_islandRootWindows;
+
+// Runs from the window's destruction, unlike the drain: XAML's next tick, which
+// would lay out the island, waits on the same dispatcher and can come first.
+// The root is dropped last, so that the island, if nothing else holds it,
+// closes only once the elements with state in it have objects of their own to
+// report their removal.
+void ReleaseIslandRoot(InstanceHandle handle) {
+    auto visualTreeWatcher = GetVisualTreeWatcher();
+    if (!visualTreeWatcher) {
+        return;
+    }
+
+    wf::IInspectable root{nullptr};
+    if (auto it = g_elementIds.find(handle); it != g_elementIds.end()) {
+        root = std::move(it->second.element);
+    }
+
+    visualTreeWatcher->ReleaseDiagnosticsReference(handle);
+    RetakeDiagnosticsReferencesWithState(*visualTreeWatcher);
+}
+
+LRESULT CALLBACK IslandRootWindowSubclassProc(HWND hWnd,
+                                              UINT uMsg,
+                                              WPARAM wParam,
+                                              LPARAM lParam,
+                                              DWORD_PTR) {
+    if (uMsg != WM_NCDESTROY) {
+        return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+    }
+
+    // XAML's own handling first, before the release below can close the island
+    // under it.
+    LRESULT result = DefSubclassProc(hWnd, uMsg, wParam, lParam);
+
+    if (auto node = g_islandRootWindows.extract(hWnd)) {
+        ReleaseIslandRoot(node.mapped());
+    }
+
+    return result;
+}
+
+void TrackIslandRootWindow(InstanceHandle handle,
+                           wf::IInspectable const& inspectable) {
+    auto native = inspectable.try_as<IDesktopWindowXamlSourceNative>();
+    if (!native) {
+        return;
+    }
+
+    HWND hWnd = nullptr;
+    if (FAILED(native->get_WindowHandle(&hWnd)) || !hWnd) {
+        Wh_Log(L"No window for island root %llu", handle);
+        return;
+    }
+
+    if (auto it = g_islandRootWindows.find(hWnd);
+        it != g_islandRootWindows.end()) {
+        it->second = handle;
+        return;
+    }
+
+    if (WindhawkUtils::SetWindowSubclassFromAnyThread(
+            hWnd, IslandRootWindowSubclassProc, 0)) {
+        g_islandRootWindows[hWnd] = handle;
+    }
 }
 
 void CleanupCustomizations(ElementId elementId) {
@@ -21723,6 +21806,12 @@ void UninitializeForCurrentThread() {
             hWnd, TaskbarSurfaceSubclassProc);
     }
     ResetThreadLocal(g_taskbarSurfaceSubclassedWindows);
+
+    for (const auto& [hWnd, handle] : g_islandRootWindows) {
+        WindhawkUtils::RemoveWindowSubclassFromAnyThread(
+            hWnd, IslandRootWindowSubclassProc);
+    }
+    ResetThreadLocal(g_islandRootWindows);
 
     // Restore taskbars clipped for click-through, then drop tracking (revokers
     // auto-unhook LayoutUpdated).
