@@ -4857,6 +4857,7 @@ using namespace std::string_view_literals;
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Data.h>
 #include <winrt/Windows.UI.Xaml.Hosting.h>
+#include <winrt/Windows.UI.Xaml.Interop.h>
 #include <winrt/Windows.UI.Xaml.Markup.h>
 #include <winrt/Windows.UI.Xaml.Media.Animation.h>
 #include <winrt/Windows.UI.Xaml.Media.Imaging.h>
@@ -5772,8 +5773,56 @@ winrt::Windows::Foundation::IInspectable ReadLocalValueWithWorkaround(
     return value;
 }
 
+// UIElement.Translation isn't a dependency property, which is what a rule's
+// property is resolved to and keyed by. Translation rules are keyed by a
+// stand-in attached property instead, which is never set on an element:
+// SetOrClearValue and ReadOriginalValue use the element's Translation in its
+// place. A change the app makes to Translation isn't noticed, since it has no
+// change notification.
+constexpr std::wstring_view kTranslationPropertyName = L"Translation";
+
+// The stand-in's ABI pointer once registered. Its reference is never released:
+// XAML keeps a registered property for the lifetime of the process, and a
+// static's destructor would release it on unload, off the UI thread.
+std::atomic<void*> g_translationProperty;
+
+// Registers the stand-in on first use, which a Translation rule makes. Null if
+// registering failed.
+DependencyProperty TranslationProperty() {
+    static void* const abi = []() -> void* {
+        try {
+            void* registered =
+                winrt::detach_abi(DependencyProperty::RegisterAttached(
+                    L"WindhawkStylerTranslation",
+                    winrt::xaml_typename<
+                        winrt::Windows::Foundation::IInspectable>(),
+                    winrt::xaml_typename<UIElement>(),
+                    PropertyMetadata(nullptr)));
+            g_translationProperty = registered;
+            return registered;
+        } catch (winrt::hresult_error const& ex) {
+            Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+            return nullptr;
+        }
+    }();
+
+    DependencyProperty property{nullptr};
+    winrt::copy_from_abi(property, abi);
+    return property;
+}
+
+bool IsTranslationProperty(DependencyProperty const& property) {
+    return property && winrt::get_abi(property) == g_translationProperty.load();
+}
+
 OriginalValue ReadOriginalValue(DependencyObject elementDo,
                                 DependencyProperty property) {
+    if (IsTranslationProperty(property)) {
+        auto element = elementDo.try_as<UIElement>();
+        return {element ? winrt::box_value(element.Translation())
+                        : DependencyProperty::UnsetValue()};
+    }
+
     bool bound = false;
     OriginalValue original{
         ReadLocalValueWithWorkaround(elementDo, property, &bound)};
@@ -8451,6 +8500,26 @@ winrt::Windows::Foundation::IInspectable SetOrClearValue(
         return nullptr;
     }
 
+    if (IsTranslationProperty(property)) {
+        if (auto uiElement = elementDo.try_as<UIElement>()) {
+            try {
+                // A clear puts back the default, as there's no local value.
+                auto translation =
+                    value == DependencyProperty::UnsetValue()
+                        ? winrt::Windows::Foundation::Numerics::float3{}
+                        : winrt::unbox_value<
+                              winrt::Windows::Foundation::Numerics::float3>(
+                              value);
+                Wh_Log(L"Setting translation %f,%f,%f", translation.x,
+                       translation.y, translation.z);
+                uiElement.Translation(translation);
+            } catch (winrt::hresult_error const& ex) {
+                Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+            }
+        }
+        return value;
+    }
+
     if (value == DependencyProperty::UnsetValue()) {
         Wh_Log(L"Clearing property value");
         try {
@@ -8637,6 +8706,26 @@ float ParseFloatInvariant(std::wstring_view sv) {
         throw std::runtime_error("Invalid float value");
     }
     return result;
+}
+
+// Parses a Translation value such as `0,0,32`. An empty value in the XAML
+// syntax clears it, as with other properties.
+winrt::Windows::Foundation::IInspectable ParseTranslationValue(
+    std::wstring_view value,
+    bool isXamlValue) {
+    value = TrimStringView(value);
+    if (isXamlValue && value.empty()) {
+        return DependencyProperty::UnsetValue();
+    }
+
+    auto parts = SplitStringView(value, L",");
+    if (parts.size() != 3) {
+        throw std::runtime_error("Translation: Expected three values");
+    }
+
+    return winrt::box_value(winrt::Windows::Foundation::Numerics::float3{
+        ParseFloatInvariant(parts[0]), ParseFloatInvariant(parts[1]),
+        ParseFloatInvariant(parts[2])});
 }
 
 std::optional<PropertyOverrideValue> ParseNonXamlPropertyOverrideValue(
@@ -9037,8 +9126,33 @@ const ResolvedRules& GetResolvedPropertyOverrides(
     try {
         const auto& unresolved =
             std::get<UnresolvedRules>(*propertyOverridesMaybeUnresolved);
-        const auto& valueRules = unresolved.valueRules;
         const auto& captureRules = unresolved.captureRules;
+
+        // Translation rules don't go through XAML, and are added to the result
+        // once the other rules have resolved.
+        std::vector<ValueRule> valueRules;
+        std::unordered_map<std::wstring, PropertyOverrideValue>
+            translationValues;
+        bool hasDynamicTranslation = false;
+        for (const auto& rule : unresolved.valueRules) {
+            if (rule.propertyName != kTranslationPropertyName) {
+                valueRules.push_back(rule);
+                continue;
+            }
+
+            if (!TranslationProperty()) {
+                throw std::runtime_error("Translation: Not available");
+            }
+
+            if (rule.isDynamic()) {
+                translationValues[rule.visualState] = DynamicStyleTemplate{
+                    rule.propertyName, rule.value, rule.isXamlValue};
+                hasDynamicTranslation = true;
+            } else {
+                translationValues[rule.visualState] =
+                    ParseTranslationValue(rule.value, rule.isXamlValue);
+            }
+        }
 
         if (!valueRules.empty() || !captureRules.empty()) {
             // Build a single XAML <Style> with one <Setter> per rule. Setters
@@ -9130,6 +9244,12 @@ const ResolvedRules& GetResolvedPropertyOverrides(
                                           valueRules, valueRuleSetterXamls);
         }
 
+        if (!translationValues.empty()) {
+            resolved.propertyOverrides[TranslationProperty()] =
+                std::move(translationValues);
+            resolved.hasDynamicValues |= hasDynamicTranslation;
+        }
+
         Wh_Log(L"%.*s: %zu override styles, %zu captures",
                static_cast<int>(type.length()), type.data(),
                resolved.propertyOverrides.size(), resolved.captures.size());
@@ -9154,6 +9274,16 @@ std::optional<PropertyOverrideValue> ResolveExpandedSinglePropertyValue(
     std::wstring_view propertyName,
     std::wstring_view expandedValue,
     bool isXamlValue) {
+    if (propertyName == kTranslationPropertyName) {
+        try {
+            return PropertyOverrideValue{
+                ParseTranslationValue(expandedValue, isXamlValue)};
+        } catch (std::exception const& ex) {
+            Wh_Log(L"Error: %S", ex.what());
+            return std::nullopt;
+        }
+    }
+
     if (isXamlValue) {
         if (auto blur = ParseNonXamlPropertyOverrideValue(expandedValue)) {
             return *blur;
@@ -10518,7 +10648,8 @@ bool SameLocalValue(winrt::Windows::Foundation::IInspectable const& a,
             Thickness, CornerRadius, GridLength,
             winrt::Windows::Foundation::Point, winrt::Windows::Foundation::Size,
             winrt::Windows::Foundation::Rect, winrt::Windows::UI::Color,
-            winrt::Windows::UI::Text::FontWeight>(a, b)) {
+            winrt::Windows::UI::Text::FontWeight,
+            winrt::Windows::Foundation::Numerics::float3>(a, b)) {
         return *same;
     }
 
@@ -12473,6 +12604,29 @@ StyleConstants LoadStyleConstants(
     return result;
 }
 
+// Properties of XAML elements which a setter crashes for, when parsed or when
+// its value is set, as they aren't dependency properties. A rule's value is
+// supported only for Translation, see kTranslationPropertyName.
+bool IsNonDependencyProperty(std::wstring_view name) {
+    static constexpr std::wstring_view kNames[] = {
+        L"CenterPoint",
+        L"OpacityTransition",
+        L"Rotation",
+        L"RotationAxis",
+        L"Scale",
+        L"TransformMatrix",
+        L"Translation",
+        L"TranslationTransition",
+    };
+
+    // With the owner type, as in `UIElement.Rotation`.
+    if (auto pos = name.rfind(L'.'); pos != name.npos) {
+        name = name.substr(pos + 1);
+    }
+
+    return std::ranges::find(kNames, name) != std::end(kNames);
+}
+
 ElementMatcher ElementMatcherFromString(std::wstring_view str) {
     ElementMatcher result;
     PropertyValuesUnresolved propertyValuesUnresolved;
@@ -12551,6 +12705,11 @@ ElementMatcher ElementMatcherFromString(std::wstring_view str) {
                         "Bad target syntax, empty property name");
                 }
 
+                if (IsNonDependencyProperty(ruleKey)) {
+                    throw std::runtime_error(
+                        "Bad target syntax, unsupported property");
+                }
+
                 propertyValuesUnresolved.push_back(
                     {std::wstring(ruleKey), std::wstring(ruleVal)});
                 break;
@@ -12604,6 +12763,11 @@ std::variant<ValueRule, CaptureRule> ParseRule(std::wstring_view str) {
             throw std::runtime_error("Bad style syntax, empty name");
         }
 
+        if (IsNonDependencyProperty(trimmedPropertyName)) {
+            throw std::runtime_error(
+                "Bad style syntax, unsupported property for a capture rule");
+        }
+
         auto trimmedVarName = TrimStringView(value);
         if (trimmedVarName.empty()) {
             throw std::runtime_error(
@@ -12635,6 +12799,11 @@ std::variant<ValueRule, CaptureRule> ParseRule(std::wstring_view str) {
     result.propertyName = TrimStringView(name);
     if (result.propertyName.empty()) {
         throw std::runtime_error("Bad style syntax, empty name");
+    }
+
+    if (result.propertyName != kTranslationPropertyName &&
+        IsNonDependencyProperty(result.propertyName)) {
+        throw std::runtime_error("Bad style syntax, unsupported property");
     }
 
     return result;
