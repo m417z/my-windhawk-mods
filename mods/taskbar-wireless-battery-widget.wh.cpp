@@ -25,12 +25,14 @@
 /*
 # Taskbar Wireless Battery Widget
 
-![Screenshot](https://i.imgur.com/Q1EWb9n.png)
+![Screenshot](https://i.imgur.com/SrJusD8.png)
 
 Display battery levels for supported wireless mice, keyboards, headsets and
 controllers in the Windows 11 taskbar, or as one system tray icon per device.
-Click the battery area to refresh or show/hide individual devices. Hover for
-details, including the estimated time remaining.
+Hover for details, including the estimated time remaining. In the taskbar, click
+the battery levels to open a panel with the details of all devices, and
+right-click them to refresh or show/hide individual devices. Click a tray icon
+for the same menu.
 Configure the display mode, refresh interval, low-battery threshold, font size and
 device spacing in Windhawk. Windhawk manages startup and enabling/disabling the mod.
 
@@ -163,8 +165,8 @@ AirPods protocol reference: [SpriteOvO/AirPodsDesktop](https://github.com/Sprite
 - timeRemaining: true
   $name: Show the estimated time remaining
   $description: >-
-    In tooltips and the menu, based on how fast the battery level changed
-    while the device was in use.
+    In tooltips, the devices panel and the menu, based on how fast the battery
+    level changed while the device was in use.
 - enableAirPods: false
   $name: Receive nearby AirPods battery broadcasts
   $description: >-
@@ -451,13 +453,14 @@ void PollXInput(PollContext& ctx);
 // The taskbar widget, "[icon] 30%  [icon] 93%", is part of Explorer's taskbar XAML, while the devices
 // are polled in the dedicated Windhawk process, so that a stuck device query never blocks Explorer.
 // The polling process sends the widget's content with WM_COPYDATA to a message-only window, which
-// Explorer creates while the widget is attached. Explorer posts clicks on the widget back to the
-// polling process's window, and asks it for the content when it creates the receiver.
+// Explorer creates while the widget is attached. Explorer shows the devices panel on a click, posts
+// right-clicks back to the polling process's window for its menu, and asks it for the content when it
+// creates the receiver.
 namespace WidgetIpc {
 constexpr const wchar_t* kToolWindowClass = L"TaskbarWirelessBatteryWnd";
 constexpr const wchar_t* kReceiverClass = L"TaskbarWirelessBatteryXaml";
 constexpr ULONG_PTR kCopyDataId = 0x57424D31;  // "WBM1"
-constexpr UINT kClickMessage = WM_APP + 3;
+constexpr UINT kMenuMessage = WM_APP + 3;
 constexpr UINT kResendMessage = WM_APP + 4;
 
 enum ItemFlags : UINT32 { kCharging = 1, kDim = 2, kLow = 4, kBluetooth = 8 };
@@ -467,7 +470,10 @@ struct Item {
     INT32 percent;          // -1 = unknown
     UINT32 flags;           // ItemFlags; kBluetooth picks the Bluetooth icon for an unknown device type
     wchar_t text[24];       // shown instead of the percentage when set (coarse levels like "Low")
-    wchar_t tooltip[256];
+    wchar_t name[128];
+    wchar_t status[128];    // e.g. "85%, charging, full in about 40 min"
+    wchar_t details[128];   // optional, e.g. per-component levels
+    wchar_t via[32];        // connection, e.g. "Bluetooth"
 };
 
 // Sent without the unused items.
@@ -9816,7 +9822,7 @@ namespace {
 
 constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT WM_RESULTS = WM_APP + 2;
-constexpr UINT WM_WIDGET_CLICK = WidgetIpc::kClickMessage;
+constexpr UINT WM_WIDGET_MENU = WidgetIpc::kMenuMessage;
 constexpr UINT_PTR TIMER_DEBOUNCE = 1;
 constexpr UINT_PTR TIMER_FALLBACK = 2;
 constexpr ULONGLONG WIDGET_GRACE_MS = 10000;
@@ -10288,7 +10294,10 @@ void UpdateWidget() {
             bool low = !e->st.charging && it.percent >= 0 && it.percent <= ModConfig::warning.load();
             it.flags = (e->st.charging ? kCharging : 0) | (e->st.percent < 0 ? kDim : 0) | (low ? kLow : 0) |
                        (e->st.via == L"Bluetooth" ? kBluetooth : 0);
-            CopyTip(it.tooltip, ARRAYSIZE(it.tooltip), e->st.name + L": " + StatusText(*e));
+            CopyTip(it.name, ARRAYSIZE(it.name), e->st.name);
+            CopyTip(it.status, ARRAYSIZE(it.status), StatusText(*e, false));
+            CopyTip(it.details, ARRAYSIZE(it.details), e->st.detailText);
+            CopyTip(it.via, ARRAYSIZE(it.via), e->st.via);
         }
     }
     COPYDATASTRUCT cds{ kCopyDataId, (DWORD)(offsetof(Payload, items) + payload->count * sizeof(Item)), payload.get() };
@@ -10468,7 +10477,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 case NIN_KEYSELECT: ShowMenu(); break;
             }
             return 0;
-        case WM_WIDGET_CLICK:
+        case WM_WIDGET_MENU:
             ShowMenu();
             return 0;
         case WidgetIpc::kResendMessage:
@@ -10539,7 +10548,7 @@ int Run(HINSTANCE inst) {
     g_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, kAppName, WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
     if (!g_hwnd) { closeMutexes(); return 1; }
     // Explorer posts these, also when Windhawk runs elevated.
-    for (UINT msg : { WM_WIDGET_CLICK, WidgetIpc::kResendMessage, g_taskbarCreatedMsg })
+    for (UINT msg : { WM_WIDGET_MENU, WidgetIpc::kResendMessage, g_taskbarCreatedMsg })
         if (msg) ChangeWindowMessageFilterEx(g_hwnd, msg, MSGFLT_ALLOW, nullptr);
     ModHost::window = g_hwnd;
     if (ModHost::stopRequested) PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
@@ -10682,6 +10691,14 @@ struct ItemView {
 [[clang::no_destroy]] StackPanel g_itemsPanel{ nullptr };
 [[clang::no_destroy]] std::optional<std::vector<ItemView>> g_views{ std::in_place };
 [[clang::no_destroy]] std::vector<std::pair<VisualStateGroup, winrt::event_token>> g_stateGroups;  // of g_tray
+// The devices panel, created on the first click.
+struct PanelView {
+    Flyout flyout{ nullptr };
+    StackPanel devices{ nullptr };
+    Button settings{ nullptr };
+    winrt::event_token settingsToken;
+};
+[[clang::no_destroy]] std::optional<PanelView> g_panel;
 bool g_stacked;  // each device's text below its icon, on a vertical taskbar without labels
 winrt::event_token g_clickToken, g_rightTappedToken, g_unloadedToken, g_themeToken;
 HWND g_receiver;
@@ -10692,6 +10709,7 @@ UINT_PTR RetryTimerId() { return (UINT_PTR)&g_retryMs; }  // distinct from Explo
 constexpr UINT_PTR kToolCheckTimer = 1;
 constexpr UINT kToolCheckMs = 30000;
 
+const wchar_t* const kIconFont = L"Segoe Fluent Icons, Segoe MDL2 Assets";
 const wchar_t* const kBolt = L"\uE945";            // LightningBolt
 const wchar_t* const kBatteryUnknown = L"\uE996";  // shown when there is nothing to display
 
@@ -10767,6 +10785,8 @@ FrameworkElement FindChildByName(DependencyObject parent, const wchar_t* name, i
 
 SolidColorBrush MakeBrush(BYTE a, BYTE r, BYTE g, BYTE b) { return SolidColorBrush(Color{ a, r, g, b }); }
 
+SolidColorBrush LowBatteryBrush(bool light) { return light ? MakeBrush(255, 196, 30, 40) : MakeBrush(255, 255, 90, 90); }
+
 // The default button style, with the transparent background and the subtle hover of the tray buttons.
 void ApplyButtonBrushes(bool light) {
     auto resources = g_button.Resources();
@@ -10801,7 +10821,7 @@ void LayoutItem(ItemView& v) {
 }
 
 ItemView CreateItemView() {
-    Media::FontFamily icons(L"Segoe Fluent Icons, Segoe MDL2 Assets");
+    Media::FontFamily icons(kIconFont);
     ItemView v;
     v.panel = StackPanel();
     v.panel.HorizontalAlignment(HorizontalAlignment::Center);
@@ -10827,18 +10847,132 @@ ItemView CreateItemView() {
     return v;
 }
 
+std::wstring Tooltip(const WidgetIpc::Item& it) {
+    std::wstring tip = std::wstring(it.name) + L": " + it.status;
+    if (it.details[0]) tip += std::wstring(L"\n") + it.details;
+    return tip;
+}
+
+TextBlock PanelText(const std::wstring& text, double size, double opacity) {
+    TextBlock block;
+    block.Text(text);
+    block.FontSize(size);
+    block.Opacity(opacity);
+    block.TextWrapping(TextWrapping::Wrap);
+    return block;
+}
+
+// A row per device: its icon, then its name, status, level, details and connection.
+void FillPanel() {
+    using namespace WidgetIpc;
+    auto rows = g_panel->devices.Children();
+    rows.Clear();
+    const Payload* p = g_payload.get();
+    if (!p || !p->count) {
+        rows.Append(PanelText(L"No readable battery devices found", 12, 0.85));
+        return;
+    }
+    bool light = g_button.ActualTheme() == ElementTheme::Light;
+    for (UINT32 i = 0; i < p->count; i++) {
+        const Item& it = p->items[i];
+        Grid row;
+        ColumnDefinition iconColumn;
+        iconColumn.Width({ 1, GridUnitType::Auto });
+        row.ColumnDefinitions().Append(iconColumn);
+        row.ColumnDefinitions().Append(ColumnDefinition());
+        if (it.flags & kDim) row.Opacity(0.6);
+        FontIcon icon;
+        icon.FontFamily(Media::FontFamily(kIconFont));
+        icon.Glyph(Glyph((DeviceKind)it.kind, it.flags & kBluetooth));
+        icon.FontSize(20);
+        icon.VerticalAlignment(VerticalAlignment::Top);
+        icon.Margin({ 0, 2, 12, 0 });
+        StackPanel details;
+        details.Spacing(2);
+        Grid::SetColumn(details, 1);
+        auto name = PanelText(it.name, 13, 1);
+        name.FontWeight({ 600 });  // SemiBold
+        details.Children().Append(name);
+        details.Children().Append(PanelText(it.status, 12, 0.85));
+        if (it.percent >= 0) {
+            ProgressBar bar;
+            bar.Maximum(100);
+            bar.Value(it.percent);
+            bar.Margin({ 0, 3, 0, 3 });
+            if (it.flags & kLow) bar.Foreground(LowBatteryBrush(light));
+            details.Children().Append(bar);
+        }
+        if (it.details[0]) details.Children().Append(PanelText(it.details, 11, 0.7));
+        if (it.via[0]) details.Children().Append(PanelText(it.via, 11, 0.7));
+        UIElement cells[] = { icon, details };
+        row.Children().ReplaceAll(cells);
+        rows.Append(row);
+    }
+}
+
+// Away from the screen edge that the taskbar is at.
+Primitives::FlyoutPlacementMode PanelPlacement() {
+    using Primitives::FlyoutPlacementMode;
+    HWND taskbar = g_taskbar;
+    RECT rc;
+    MONITORINFO mi{ sizeof(mi) };
+    if (!taskbar || !GetWindowRect(taskbar, &rc) ||
+        !GetMonitorInfoW(MonitorFromWindow(taskbar, MONITOR_DEFAULTTONEAREST), &mi))
+        return FlyoutPlacementMode::Top;
+    const RECT& m = mi.rcMonitor;
+    if (rc.right - rc.left < rc.bottom - rc.top)
+        return rc.left - m.left < m.right - rc.right ? FlyoutPlacementMode::Right : FlyoutPlacementMode::Left;
+    return rc.top - m.top < m.bottom - rc.bottom ? FlyoutPlacementMode::Bottom : FlyoutPlacementMode::Top;
+}
+
+PanelView CreatePanel() {
+    PanelView v;
+    v.devices = StackPanel();
+    v.devices.Spacing(12);
+    v.settings = Button();
+    v.settings.Content(winrt::box_value(L"Bluetooth & devices settings"));
+    v.settings.HorizontalAlignment(HorizontalAlignment::Stretch);
+    v.settingsToken = v.settings.Click([](auto&&, auto&&) {
+        g_panel->flyout.Hide();
+        ShellExecuteW(nullptr, nullptr, L"ms-settings:bluetooth", nullptr, nullptr, SW_SHOWNORMAL);
+    });
+    auto title = PanelText(L"Wireless devices", 15, 1);
+    title.FontWeight({ 600 });  // SemiBold
+    StackPanel root;
+    root.Spacing(12);
+    root.Width(320);  // the flyout's scroll viewer doesn't limit the width, which long text wraps at
+    UIElement children[] = { title, v.devices, v.settings };
+    root.Children().ReplaceAll(children);
+    v.flyout = Flyout();
+    v.flyout.Content(root);
+    v.flyout.ShouldConstrainToRootBounds(false);  // the taskbar's XAML is only as large as the taskbar
+    return v;
+}
+
+void ShowPanel() {
+    try {
+        if (!g_panel) g_panel = CreatePanel();
+        FillPanel();
+        g_panel->flyout.Placement(PanelPlacement());
+        g_panel->flyout.ShowAt(g_button);
+    } catch (...) {
+        Wh_Log(L"Showing the devices panel failed: %08X", (unsigned)winrt::to_hresult());
+    }
+}
+
 void Render() {
     if (!g_button) return;
     try {
         using namespace WidgetIpc;
         const Payload* p = g_payload.get();
         if (!p || !p->visible) {
+            if (g_panel) g_panel->flyout.Hide();
             g_button.Visibility(Visibility::Collapsed);
             return;
         }
         bool light = g_button.ActualTheme() == ElementTheme::Light;
         ApplyButtonBrushes(light);
-        auto red = light ? MakeBrush(255, 196, 30, 40) : MakeBrush(255, 255, 90, 90);
+        auto red = LowBatteryBrush(light);
         auto blue = light ? MakeBrush(255, 0, 120, 212) : MakeBrush(255, 96, 205, 255);
         size_t count = std::max<UINT32>(p->count, 1);  // without devices, a placeholder to click on
         while (g_views->size() < count) {
@@ -10872,12 +11006,14 @@ void Render() {
             v.bolt.Foreground(blue);
             v.bolt.Visibility(it.flags & kCharging ? Visibility::Visible : Visibility::Collapsed);
             v.panel.Opacity(it.flags & kDim ? 120.0 / 255 : 1.0);
-            v.tip.Content(winrt::box_value(winrt::hstring(it.tooltip)));
+            std::wstring tip = Tooltip(it);
+            v.tip.Content(winrt::box_value(winrt::hstring(tip)));
             if (!summary.empty()) summary += L"\n";
-            summary += it.tooltip;
+            summary += tip;
         }
         Automation::AutomationProperties::SetName(g_button, summary);
         g_button.Visibility(Visibility::Visible);
+        if (g_panel && g_panel->flyout.IsOpen()) FillPanel();
     } catch (...) {
         Wh_Log(L"Updating the taskbar widget failed: %08X", (unsigned)winrt::to_hresult());
     }
@@ -10890,9 +11026,14 @@ bool StorePayload(const COPYDATASTRUCT* cds) {
     auto p = std::make_unique<Payload>();
     memcpy(p.get(), cds->lpData, cds->cbData);
     if (p->count > ARRAYSIZE(p->items) || header + p->count * sizeof(WidgetIpc::Item) > cds->cbData) return false;
+    auto terminate = [](auto& text) { text[ARRAYSIZE(text) - 1] = 0; };
     for (UINT32 i = 0; i < p->count; i++) {
-        p->items[i].text[ARRAYSIZE(p->items[i].text) - 1] = 0;
-        p->items[i].tooltip[ARRAYSIZE(p->items[i].tooltip) - 1] = 0;
+        WidgetIpc::Item& it = p->items[i];
+        terminate(it.text);
+        terminate(it.name);
+        terminate(it.status);
+        terminate(it.details);
+        terminate(it.via);
     }
     g_payload = std::move(p);
     return true;
@@ -10927,7 +11068,7 @@ void NotifyTool() {
     DWORD pid = 0;
     if (!tool || !GetWindowThreadProcessId(tool, &pid)) return;
     AllowSetForegroundWindow(pid);
-    PostMessageW(tool, WidgetIpc::kClickMessage, 0, 0);
+    PostMessageW(tool, WidgetIpc::kMenuMessage, 0, 0);
 }
 
 bool IsCurrentState(const wchar_t* groupName, const wchar_t* stateName) {
@@ -10968,7 +11109,7 @@ Button CreateButton() {
     button.VerticalContentAlignment(VerticalAlignment::Center);
     g_itemsPanel = StackPanel();
     button.Content(g_itemsPanel);
-    g_clickToken = button.Click([](auto&&, auto&&) { NotifyTool(); });
+    g_clickToken = button.Click([](auto&&, auto&&) { ShowPanel(); });
     g_rightTappedToken = button.RightTapped([](auto&&, auto&& args) {
         args.Handled(true);  // instead of the taskbar's context menu
         NotifyTool();
@@ -10978,7 +11119,10 @@ Button CreateButton() {
         HWND taskbar = g_taskbar.load();
         if (taskbar && !g_unloading) PostMessageW(taskbar, g_taskbarMsg, kAttach, 0);
     });
-    g_themeToken = button.ActualThemeChanged([](auto&&, auto&&) { Render(); });
+    g_themeToken = button.ActualThemeChanged([](auto&&, auto&&) {
+        if (g_panel) g_panel->flyout.Hide();  // it takes the taskbar's theme when it opens
+        Render();
+    });
     return button;
 }
 
@@ -10989,6 +11133,10 @@ void Detach() {
     }
     if (g_button) {
         try {
+            if (g_panel) {
+                g_panel->settings.Click(g_panel->settingsToken);
+                g_panel->flyout.Hide();
+            }
             for (auto& [group, token] : g_stateGroups) group.CurrentStateChanged(token);
             g_button.Click(g_clickToken);
             g_button.RightTapped(g_rightTappedToken);
@@ -11009,6 +11157,7 @@ void Detach() {
         }
     }
     g_stateGroups.clear();
+    g_panel.reset();
     g_views.reset();
     g_itemsPanel = nullptr;
     g_button = nullptr;
