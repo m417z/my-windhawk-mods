@@ -45,7 +45,8 @@ the battery levels in the taskbar. The mod doesn't run together with the
 standalone BatteryHub app (formerly Wireless Battery) or its Chinese adaptation,
 so that the devices aren't queried twice. Exit the standalone app before
 enabling the mod. If the display does not start, exit that app and
-disable/re-enable the mod.
+disable/re-enable the mod. While the mod is enabled, the standalone app doesn't
+start.
 
 Two other mods cover parts of this one: [BT Battery
 Monitor](https://windhawk.net/mods/bt-battery-monitor) shows Bluetooth battery
@@ -190,6 +191,9 @@ AirPods protocol reference: [SpriteOvO/AirPodsDesktop](https://github.com/Sprite
     Battery queries are never sent to these devices. Each entry is a hex
     VID:PID pair, for example 28BD:0947 for a device with the hardware ID
     VID_28BD&PID_0947 (Device Manager, device properties, Details tab).
+    Devices read from Windows or Phone Link (standard Bluetooth battery
+    levels, Xbox controllers, phones) aren't affected; hide them in the menu
+    instead.
 */
 // ==/WindhawkModSettings==
 
@@ -509,6 +513,7 @@ void PollSwitchPro(PollContext& ctx);         // Switch Pro-compatible controlle
 void PollGameSir(PollContext& ctx);           // Nova Lite / Nova 2 / Nova 2 Lite / Nova Lite 2
 void PollMojhon(PollContext& ctx);            // MOJHON gamepads (E2B7:122C)
 void PollSonyPulse3d(PollContext& ctx);       // Sony PULSE 3D, Gold / Platinum Wireless (passive)
+void StopSonyPulse3d();                       // ends the PULSE 3D listeners (polling thread only)
 void PollPhoneLink(PollContext& ctx);         // phone battery from Microsoft Phone Link
 void PollAlienware(PollContext& ctx);         // Alienware AW920H headset
 void PollHidBatteryClass(PollContext& ctx);   // QCY H3 Pro (Windows HID battery class)
@@ -709,6 +714,7 @@ inline std::atomic<bool> taskbar{true}, hideSleeping{false}, timeRemaining{true}
 inline void* bleEvent = nullptr;
 inline std::mutex ignoredMutex;
 inline std::set<std::pair<USHORT, USHORT>> ignored;  // vendor and product ids, guarded by ignoredMutex
+inline bool ReadTaskbarMode() { return wcscmp(WindhawkUtils::StringSetting::make(L"displayMode"), L"tray") != 0; }
 inline void Load() {
     pollMs = std::clamp(Wh_GetIntSetting(L"pollSeconds"), 10, 600) * 1000;
     warning = std::clamp(Wh_GetIntSetting(L"warningPercent"), 0, 50);
@@ -717,8 +723,7 @@ inline void Load() {
     hideSleeping = !!Wh_GetIntSetting(L"hideSleeping");
     timeRemaining = !!Wh_GetIntSetting(L"timeRemaining");
     airpodsEnabled = !!Wh_GetIntSetting(L"enableAirPods");
-    auto mode = WindhawkUtils::StringSetting::make(L"displayMode");
-    taskbar = wcscmp(mode, L"tray") != 0;
+    taskbar = ReadTaskbarMode();
     std::set<std::pair<USHORT, USHORT>> devices;
     for (int i = 0;; i++) {
         auto entry = WindhawkUtils::StringSetting::make(L"ignoredDevices[%d]", i);
@@ -3973,8 +3978,9 @@ void PollCoolerMaster(PollContext& ctx) { wb_driver_coolermaster::PollCoolerMast
 
 namespace wb_driver_corsair {
 // Corsair wireless headsets, mice and keyboards (VID 1B1C).
-//  * Void / Void Pro / Void Elite / HS70 / HS80 family: output C9 64 -> [2] % (bit 7 = mic up), [4] status
-//    (0 offline, 1-2 ok, 4-5 charging). From github.com/Sapd/HeadsetControl.
+//  * Void / Void Pro / Void Elite / HS70 / HS80 family: output C9 64 -> input report 64: [2] % (bit 7 = mic up),
+//    [4] status (0 offline, 1-2 ok, 4-5 charging); the receiver has other input reports too (66 = firmware).
+//    From github.com/Sapd/HeadsetControl and Linux's hid-corsair-void.
 //  * "Bragi" devices (Virtuoso, Void V2, HS80 MAX, Slipstream mice/keyboards): wire bytes
 //    02 <target> 02 <property> = GET; reply [1] source, [2] 02, [3] status (0 ok), [4..7] value LE.
 //    Property 0F = battery (0..1000), 10 = charge state (1 charging, 3 full), 12 = product id (as in OpenRGB). Target 08 is the device
@@ -4020,10 +4026,10 @@ bool PollVoid(const HidColl& c, DeviceStatus& s) {
     std::vector<BYTE> r;
     if (!d.Write({ 0xC9, 0x64 })) return false;
     ULONGLONG end = GetTickCount64() + 1000;
-    while (true) {
+    for (;;) {
         int left = (int)((LONGLONG)end - (LONGLONG)GetTickCount64());
-        if (left <= 0 || d.Read(r, left) < 5) return false;
-        break;
+        if (left <= 0 || d.Read(r, left) < 0) return false;
+        if (r.size() >= 5 && r[0] == 0x64) break;
     }
     BYTE st = r[4];
     s.key = L"corsair:" + Hex4(c.pid);
@@ -5216,7 +5222,8 @@ void PollEweadnX23(PollContext& ctx) {
         int level = -1;
         int n;
         // Drain what queued since the last poll (the newest counts), then wait for one if nothing was there.
-        while ((n = d->Read(r, 30)) >= 0)
+        // Windows queues up to 32 reports; the cap keeps a device that never pauses from holding up the poll.
+        for (int reads = 0; reads < 64 && (n = d->Read(r, 30)) >= 0; reads++)
             if (r.size() >= 5 && r[0] == 0x04 && (r[1] | r[2] | r[3]) && r[4] <= 100) level = r[4];
         while (level < 0 && n != HidDev::kReadError) {
             int left = (int)((LONGLONG)end - (LONGLONG)GetTickCount64());
@@ -7268,7 +7275,7 @@ namespace wb_driver_logitech {
 
 namespace {
 
-constexpr BYTE kSwId = 0x0D;  // our software id; replies to other apps (G HUB, Options+) carry theirs
+constexpr BYTE kSwId = 0x0B;  // our software id; replies to other apps (G HUB uses 0xD) carry theirs
 
 // LIGHTSPEED dongles that speak only HID++ 2.0 and relay a single paired device: the dongle itself
 // answers the ping on index 0xFF (it has no battery feature) and the mouse is on index 1.
@@ -12186,8 +12193,9 @@ namespace wb_driver_sony_pulse3d {
 //
 // Windows drops input reports that arrive while no handle is open, so one small thread per dongle keeps
 // the collection open read-only and records each status; polls only read what it recorded. The thread
-// ends when the dongle is gone or no poll has seen it for two minutes. Nothing is ever sent; at start the
-// current input report B0 is asked for once over the control pipe (a read).
+// ends when the dongle is gone, when polling stops, or when no poll has seen it for two poll intervals (at
+// least two minutes). Nothing is ever sent; at start the current input report B0 is asked for once over
+// the control pipe (a read).
 
 namespace {
 
@@ -12215,6 +12223,8 @@ struct Slot {
 
 std::mutex g_mutex;
 Slot g_slots[kCount];
+// Polling thread only. Never destroyed: a std::thread still joinable at exit would terminate the process.
+[[clang::no_destroy]] std::thread g_listeners[kCount];
 
 void Remember(size_t i, const std::vector<BYTE>& r) {
     if (r.size() < 8 || r[0] != 0xB0) return;
@@ -12227,9 +12237,10 @@ void Remember(size_t i, const std::vector<BYTE>& r) {
 }
 
 bool Wanted(size_t i, unsigned generation) {
+    const ULONGLONG idleMs = std::max<ULONGLONG>(120000, 2ULL * ModConfig::pollMs.load());
     std::lock_guard<std::mutex> lock(g_mutex);
     const Slot& s = g_slots[i];
-    return s.generation == generation && !s.path.empty() && GetTickCount64() - s.seen < 120000;
+    return s.generation == generation && !s.path.empty() && GetTickCount64() - s.seen < idleMs;
 }
 
 void Listen(size_t i, unsigned generation, HidColl c) {
@@ -12267,8 +12278,10 @@ void EnsureListener(size_t i, const HidColl& c) {
         generation = ++s.generation;
         s.path = c.path;
     }
+    // A previous listener sees the new generation and ends within its 2 s read.
+    if (g_listeners[i].joinable()) g_listeners[i].join();
     try {
-        std::thread(Listen, i, generation, c).detach();
+        g_listeners[i] = std::thread(Listen, i, generation, c);
     } catch (...) {
         std::lock_guard<std::mutex> lock(g_mutex);
         if (g_slots[i].generation == generation) g_slots[i].path.clear();
@@ -12282,6 +12295,12 @@ void StopListener(size_t i, bool forget) {
 }
 
 }  // namespace
+
+void StopSonyPulse3d() {
+    for (size_t i = 0; i < kCount; i++) StopListener(i, false);
+    for (std::thread& t : g_listeners)
+        if (t.joinable()) t.join();
+}
 
 void PollSonyPulse3d(PollContext& ctx) {
     for (size_t i = 0; i < kCount; i++) {
@@ -12297,11 +12316,17 @@ void PollSonyPulse3d(PollContext& ctx) {
         }
         EnsureListener(i, *colls[0]);
         DeviceStatus s;
+        bool haveStatus;
         {
             std::lock_guard<std::mutex> lock(g_mutex);
+            haveStatus = g_slots[i].haveStatus;
             s.connected = g_slots[i].connected;
             s.percent = g_slots[i].level;
             s.charging = g_slots[i].charging;
+        }
+        if (!haveStatus) {  // not even known whether the headset is on
+            ctx.Claim(m.vid, m.pid);
+            continue;
         }
         s.key = m.key;
         s.name = m.name;
@@ -12315,6 +12340,7 @@ void PollSonyPulse3d(PollContext& ctx) {
 }
 
 void PollSonyPulse3d(PollContext& ctx) { wb_driver_sony_pulse3d::PollSonyPulse3d(ctx); }
+void StopSonyPulse3d() { wb_driver_sony_pulse3d::StopSonyPulse3d(); }
 namespace wb_driver_sprime {
 // Sprime PM1 wireless mouse (Nordic vendor id 1915), on its 2.4 GHz receiver or the USB cable.
 // Protocol from Sprime's web driver (sprime.pro): the same feature report 05, command 15 status
@@ -14177,6 +14203,7 @@ DWORD WINAPI Worker(LPVOID) {
         DWORD reason = WaitForMultipleObjects(3, hs, FALSE, now < nextPoll ? (DWORD)(nextPoll - now) : 0);
         if (reason == WAIT_OBJECT_0 || reason == WAIT_FAILED) {
             StopAirPods();
+            StopSonyPulse3d();
             // The cached WinRT factories are left to process exit: winrt::clear_factory_cache() crashes when
             // built without -mcx16 (https://github.com/llvm/llvm-project/pull/181356).
             if (SUCCEEDED(ro)) RoUninitialize();
@@ -14435,7 +14462,7 @@ struct ItemView {
 [[clang::no_destroy]] Button g_button{ nullptr };
 [[clang::no_destroy]] StackPanel g_itemsPanel{ nullptr };
 [[clang::no_destroy]] std::optional<std::vector<ItemView>> g_views{ std::in_place };
-[[clang::no_destroy]] std::vector<std::pair<VisualStateGroup, winrt::event_token>> g_stateGroups;  // of g_tray
+[[clang::no_destroy]] std::optional<std::vector<std::pair<VisualStateGroup, winrt::event_token>>> g_stateGroups;  // of g_tray
 // The devices panel, created on the first click.
 struct PanelView {
     Flyout flyout{ nullptr };
@@ -14844,7 +14871,8 @@ void NotifyTool() {
 }
 
 bool IsCurrentState(const wchar_t* groupName, const wchar_t* stateName) {
-    for (auto& [group, token] : g_stateGroups) {
+    if (!g_stateGroups) return false;
+    for (auto& [group, token] : *g_stateGroups) {
         if (group.Name() == groupName) {
             auto state = group.CurrentState();
             return state && state.Name() == stateName;
@@ -14909,7 +14937,8 @@ void Detach() {
                 g_panel->settings.Click(g_panel->settingsToken);
                 g_panel->flyout.Hide();
             }
-            for (auto& [group, token] : g_stateGroups) group.CurrentStateChanged(token);
+            if (g_stateGroups)
+                for (auto& [group, token] : *g_stateGroups) group.CurrentStateChanged(token);
             g_button.Click(g_clickToken);
             g_button.RightTapped(g_rightTappedToken);
             g_button.Unloaded(g_unloadedToken);
@@ -14928,7 +14957,7 @@ void Detach() {
             Wh_Log(L"Removing the taskbar widget failed: %08X", (unsigned)winrt::to_hresult());
         }
     }
-    g_stateGroups.clear();
+    g_stateGroups.reset();
     g_panel.reset();
     g_views.reset();
     g_itemsPanel = nullptr;
@@ -14961,6 +14990,7 @@ bool Attach(HWND taskbar) {
     g_tray = tray;
     g_button = CreateButton();
     g_views.emplace();
+    g_stateGroups.emplace();
     if (grid) {
         Grid::SetColumn(g_button, 0);
         tray.Children().Append(g_button);
@@ -14969,7 +14999,7 @@ bool Attach(HWND taskbar) {
     }
     for (auto group : VisualStateManager::GetVisualStateGroups(tray)) {
         if (group.Name() == L"OrientationStates" || group.Name() == L"LayoutStates")
-            g_stateGroups.emplace_back(group, group.CurrentStateChanged([](auto&&, auto&&) { ApplyLayout(); }));
+            g_stateGroups->emplace_back(group, group.CurrentStateChanged([](auto&&, auto&&) { ApplyLayout(); }));
     }
     ApplyLayout();
     g_receiver = CreateWindowExW(0, WidgetIpc::kReceiverClass, nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, g_module, nullptr);
@@ -15083,6 +15113,8 @@ bool IsExplorer() {
 }
 
 BOOL Init() {
+    // In tray mode, the tool process shows tray icons and Explorer is left alone.
+    if (!ModConfig::ReadTaskbarMode()) return FALSE;
     // Other Explorer processes, e.g. with folder windows in a separate process, have no taskbar.
     if (!FindTaskbarWnd(false) && FindTaskbarWnd(true)) return FALSE;
     g_taskbarDll = LoadLibraryExW(L"taskbar.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -15312,12 +15344,20 @@ void Wh_ModAfterInit() {
     CloseHandle(pi.hThread);
 }
 
-void Wh_ModSettingsChanged() {
-    if (g_isToolModProcessLauncher || g_isExplorer) {
-        return;
+BOOL Wh_ModSettingsChanged(BOOL* bReload) {
+    if (g_isExplorer) {
+        // Loaded only in taskbar mode. On a switch back to it, Windhawk loads the mod again, as it does for
+        // any mod that failed to init when its settings change.
+        *bReload = !ModConfig::ReadTaskbarMode();
+        return TRUE;
+    }
+
+    if (g_isToolModProcessLauncher) {
+        return TRUE;
     }
 
     WhTool_ModSettingsChanged();
+    return TRUE;
 }
 
 void Wh_ModUninit() {
