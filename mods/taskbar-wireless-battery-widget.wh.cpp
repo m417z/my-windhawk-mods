@@ -25,7 +25,7 @@
 /*
 # Taskbar Wireless Battery Widget
 
-![Screenshot](https://i.imgur.com/SrJusD8.png)
+![Screenshot](https://i.imgur.com/CM06OIH.png)
 
 Display battery levels for supported wireless mice, keyboards, headsets and
 controllers in the Windows 11 taskbar, or as one system tray icon per device.
@@ -14385,6 +14385,8 @@ namespace {
 
 using namespace winrt::Windows::UI::Xaml;
 using namespace winrt::Windows::UI::Xaml::Controls;
+using winrt::Windows::Foundation::Point;
+using winrt::Windows::Foundation::Rect;
 using winrt::Windows::UI::Color;
 using winrt::Windows::UI::Xaml::Media::SolidColorBrush;
 using winrt::Windows::UI::Xaml::Media::VisualTreeHelper;
@@ -14658,6 +14660,30 @@ Primitives::FlyoutPlacementMode PanelPlacement() {
     return rc.top - m.top < m.bottom - rc.bottom ? FlyoutPlacementMode::Bottom : FlyoutPlacementMode::Top;
 }
 
+// The distance of native flyouts, such as quick settings, from the taskbar.
+constexpr float kPanelGap = 12;
+
+// At the button's center along the taskbar, kPanelGap away from the taskbar's edge.
+Primitives::FlyoutShowOptions PanelShowOptions() {
+    using Primitives::FlyoutPlacementMode;
+    FlyoutPlacementMode placement = PanelPlacement();
+    // The taskbar's XAML covers the taskbar window.
+    Rect r = g_button.TransformToVisual(nullptr).TransformBounds(
+        { 0, 0, (float)g_button.ActualWidth(), (float)g_button.ActualHeight() });
+    auto root = g_button.XamlRoot().Size();
+    Point position;  // relative to the button
+    switch (placement) {
+        case FlyoutPlacementMode::Top: position = { r.Width / 2, -r.Y - kPanelGap }; break;
+        case FlyoutPlacementMode::Bottom: position = { r.Width / 2, root.Height - r.Y + kPanelGap }; break;
+        case FlyoutPlacementMode::Left: position = { -r.X - kPanelGap, r.Height / 2 }; break;
+        default: position = { root.Width - r.X + kPanelGap, r.Height / 2 }; break;
+    }
+    Primitives::FlyoutShowOptions options;
+    options.Placement(placement);
+    options.Position(position);
+    return options;
+}
+
 PanelView CreatePanel() {
     PanelView v;
     v.devices = StackPanel();
@@ -14686,8 +14712,7 @@ void ShowPanel() {
     try {
         if (!g_panel) g_panel = CreatePanel();
         FillPanel();
-        g_panel->flyout.Placement(PanelPlacement());
-        g_panel->flyout.ShowAt(g_button);
+        g_panel->flyout.ShowAt(g_button, PanelShowOptions());
     } catch (...) {
         Wh_Log(L"Showing the devices panel failed: %08X", (unsigned)winrt::to_hresult());
     }
