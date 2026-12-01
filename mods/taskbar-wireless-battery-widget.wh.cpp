@@ -13560,6 +13560,18 @@ bool ReadLightTaskbar() {
     return false;
 }
 
+// Matches the popup menu to the taskbar's light or dark mode (undocumented uxtheme exports).
+void ApplyMenuTheme() {
+    static HMODULE uxtheme = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!uxtheme) return;
+    // Ordinals: 135 SetPreferredAppMode, 136 FlushMenuThemes.
+    static auto setPreferredAppMode = (int(WINAPI*)(int))GetProcAddress(uxtheme, MAKEINTRESOURCEA(135));
+    static auto flushMenuThemes = (void(WINAPI*)())GetProcAddress(uxtheme, MAKEINTRESOURCEA(136));
+    if (!setPreferredAppMode || !flushMenuThemes) return;
+    setPreferredAppMode(g_lightTaskbar ? 3 : 2);  // ForceLight : ForceDark
+    flushMenuThemes();
+}
+
 // Mod storage is shared by all users of a regular Windhawk install, so value names include the user's SID.
 std::wstring UserValueName(const wchar_t* name) {
     static const std::wstring suffix = [] {
@@ -14229,7 +14241,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_SETTINGCHANGE:
             if (lp && !lstrcmpW((LPCWSTR)lp, L"ImmersiveColorSet")) {
                 bool light = ReadLightTaskbar();
-                if (light != g_lightTaskbar) { g_lightTaskbar = light; RedrawAll(); }
+                if (light != g_lightTaskbar) { g_lightTaskbar = light; ApplyMenuTheme(); RedrawAll(); }
             }
             return 0;
         case WM_DESTROY:
@@ -14266,6 +14278,7 @@ int Run(HINSTANCE inst) {
     }
 
     g_lightTaskbar = ReadLightTaskbar();
+    ApplyMenuTheme();
     g_taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
 
     WNDCLASSEXW wc{ sizeof(wc) };
