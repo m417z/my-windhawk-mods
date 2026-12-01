@@ -67,6 +67,13 @@ taskbar.
   $description: >-
     Enable this option to customize the old taskbar on Windows 11 (if using
     ExplorerPatcher or a similar tool).
+- toggleHotkey: ""
+  $name: Toggle hotkey
+  $description: >-
+    A keyboard shortcut that switches between the selected mode and "Never
+    auto-hide". If the selected mode is "Never auto-hide", the shortcut
+    switches to the regular auto-hide behavior instead. Examples: Ctrl+Alt+T,
+    Win+Shift+H, Ctrl+F12. Leave empty to disable.
 */
 // ==/WindhawkModSettings==
 
@@ -97,6 +104,7 @@ struct {
     std::unordered_set<std::wstring> excludedPrograms;
     bool primaryMonitorOnly;
     bool oldTaskbarOnWin11;
+    std::wstring toggleHotkey;
 } g_settings;
 
 enum class WinVersion {
@@ -121,6 +129,15 @@ std::unordered_map<HWND, void*> g_taskbarToViewCoordinator;
 UINT_PTR g_pendingEventsTimer;
 std::atomic<HWND> g_multitaskingViewHwnd;
 std::atomic<HWND> g_altTabViewHwnd;
+
+// Set by the toggle hotkey. Switches between the selected mode and "never", or
+// between "never" and the regular auto-hide behavior.
+std::atomic<bool> g_hotkeyToggled;
+HANDLE g_hotkeyThread;
+DWORD g_hotkeyThreadId;
+UINT g_hotkeyModifiers;
+UINT g_hotkeyVirtualKey;
+constexpr int kToggleHotkeyId = 1;
 
 // TrayUI::_HandleTrayPrivateSettingMessage
 constexpr UINT kHandleTrayPrivateSettingMessage = WM_USER + 0x1CA;
@@ -642,6 +659,11 @@ bool ShouldKeepTaskbarShown(HWND hTaskbarWnd, HMONITOR monitor) {
     }
 
     if (g_settings.mode == Mode::never) {
+        // When toggled by the hotkey, use the regular auto-hide behavior.
+        return !g_hotkeyToggled;
+    }
+
+    if (g_hotkeyToggled) {
         return true;
     }
 
@@ -720,7 +742,7 @@ void* QueryViaVtableBackwards(void* object, void* vtable) {
 DWORD WINAPI WinEventHookThread(LPVOID lpThreadParameter);
 
 void AdjustTaskbar(HWND hMMTaskbarWnd, bool clearPendingWhenDone = false) {
-    if (g_settings.mode != Mode::never) {
+    if (g_settings.mode != Mode::never && !g_hotkeyToggled) {
         if (!g_winEventHookThread) {
             std::lock_guard<std::mutex> guard(g_winEventHookThreadMutex);
 
@@ -1643,6 +1665,157 @@ bool HookTaskbarSymbols() {
     return HookSymbols(module, symbolHooks, ARRAYSIZE(symbolHooks));
 }
 
+// Parses a hotkey such as "Ctrl+Alt+T" or "Win+F12". The key can be a letter,
+// a digit, F1-F24, Space, or a virtual-key code in hex, such as 0x91.
+bool ParseHotkey(PCWSTR hotkey, UINT* modifiers, UINT* virtualKey) {
+    *modifiers = 0;
+    *virtualKey = 0;
+
+    std::wstring str = hotkey;
+    if (str.empty()) {
+        return false;
+    }
+
+    size_t start = 0;
+    while (start <= str.length()) {
+        size_t end = str.find(L'+', start);
+        if (end == std::wstring::npos) {
+            end = str.length();
+        }
+
+        std::wstring part = str.substr(start, end - start);
+        start = end + 1;
+
+        size_t first = part.find_first_not_of(L" \t");
+        size_t last = part.find_last_not_of(L" \t");
+        if (first == std::wstring::npos) {
+            return false;
+        }
+        part = part.substr(first, last - first + 1);
+
+        if (part.length() > 2 && part[0] == L'0' &&
+            (part[1] == L'x' || part[1] == L'X')) {
+            if (*virtualKey) {
+                return false;
+            }
+            *virtualKey = wcstoul(part.c_str() + 2, nullptr, 16);
+            if (!*virtualKey || *virtualKey > 0xFE) {
+                return false;
+            }
+            continue;
+        }
+
+        for (auto& c : part) {
+            c = towupper(c);
+        }
+
+        if (part == L"CTRL" || part == L"CONTROL") {
+            *modifiers |= MOD_CONTROL;
+        } else if (part == L"ALT") {
+            *modifiers |= MOD_ALT;
+        } else if (part == L"SHIFT") {
+            *modifiers |= MOD_SHIFT;
+        } else if (part == L"WIN") {
+            *modifiers |= MOD_WIN;
+        } else {
+            if (*virtualKey) {
+                return false;
+            }
+
+            if (part.length() == 1 && ((part[0] >= L'A' && part[0] <= L'Z') ||
+                                       (part[0] >= L'0' && part[0] <= L'9'))) {
+                *virtualKey = part[0];
+            } else if (part.length() >= 2 && part.length() <= 3 &&
+                       part[0] == L'F') {
+                int n = _wtoi(part.c_str() + 1);
+                if (n < 1 || n > 24) {
+                    return false;
+                }
+                *virtualKey = VK_F1 + n - 1;
+            } else if (part == L"SPACE") {
+                *virtualKey = VK_SPACE;
+            } else {
+                return false;
+            }
+        }
+    }
+
+    return *virtualKey != 0;
+}
+
+DWORD WINAPI HotkeyThread(LPVOID lpThreadParameter) {
+    // Create the message queue before signaling that the thread is ready, so
+    // that the quit message posted by StopHotkeyThread isn't lost.
+    MSG msg;
+    PeekMessage(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+    SetEvent((HANDLE)lpThreadParameter);
+
+    if (!RegisterHotKey(nullptr, kToggleHotkeyId,
+                        g_hotkeyModifiers | MOD_NOREPEAT, g_hotkeyVirtualKey)) {
+        Wh_Log(L"Error: RegisterHotKey failed (%u), the hotkey might be in use",
+               GetLastError());
+    }
+
+    BOOL bRet;
+    while ((bRet = GetMessage(&msg, nullptr, 0, 0)) != 0) {
+        if (bRet == -1) {
+            break;
+        }
+
+        if (msg.hwnd == nullptr && msg.message == WM_APP) {
+            break;
+        }
+
+        if (msg.hwnd == nullptr && msg.message == WM_HOTKEY &&
+            msg.wParam == kToggleHotkeyId) {
+            g_hotkeyToggled = !g_hotkeyToggled;
+            Wh_Log(L"Hotkey toggled: %d", (bool)g_hotkeyToggled);
+            AdjustAllTaskbars();
+        }
+    }
+
+    UnregisterHotKey(nullptr, kToggleHotkeyId);
+
+    return 0;
+}
+
+void StartHotkeyThread() {
+    if (g_settings.toggleHotkey.empty()) {
+        return;
+    }
+
+    if (!ParseHotkey(g_settings.toggleHotkey.c_str(), &g_hotkeyModifiers,
+                     &g_hotkeyVirtualKey)) {
+        Wh_Log(L"Invalid hotkey: %s", g_settings.toggleHotkey.c_str());
+        return;
+    }
+
+    HANDLE readyEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+    if (!readyEvent) {
+        return;
+    }
+
+    g_hotkeyThread = CreateThread(nullptr, 0, HotkeyThread, readyEvent, 0,
+                                  &g_hotkeyThreadId);
+    if (g_hotkeyThread) {
+        WaitForSingleObject(readyEvent, INFINITE);
+    }
+
+    CloseHandle(readyEvent);
+}
+
+void StopHotkeyThread() {
+    if (!g_hotkeyThread) {
+        return;
+    }
+
+    PostThreadMessage(g_hotkeyThreadId, WM_APP, 0, 0);
+    WaitForSingleObject(g_hotkeyThread, INFINITE);
+    CloseHandle(g_hotkeyThread);
+    g_hotkeyThread = nullptr;
+    g_hotkeyThreadId = 0;
+}
+
 void LoadSettings() {
     PCWSTR mode = Wh_GetStringSetting(L"mode");
     g_settings.mode = Mode::intersected;
@@ -1682,6 +1855,10 @@ void LoadSettings() {
 
     g_settings.primaryMonitorOnly = Wh_GetIntSetting(L"primaryMonitorOnly");
     g_settings.oldTaskbarOnWin11 = Wh_GetIntSetting(L"oldTaskbarOnWin11");
+
+    PCWSTR toggleHotkey = Wh_GetStringSetting(L"toggleHotkey");
+    g_settings.toggleHotkey = toggleHotkey;
+    Wh_FreeStringSetting(toggleHotkey);
 }
 
 BOOL Wh_ModInit() {
@@ -1774,6 +1951,8 @@ void Wh_ModAfterInit() {
     if (GetClassInfo(GetModuleHandle(nullptr), L"Shell_TrayWnd", &wndclass)) {
         AdjustAllTaskbars();
     }
+
+    StartHotkeyThread();
 }
 
 void ClearCanHideTaskbarForWindowProps() {
@@ -1787,6 +1966,8 @@ void ClearCanHideTaskbarForWindowProps() {
 
 void Wh_ModUninit() {
     Wh_Log(L">");
+
+    StopHotkeyThread();
 
     ClearCanHideTaskbarForWindowProps();
 
@@ -1816,12 +1997,19 @@ BOOL Wh_ModSettingsChanged(BOOL* bReload) {
     bool prevForegroundWindowOnly = g_settings.foregroundWindowOnly;
     bool prevOldTaskbarOnWin11 = g_settings.oldTaskbarOnWin11;
 
+    StopHotkeyThread();
+
     LoadSettings();
 
     if (g_settings.oldTaskbarOnWin11 != prevOldTaskbarOnWin11) {
         *bReload = TRUE;
         return TRUE;
     }
+
+    // Start from the selected mode after a settings change.
+    g_hotkeyToggled = false;
+
+    StartHotkeyThread();
 
     if (g_settings.mode == Mode::never ||
         prevForegroundWindowOnly != g_settings.foregroundWindowOnly) {
