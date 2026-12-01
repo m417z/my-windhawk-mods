@@ -34,8 +34,8 @@ Configure the display mode, refresh interval, low-battery threshold, font size a
 device spacing in Windhawk. Windhawk manages startup and enabling/disabling the mod.
 
 In taskbar mode, the battery levels are part of the primary taskbar, at the left
-of its notification area. On Windows 10, or with a taskbar that isn't the
-Windows 11 one, tray icons are shown instead.
+of its notification area, or above it on a vertical taskbar. On Windows 10, or
+with a taskbar that isn't the Windows 11 one, tray icons are shown instead.
 
 The devices are queried in a dedicated Windhawk process, and Explorer only shows
 the battery levels in the taskbar. The mod doesn't run together with the
@@ -10500,8 +10500,9 @@ void WhTool_ModUninit() {
 }
 
 // ---- Explorer: the taskbar widget ------------------------------------------------------------------
-// On the primary Windows 11 taskbar, the widget is a button in a column added at the left of the
-// notification area (SystemTrayFrameGrid), so that the tray and the task buttons make room for it.
+// On the primary Windows 11 taskbar, the widget is a button added at the start of the notification area
+// (SystemTrayFrameGrid), at its left or, on a vertical taskbar, at its top, so that the tray and the task
+// buttons make room for it.
 // The XAML is only accessed on the taskbar's thread: in messages to the subclassed taskbar window, and
 // in the receiver window, which is created on that thread. The taskbar's XAML root is found as in
 // "Multirow taskbar for Windows 11" by m417z.
@@ -10533,6 +10534,7 @@ HANDLE g_stopEvent, g_lostEvent, g_watcher;
 // core can already be gone.
 struct ItemView {
     StackPanel panel{ nullptr };
+    StackPanel iconRow{ nullptr };  // the icon and the bolt, above the text in the stacked layout
     FontIcon icon{ nullptr };
     TextBlock text{ nullptr };
     FontIcon bolt{ nullptr };
@@ -10543,6 +10545,8 @@ struct ItemView {
 [[clang::no_destroy]] Button g_button{ nullptr };
 [[clang::no_destroy]] StackPanel g_itemsPanel{ nullptr };
 [[clang::no_destroy]] std::optional<std::vector<ItemView>> g_views{ std::in_place };
+[[clang::no_destroy]] std::vector<std::pair<VisualStateGroup, winrt::event_token>> g_stateGroups;  // of g_tray
+bool g_stacked;  // each device's text below its icon, on a vertical taskbar without labels
 winrt::event_token g_clickToken, g_rightTappedToken, g_unloadedToken, g_themeToken;
 HWND g_receiver;
 HWND g_tool;  // the sender of the last payload
@@ -10643,26 +10647,44 @@ void ApplyButtonBrushes(bool light) {
     g_button.Background(MakeBrush(0, 0, 0, 0));
 }
 
+// The icon, the text and the bolt in a row, or the icon and the bolt above the text.
+void LayoutItem(ItemView& v) {
+    v.panel.Children().Clear();
+    v.iconRow.Children().Clear();
+    if (g_stacked) {
+        UIElement row[] = { v.icon, v.bolt };
+        v.iconRow.Children().ReplaceAll(row);
+        UIElement item[] = { v.iconRow, v.text };
+        v.panel.Children().ReplaceAll(item);
+    } else {
+        UIElement item[] = { v.icon, v.text, v.bolt };
+        v.panel.Children().ReplaceAll(item);
+    }
+    v.panel.Orientation(g_stacked ? Orientation::Vertical : Orientation::Horizontal);
+    v.text.Margin(g_stacked ? Thickness{ 0, 1, 0, 0 } : Thickness{ 5, 0, 0, 0 });
+}
+
 ItemView CreateItemView() {
     Media::FontFamily icons(L"Segoe Fluent Icons, Segoe MDL2 Assets");
     ItemView v;
     v.panel = StackPanel();
-    v.panel.Orientation(Orientation::Horizontal);
+    v.panel.HorizontalAlignment(HorizontalAlignment::Center);
     v.panel.VerticalAlignment(VerticalAlignment::Center);
+    v.iconRow = StackPanel();
+    v.iconRow.Orientation(Orientation::Horizontal);
+    v.iconRow.HorizontalAlignment(HorizontalAlignment::Center);
     v.icon = FontIcon();
     v.icon.FontFamily(icons);
     v.icon.FontSize(16);
     v.text = TextBlock();
-    v.text.Margin({ 5, 0, 0, 0 });
+    v.text.HorizontalAlignment(HorizontalAlignment::Center);
     v.text.VerticalAlignment(VerticalAlignment::Center);
     v.bolt = FontIcon();
     v.bolt.FontFamily(icons);
     v.bolt.FontSize(11);
     v.bolt.Glyph(kBolt);
     v.bolt.Margin({ 2, 0, 0, 0 });
-    v.panel.Children().Append(v.icon);
-    v.panel.Children().Append(v.text);
-    v.panel.Children().Append(v.bolt);
+    LayoutItem(v);
     v.tip = ToolTip();
     v.tip.Placement(Primitives::PlacementMode::Top);
     ToolTipService::SetToolTip(v.panel, v.tip);
@@ -10772,19 +10794,43 @@ void NotifyTool() {
     PostMessageW(tool, WidgetIpc::kClickMessage, 0, 0);
 }
 
+bool IsCurrentState(const wchar_t* groupName, const wchar_t* stateName) {
+    for (auto& [group, token] : g_stateGroups) {
+        if (group.Name() == groupName) {
+            auto state = group.CurrentState();
+            return state && state.Name() == stateName;
+        }
+    }
+    return false;
+}
+
+// The vertical taskbar switches the tray to a vertical layout with visual states, also while the widget is
+// attached. With labels, the vertical taskbar is wide enough for a row per device.
+void ApplyLayout() {
+    if (!g_button) return;
+    try {
+        bool vertical = IsCurrentState(L"OrientationStates", L"VerticalOrientation");
+        g_stacked = vertical && !IsCurrentState(L"LayoutStates", L"VerticalLayout");
+        g_button.HorizontalAlignment(vertical ? HorizontalAlignment::Stretch : HorizontalAlignment::Left);
+        g_button.Padding(vertical ? Thickness{ 0, 8, 0, 8 } : Thickness{ 8, 0, 8, 0 });
+        g_button.Margin(vertical ? Thickness{ 4, 0, 4, 0 } : Thickness{ 0, 4, 0, 4 });
+        g_itemsPanel.Orientation(vertical ? Orientation::Vertical : Orientation::Horizontal);
+        for (ItemView& v : *g_views) LayoutItem(v);
+    } catch (...) {
+        Wh_Log(L"Updating the taskbar widget layout failed: %08X", (unsigned)winrt::to_hresult());
+    }
+}
+
 Button CreateButton() {
     Button button;
     button.Name(L"TaskbarWirelessBatteryMonitor");
     button.MinWidth(0);
     button.MinHeight(0);
-    button.Padding({ 8, 0, 8, 0 });
-    button.Margin({ 0, 4, 0, 4 });
     button.BorderThickness({ 0, 0, 0, 0 });
     button.CornerRadius({ 4, 4, 4, 4 });
     button.VerticalAlignment(VerticalAlignment::Stretch);
     button.VerticalContentAlignment(VerticalAlignment::Center);
     g_itemsPanel = StackPanel();
-    g_itemsPanel.Orientation(Orientation::Horizontal);
     button.Content(g_itemsPanel);
     g_clickToken = button.Click([](auto&&, auto&&) { NotifyTool(); });
     g_rightTappedToken = button.RightTapped([](auto&&, auto&& args) {
@@ -10807,6 +10853,7 @@ void Detach() {
     }
     if (g_button) {
         try {
+            for (auto& [group, token] : g_stateGroups) group.CurrentStateChanged(token);
             g_button.Click(g_clickToken);
             g_button.RightTapped(g_rightTappedToken);
             g_button.Unloaded(g_unloadedToken);
@@ -10825,6 +10872,7 @@ void Detach() {
             Wh_Log(L"Removing the taskbar widget failed: %08X", (unsigned)winrt::to_hresult());
         }
     }
+    g_stateGroups.clear();
     g_views.reset();
     g_itemsPanel = nullptr;
     g_button = nullptr;
@@ -10862,6 +10910,11 @@ bool Attach(HWND taskbar) {
     } else {
         tray.Children().InsertAt(0, g_button);
     }
+    for (auto group : VisualStateManager::GetVisualStateGroups(tray)) {
+        if (group.Name() == L"OrientationStates" || group.Name() == L"LayoutStates")
+            g_stateGroups.emplace_back(group, group.CurrentStateChanged([](auto&&, auto&&) { ApplyLayout(); }));
+    }
+    ApplyLayout();
     g_receiver = CreateWindowExW(0, WidgetIpc::kReceiverClass, nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, g_module, nullptr);
     // A polling process that already runs is asked for the content; one that starts later finds the receiver.
     if (HWND tool = g_receiver ? FindWindowW(WidgetIpc::kToolWindowClass, nullptr) : nullptr)
