@@ -130,6 +130,16 @@ the next refresh, and entries expire after about two minutes without a
 broadcast. Raw Bluetooth addresses and encrypted payloads are not written to
 disk.
 
+## Styling with Windows 11 Taskbar Styler
+
+The taskbar widget can be styled with [Windows 11 Taskbar
+Styler](https://windhawk.net/mods/windows-11-taskbar-styler). It's a `Button`
+named `WirelessBatteryWidget`, with a `StackPanel` named `Device` for each
+device. A device has a `FontIcon` named `DeviceIcon`, a `TextBlock` named
+`LevelText` and a `FontIcon` named `ChargingIcon`. For example, the target
+`Button#WirelessBatteryWidget > * > TextBlock#LevelText` matches the battery
+levels.
+
 ## Credits and license
 
 The mod was [originally
@@ -10824,18 +10834,22 @@ ItemView CreateItemView() {
     Media::FontFamily icons(kIconFont);
     ItemView v;
     v.panel = StackPanel();
+    v.panel.Name(L"Device");
     v.panel.HorizontalAlignment(HorizontalAlignment::Center);
     v.panel.VerticalAlignment(VerticalAlignment::Center);
     v.iconRow = StackPanel();
     v.iconRow.Orientation(Orientation::Horizontal);
     v.iconRow.HorizontalAlignment(HorizontalAlignment::Center);
     v.icon = FontIcon();
+    v.icon.Name(L"DeviceIcon");
     v.icon.FontFamily(icons);
     v.icon.FontSize(16);
     v.text = TextBlock();
+    v.text.Name(L"LevelText");
     v.text.HorizontalAlignment(HorizontalAlignment::Center);
     v.text.VerticalAlignment(VerticalAlignment::Center);
     v.bolt = FontIcon();
+    v.bolt.Name(L"ChargingIcon");
     v.bolt.FontFamily(icons);
     v.bolt.FontSize(11);
     v.bolt.Glyph(kBolt);
@@ -11100,7 +11114,7 @@ void ApplyLayout() {
 
 Button CreateButton() {
     Button button;
-    button.Name(L"TaskbarWirelessBatteryMonitor");
+    button.Name(L"WirelessBatteryWidget");
     button.MinWidth(0);
     button.MinHeight(0);
     button.BorderThickness({ 0, 0, 0, 0 });
