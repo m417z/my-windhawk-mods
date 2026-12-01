@@ -3,13 +3,23 @@
 // @name            Taskbar Wireless Battery Widget
 // @description     Show wireless device battery levels as part of the taskbar itself, or as tray icons. Based on BatteryHub's device support.
 // @version         1.0
-// @author          TotallyWireless
-// @github          https://github.com/TotallyWireless
+// @author          m417z
+// @github          https://github.com/m417z
+// @twitter         https://twitter.com/m417z
+// @homepage        https://m417z.com/
 // @include         windhawk.exe
 // @include         explorer.exe
 // @license         GPL-3.0-or-later
 // @compilerOptions -lhid -lsetupapi -lcfgmgr32 -lole32 -loleaut32 -lcomctl32 -lgdi32 -lruntimeobject -lshell32 -ladvapi32
 // ==/WindhawkMod==
+
+// Source code is published under The GNU General Public License v3.0 or later.
+//
+// For bug reports and feature requests, please open an issue here:
+// https://github.com/ramensoftware/windhawk-mods/issues
+//
+// For pull requests, development takes place here:
+// https://github.com/m417z/my-windhawk-mods
 
 // ==WindhawkModReadme==
 /*
@@ -111,6 +121,10 @@ broadcast. Raw Bluetooth addresses and encrypted payloads are not written to
 disk.
 
 ## Credits and license
+
+The mod was [originally
+submitted](https://github.com/ramensoftware/windhawk-mods/pull/7789) by
+[TotallyWireless](https://github.com/TotallyWireless).
 
 GNU GPL v3.0 or later. Based on [BatteryHub](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor) (formerly Wireless
 Battery) and the [Chinese / G87 adaptation](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor/pull/43).
