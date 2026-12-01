@@ -29,7 +29,8 @@
 
 Display battery levels for supported wireless mice, keyboards, headsets and
 controllers in the Windows 11 taskbar, or as one system tray icon per device.
-Click the battery area to refresh or show/hide individual devices. Hover for details.
+Click the battery area to refresh or show/hide individual devices. Hover for
+details, including the estimated time remaining.
 Configure the display mode, refresh interval, low-battery threshold, font size and
 device spacing in Windhawk. Windhawk manages startup and enabling/disabling the mod.
 
@@ -78,6 +79,13 @@ devices twice.
   Phone Link is set up. The phone itself isn't contacted.
 - In taskbar mode low battery is indicated by red text; notification balloons
   are available in tray mode. Sleep/last-known readings are dimmed.
+- The estimated time remaining, or until fully charged, is based on how fast
+  the battery level changed, measured from one level change to the next. It's
+  shown once the measurements span at least 10 minutes, and gaps of more than
+  30 minutes without a reading, e.g. while the device or the computer sleeps,
+  aren't counted. The rates are kept for each device, so after a restart the
+  estimate is shown right away. Devices that only report coarse levels get no
+  estimate.
 
 ## Differences from BatteryHub
 
@@ -152,6 +160,11 @@ AirPods protocol reference: [SpriteOvO/AirPodsDesktop](https://github.com/Sprite
   $name: Device spacing (4-40)
 - hideSleeping: false
   $name: Hide sleeping devices and last-known readings
+- timeRemaining: true
+  $name: Show the estimated time remaining
+  $description: >-
+    In tooltips and the menu, based on how fast the battery level changed
+    while the device was in use.
 - enableAirPods: false
   $name: Receive nearby AirPods battery broadcasts
   $description: >-
@@ -203,6 +216,7 @@ AirPods protocol reference: [SpriteOvO/AirPodsDesktop](https://github.com/Sprite
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <cwctype>
 #include <dbt.h>
 #include <devguid.h>
@@ -617,7 +631,7 @@ inline bool DecodeBattery(const std::uint8_t* data, std::size_t size, Battery& o
 
 namespace ModConfig {
 inline std::atomic<int> pollMs{60000}, warning{15}, fontSize{13}, gap{14};
-inline std::atomic<bool> taskbar{true}, hideSleeping{false}, airpodsEnabled{false};
+inline std::atomic<bool> taskbar{true}, hideSleeping{false}, timeRemaining{true}, airpodsEnabled{false};
 inline void* bleEvent = nullptr;
 inline std::mutex ignoredMutex;
 inline std::set<std::pair<USHORT, USHORT>> ignored;  // vendor and product ids, guarded by ignoredMutex
@@ -627,6 +641,7 @@ inline void Load() {
     fontSize = std::clamp(Wh_GetIntSetting(L"fontSize"), 10, 24);
     gap = std::clamp(Wh_GetIntSetting(L"deviceGap"), 4, 40);
     hideSleeping = !!Wh_GetIntSetting(L"hideSleeping");
+    timeRemaining = !!Wh_GetIntSetting(L"timeRemaining");
     airpodsEnabled = !!Wh_GetIntSetting(L"enableAirPods");
     auto mode = WindhawkUtils::StringSetting::make(L"displayMode");
     taskbar = wcscmp(mode, L"tray") != 0;
@@ -9831,6 +9846,11 @@ struct TrayEntry {
     bool lowWarned = false;
     std::wstring iconSig;    // what the current icon shows, to avoid needless redraws
     HICON icon = nullptr;
+    // Readings since the last gap or direction change, for the time remaining.
+    bool trendCharging = false;
+    int trendLevel = -1;           // furthest level in the trend's direction
+    ULONGLONG trendChangedAt = 0;  // when trendLevel was reached, 0 until the level first changes
+    ULONGLONG trendReadAt = 0;     // last reading
 };
 std::map<std::wstring, TrayEntry> g_entries;
 bool g_placeholder = false;
@@ -9852,13 +9872,10 @@ bool ReadLightTaskbar() {
     return false;
 }
 
-// Device keys the user chose to hide, stored in Windhawk mod storage.
-std::set<std::wstring> g_hidden;
-
-// Mod storage is shared by all users of a regular Windhawk install, so the value name includes the user's SID.
-const std::wstring& HiddenValueName() {
-    static const std::wstring name = [] {
-        std::wstring result = L"HiddenDevices";
+// Mod storage is shared by all users of a regular Windhawk install, so value names include the user's SID.
+std::wstring UserValueName(const wchar_t* name) {
+    static const std::wstring suffix = [] {
+        std::wstring result;
         HANDLE token;
         if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
             BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
@@ -9866,7 +9883,7 @@ const std::wstring& HiddenValueName() {
             LPWSTR sid = nullptr;
             if (GetTokenInformation(token, TokenUser, buffer, sizeof(buffer), &size) &&
                 ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(buffer)->User.Sid, &sid)) {
-                result += L"_";
+                result = L"_";
                 result += sid;
                 LocalFree(sid);
             }
@@ -9874,13 +9891,16 @@ const std::wstring& HiddenValueName() {
         }
         return result;
     }();
-    return name;
+    return name + suffix;
 }
+
+// Device keys the user chose to hide, stored in Windhawk mod storage.
+std::set<std::wstring> g_hidden;
 
 void LoadHidden() {
     g_hidden.clear();
     std::vector<wchar_t> data(65536, 0);
-    Wh_GetStringValue(HiddenValueName().c_str(), data.data(), data.size());
+    Wh_GetStringValue(UserValueName(L"HiddenDevices").c_str(), data.data(), data.size());
     std::wstring text(data.data());
     for (size_t start = 0; start < text.size();) {
         // Accept the old newline format and the spaces written by portable 1.7.3.
@@ -9899,7 +9919,7 @@ void SaveHidden() {
         if (!text.empty()) text += L'|';
         text += key;
     }
-    Wh_SetStringValue(HiddenValueName().c_str(), text.c_str());
+    Wh_SetStringValue(UserValueName(L"HiddenDevices").c_str(), text.c_str());
 }
 
 bool IsHidden(const std::wstring& key) { return g_hidden.count(key) != 0; }
@@ -9911,6 +9931,116 @@ bool IsEntryHidden(const TrayEntry& e) {
 bool LoadWidgetMode() { return ModConfig::taskbar.load(); }
 
 bool LoadHideLastKnown() { return ModConfig::hideSleeping.load(); }
+
+// ---- time remaining ---------------------------------------------------------------------------
+// The rate is measured from one level change to the next, so the partial step before the first change
+// doesn't count, and a gap without readings ends the measurement. The measured time and level change are
+// summed per device and direction, and kept in mod storage.
+
+constexpr ULONGLONG kTrendGapMs = 30 * 60 * 1000;
+constexpr int kTrendBounce = 2;     // a level moving back further ends the trend, e.g. after charging
+constexpr double kRateWindow = 20;  // percent; older measurements fade out beyond it
+constexpr int kRateExpiryDays = 90;
+
+struct Rate { double seconds = 0, percent = 0; };
+struct DeviceRates { Rate discharge, charge; int updatedDay = 0; };  // days since 1970
+std::map<std::wstring, DeviceRates> g_rates;
+
+int UnixDay() { return (int)(std::time(nullptr) / (24 * 3600)); }
+
+// "key dischargeSeconds dischargePercent chargeSeconds chargePercent updatedDay", separated by '|'.
+void LoadRates() {
+    g_rates.clear();
+    std::vector<wchar_t> data(65536, 0);
+    Wh_GetStringValue(UserValueName(L"BatteryRates").c_str(), data.data(), data.size());
+    std::wstring text(data.data());
+    for (size_t start = 0; start < text.size();) {
+        size_t end = std::min(text.find(L'|', start), text.size());
+        std::wstring entry = text.substr(start, end - start);
+        start = end + 1;
+        size_t space = entry.find(L' ');
+        DeviceRates r;
+        if (space != std::wstring::npos &&
+            swscanf(entry.c_str() + space, L"%lf %lf %lf %lf %d", &r.discharge.seconds, &r.discharge.percent,
+                    &r.charge.seconds, &r.charge.percent, &r.updatedDay) == 5)
+            g_rates[entry.substr(0, space)] = r;
+    }
+}
+
+void SaveRates() {
+    int today = UnixDay();
+    std::wstring text;
+    for (const auto& [key, r] : g_rates) {
+        if (today - r.updatedDay > kRateExpiryDays) continue;
+        wchar_t numbers[128];
+        swprintf(numbers, ARRAYSIZE(numbers), L" %.0f %.3f %.0f %.3f %d", r.discharge.seconds, r.discharge.percent,
+                 r.charge.seconds, r.charge.percent, r.updatedDay);
+        if (!text.empty()) text += L'|';
+        text += key + numbers;
+    }
+    Wh_SetStringValue(UserValueName(L"BatteryRates").c_str(), text.c_str());
+}
+
+bool IsTrendReading(const DeviceStatus& s) {
+    return s.connected && !s.asleep && s.percent >= 0 && s.levelText.empty();
+}
+
+// Adds the entry's current reading to its trend. Returns true when that measured a rate.
+bool TrackLevel(TrayEntry& e, ULONGLONG now) {
+    const auto& s = e.st;
+    if (!ModConfig::timeRemaining || !IsTrendReading(s)) return false;
+    int moved = (s.percent - e.trendLevel) * (s.charging ? 1 : -1);
+    bool measured = false;
+    if (e.trendLevel < 0 || e.trendCharging != s.charging || now - e.trendReadAt > kTrendGapMs ||
+        moved < -kTrendBounce) {
+        e.trendCharging = s.charging;
+        e.trendLevel = s.percent;
+        e.trendChangedAt = 0;
+    } else if (moved > 0) {
+        if (e.trendChangedAt) {
+            auto& rates = g_rates[s.key];
+            Rate& r = s.charging ? rates.charge : rates.discharge;
+            r.seconds += (now - e.trendChangedAt) / 1000.0;
+            r.percent += moved;
+            if (r.percent > kRateWindow) {
+                r.seconds *= kRateWindow / r.percent;
+                r.percent = kRateWindow;
+            }
+            rates.updatedDay = UnixDay();
+            measured = true;
+        }
+        e.trendLevel = s.percent;
+        e.trendChangedAt = now;
+    }
+    e.trendReadAt = now;
+    return measured;
+}
+
+// Minutes until the battery is empty, or full while charging; -1 without an estimate.
+int MinutesRemaining(const TrayEntry& e) {
+    const auto& s = e.st;
+    if (!ModConfig::timeRemaining || !IsTrendReading(s)) return -1;
+    auto it = g_rates.find(s.key);
+    if (it == g_rates.end()) return -1;
+    const Rate& r = s.charging ? it->second.charge : it->second.discharge;
+    int left = s.charging ? 100 - s.percent : s.percent;
+    if (r.seconds < 10 * 60 || r.percent < 1 || left <= 0) return -1;
+    double step = r.seconds / r.percent;
+    // Part of the current step has passed since the level was reached.
+    double passed = e.trendChangedAt ? std::min((GetTickCount64() - e.trendChangedAt) / 1000.0, step) : 0;
+    double minutes = (left * step - passed) / 60;
+    return minutes <= 99 * 60 ? (int)minutes : -1;
+}
+
+// "40 min", "2 h 15 min" or "14 h", in coarser steps for longer times.
+std::wstring FormatDuration(int minutes) {
+    int step = minutes < 60 ? 5 : minutes < 600 ? 15 : 60;
+    minutes = std::max(5, (minutes + step / 2) / step * step);
+    int h = minutes / 60, m = minutes % 60;
+    std::wstring text = h ? std::to_wstring(h) + L" h" : L"";
+    if (m) text += (h ? L" " : L"") + std::to_wstring(m) + L" min";
+    return text;
+}
 
 // ---- icon rendering ---------------------------------------------------------------------------
 // Draws the percentage as large digits with a small level bar underneath. GDI text is rendered
@@ -10040,6 +10170,8 @@ std::wstring StatusText(const TrayEntry& e, bool details = true) {
     else t = L"Unknown";
     if (s.charging) t += L", charging";
     if (s.asleep) t += L", asleep";
+    if (int minutes = MinutesRemaining(e); minutes >= 0)
+        t += s.charging ? L", full in about " + FormatDuration(minutes) : L", about " + FormatDuration(minutes) + L" left";
     if (details && !s.detailText.empty()) t += L"\n" + s.detailText;
     return t;
 }
@@ -10169,12 +10301,14 @@ void UpdateWidget() {
 
 void OnResults(std::vector<DeviceStatus>& results) {
     std::map<std::wstring, bool> seen;
+    bool measured = false;
     for (auto& s : results) {
         auto& e = g_entries[s.key];
         if (!e.uid) e.uid = StableId(s.key);
         e.st = s;
         if (s.percent >= 0) e.lastPct = s.percent;
         e.lastSeen = GetTickCount64();
+        measured |= TrackLevel(e, e.lastSeen);
         seen[s.key] = true;
         ApplyEntry(e);
     }
@@ -10196,6 +10330,7 @@ void OnResults(std::vector<DeviceStatus>& results) {
             ++it;
         }
     }
+    if (measured) SaveRates();
     UpdatePlaceholder();
     UpdateWidget();
 }
@@ -10421,6 +10556,7 @@ int Run(HINSTANCE inst) {
     g_wantWidget = LoadWidgetMode();
     g_hideLastKnown = LoadHideLastKnown();
     LoadHidden();
+    LoadRates();
     Reconcile();
     UpdatePlaceholder();  // something to click on until the first poll finishes
     g_worker = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
