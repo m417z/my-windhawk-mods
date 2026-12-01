@@ -59,12 +59,13 @@ devices twice.
 
 ## Device support and limitations
 
-- The device drivers are ported from [BatteryHub](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor),
-  reviewed up to its commit [fd2267d](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor/commit/fd2267d770c9dafc46047f715e79da525e3fecf4)
-  (November 20, 2026). Brand support does not mean every model is supported,
+- The device drivers are ported from [BatteryHub](https://git.krisgfx.com/krisgfx/Wireless-Device-Battery-Monitor),
+  reviewed up to its commit [e3dcb8e](https://git.krisgfx.com/krisgfx/Wireless-Device-Battery-Monitor/commit/e3dcb8e37c241c30b1fb0e194367b1a7587cfc41)
+  (November 30, 2026). Brand support does not mean every model is supported,
   and not every BatteryHub driver is included (see below).
 - Vendor-specific battery queries send HID output/feature reports, or serial
-  commands for supported ATK headsets, to peripherals and read their replies.
+  commands for supported ATK, Razer and Sony headsets, to peripherals and read
+  their replies.
   These community-derived protocols have not been verified on every supported
   model. Queries can conflict with vendor utilities that access a device
   exclusively.
@@ -98,13 +99,14 @@ devices twice.
   each, so their devices are recognized by the HID collections of their
   protocol (HID++, Razer's 91-byte feature report, Corsair Bragi) instead.
 - Not included: drivers that switch a device to another mode or need
-  keep-alive traffic (e.g. Razer Barracuda X, Razer BlackShark V2 Pro (2023),
-  Logitech G435, Turtle Beach), drivers that hold Bluetooth connections (Galaxy
-  Buds, Nothing Ear, Steam Controller, GameSir Cyclone Pro), Google Fast Pair
-  earbud details, the HeadsetControl integration, and drivers that query many
-  products of a shared vendor ID or haven't been reviewed for the mod yet (e.g.
-  Keychron mice, Jabra, 8BitDo, NuPhy, Royal Kludge, VGN).
-- Bluetooth PlayStation controllers aren't switched to full reports (see above).
+  keep-alive traffic (e.g. Razer Barracuda X (2022), Razer BlackShark V2 Pro
+  (2023), Logitech G435, Turtle Beach), drivers that hold Bluetooth connections
+  (Galaxy Buds, Nothing Ear, Sony and Soundcore headphones, Steam Controller,
+  GameSir Cyclone Pro), Google Fast Pair earbud details, the HeadsetControl
+  integration, BatteryHub's optional auto-detection of shared protocol families,
+  and drivers that query many products of a shared vendor ID or haven't been
+  reviewed for the mod yet (e.g. Keychron mice, Jabra, 8BitDo, NuPhy, Royal
+  Kludge, most VGN devices).
 - Some devices are asked less often: the Razer BlackShark V3 / V3 X rate limit
   (one query per 5 minutes) also counts failed queries, and the ATK Z87
   receiver is asked every 10 minutes, also after a failed query.
@@ -146,8 +148,8 @@ The mod was [originally
 submitted](https://github.com/ramensoftware/windhawk-mods/pull/7789) by
 [TotallyWireless](https://github.com/TotallyWireless).
 
-GNU GPL v3.0 or later. Based on [BatteryHub](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor) (formerly Wireless
-Battery) and the [Chinese / G87 adaptation](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor/pull/43).
+GNU GPL v3.0 or later. Based on [BatteryHub](https://git.krisgfx.com/krisgfx/Wireless-Device-Battery-Monitor) (formerly Wireless
+Battery) and the [Chinese / G87 adaptation](https://git.krisgfx.com/krisgfx/Wireless-Device-Battery-Monitor/commit/d70a1b54f71c1f52e02b2e771d0071f14a3e0ede).
 The original port to a Windhawk mod was done by [yaoiyiXu](https://github.com/yaoiyiXu)
 in [windhawk-mods#7564](https://github.com/ramensoftware/windhawk-mods/pull/7564).
 AirPods protocol reference: [SpriteOvO/AirPodsDesktop](https://github.com/SpriteOvO/AirPodsDesktop)
@@ -191,24 +193,30 @@ AirPods protocol reference: [SpriteOvO/AirPodsDesktop](https://github.com/Sprite
 */
 // ==/WindhawkModSettings==
 
-// The device drivers are ported from BatteryHub (github.com/krisgfx9/Wireless-Device-Battery-Monitor),
-// reviewed up to commit fd2267d770c9dafc46047f715e79da525e3fecf4 (2026-11-20). Differences from upstream:
+// The device drivers are ported from BatteryHub (git.krisgfx.com/krisgfx/Wireless-Device-Battery-Monitor),
+// reviewed up to commit e3dcb8e37c241c30b1fb0e194367b1a7587cfc41 (2026-11-30). Differences from upstream:
 //  * Vendor protocols are only sent to known product IDs (Glorious, Hitscan, G-Wolves, Kysona, LAMZU,
 //    ZOWIE DW, AJ179, AJ-series), and the Darmoshark Nordic receiver also needs its product name.
 //  * Upstream drivers that are not included:
-//    - mode switches or keep-alive traffic: barracuda_pro, logitech_g435_0adf, turtlebeach, plantronics,
-//      finalmouse, eightbitdo; in razer_headset the Barracuda X, BlackShark V2 Pro (2023) and V2
-//      HyperSpeed; in gamesir the Cyclone 2; in misc_mice the Wraith W1 (and Incott, which shares its ids);
-//    - many products of a shared vendor id: keychron, jabra, mchose (5253), rawm, raigor, sonix, via_dongle;
+//    - mode switches or keep-alive traffic: barracuda_pro, logitech_g435_0adf, logitech_g435_0acb,
+//      turtlebeach, plantronics, finalmouse, eightbitdo, wobkey; in razer_headset the Barracuda X (2022),
+//      BlackShark V2 Pro (2023), BlackShark V2 Pro for Xbox and V2 HyperSpeed; in gamesir the Cyclone 2 (and
+//      the G7 Pro 8K, read by the same code); in misc_mice the Wraith W1 (and Incott, which shares its ids);
+//    - many products of a shared vendor id: keychron, jabra, mchose (5253), rawm, raigor, sonix, via_dongle,
+//      vgn_client, and autodetect / headset_chips (shared protocol families on unknown product ids);
 //    - Bluetooth connections or BLE infrastructure: galaxy_buds, nothing_ear, steam_controller, gamesir_ble,
+//      sony_headphones, soundcore, moto_buds, marshall, jbl_speaker, armorx, airpods_aap,
 //      fastpair / ble_adverts, and headsetcontrol (external tool);
 //    - not reviewed yet: ajazz_ak992, beitong, chimera, darkrim, eweadn, fantech, flydigi, gamesir_sapjoy,
-//      maono, moondrop, niceboy, nuphy, pressplay_icarus, redragon_evision, royal_kludge, scyrox, semico,
-//      sinowealth_receiver, vgn, zenith; in razer_headset the BlackShark V2 Pro (2020); in misc_mice the
-//      AJ139, Delux M800 and ARDOR Fury V2.
-//  * Bluetooth PlayStation controllers are not switched to full reports.
+//      maono, moondrop, niceboy, nuphy, nuphy_halo96, pressplay_icarus, redragon_evision, royal_kludge,
+//      scyrox, semico, sinowealth_receiver, vgn, zenith; in misc_mice the AJ139, Delux M800 and ARDOR Fury V2;
+//    - other: logitech_g435_jieli (an estimate from Bluetooth and audio activity), zebronics (only run on
+//      Linux upstream), unsupported (devices without a battery reading, listed in the menu).
+//  * Left out of included drivers: the Rongyuan mouse model read (it reroutes the receiver to the mouse),
+//    and the IO Aurora Pro on 3554:FB40 and the 25A7:FA4A receiver (their levels are not confirmed).
 //  * The BlackShark V3 / V3 X rate limit also applies to queries that fail, and the ATK Z87 receiver is
 //    not asked again 30 s after a failed query.
+//  * A device missing from a poll is not asked again at once; its last value stays shown for one more poll.
 //  * The full-charge state, the per-bud Fast Pair details and the app features (history, alerts, renaming,
 //    updates) are not included; the display and the AirPods reader are the mod's own.
 
@@ -220,7 +228,9 @@ AirPods protocol reference: [SpriteOvO/AirPodsDesktop](https://github.com/Sprite
 #include <hidsdi.h>
 #include <hidpi.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <batclass.h>
 #include <cfgmgr32.h>
 #include <cmath>
 #include <commctrl.h>
@@ -245,6 +255,8 @@ AirPods protocol reference: [SpriteOvO/AirPodsDesktop](https://github.com/Sprite
 #include <setupapi.h>
 #include <shellapi.h>
 #include <string>
+#include <thread>
+#include <tlhelp32.h>
 #include <utility>
 #include <vector>
 #include <xinput.h>
@@ -293,7 +305,7 @@ std::vector<DeviceStatus> PollAllDevices(HANDLE stopEvent = nullptr);
 //    unnumbered reports and the report ID for numbered ones.
 struct HidColl {
     std::wstring path;
-    USHORT vid = 0, pid = 0;
+    USHORT vid = 0, pid = 0, version = 0;
     int iface = -1;  // USB interface number (MI_xx in the path), -1 when unknown
     HIDP_CAPS caps{};
     USHORT page() const { return caps.UsagePage; }
@@ -351,6 +363,30 @@ DeviceKind GuessKind(const std::wstring& name);
 // Device type from the top-level collections a device exposes (mouse > gamepad > keyboard).
 DeviceKind KindFromCollections(const std::vector<HidColl>& all, USHORT vid, USHORT pid);
 
+// One request / reply exchange for drivers: writes `req` (report ID first) and hands each input report
+// that arrives before the deadline to `accept` until it returns true. False on a failed write or when
+// nothing was accepted in time.
+template <class Accept>
+bool AskHid(HidDev& d, const std::vector<BYTE>& req, int timeoutMs, Accept accept, bool flush = true) {
+    if (flush) d.Flush();
+    if (!d.Write(req)) return false;
+    ULONGLONG end = GetTickCount64() + (ULONGLONG)timeoutMs;
+    std::vector<BYTE> r;
+    for (;;) {
+        int left = (int)((LONGLONG)end - (LONGLONG)GetTickCount64());
+        if (left <= 0) return false;
+        if (d.Read(r, left) < 0) return false;
+        if (accept(r)) return true;
+    }
+}
+
+// A request of `len` bytes: `head` followed by zeros.
+inline std::vector<BYTE> HidFrame(std::initializer_list<BYTE> head, size_t len) {
+    std::vector<BYTE> f(head);
+    if (f.size() < len) f.resize(len, 0);
+    return f;
+}
+
 // Each driver looks at the enumerated HID collections, talks to the devices it recognises and
 // appends what it finds. A driver claims a device (vendor/product id) once it has handled it so
 // that the generic fallbacks further down the chain do not report it twice.
@@ -402,15 +438,20 @@ bool GWolvesIsCable(USHORT pid);
 void PollGlorious(PollContext& ctx);          // also Hitscan, G-Wolves XVI, WLMouse YING
 void PollAula(PollContext& ctx);              // AULA / MCHOSE / Redragon keyboards, AULA SC580 (before Kysona, same vendor id)
 void PollAulaMouse(PollContext& ctx);         // AULA X9 Ultra and V9 mice (320F:22A0)
-void PollDareu(PollContext& ctx);             // DAREU EM901X / A84, Togran, Sharkoon SGM50W
+void PollAulaHeadset(PollContext& ctx);       // AULA A7Pro headset
+void PollDareu(PollContext& ctx);             // DAREU EM901X / A84 / A950 Wing, Togran, Sharkoon SGM50W, iRocks M31R
+void PollPiao(PollContext& ctx);              // IPI PIAO mouse (372E:1014 receiver, wired 1015 / 1028 / 1056)
 void PollDarmoshark(PollContext& ctx);        // Darmoshark M3 / M3S
-void PollDarmosharkNrf(PollContext& ctx);     // Darmoshark M3S Pro (Nordic receiver)
+void PollDarmosharkNrf(PollContext& ctx);     // Darmoshark M3S Pro / M3 PRO (Nordic receivers)
 void PollAtkSerial(PollContext& ctx);         // ATK N9 Pro / N9 Ultra headsets (virtual COM port)
+void PollAtkMercury(PollContext& ctx);        // ATK Mercury I / M1 headset
 void PollAtkKeyboard(PollContext& ctx);       // ATK / VGN / VXE Evision keyboards, ATK Z87
-void PollPulsar(PollContext& ctx);            // Pulsar X2 V3 and other Sonix-based Pulsar mice
+void PollPulsar(PollContext& ctx);            // Pulsar X2 V3 and other Sonix-based Pulsar mice, PRO Dongle
 void PollAtkBitmouse(PollContext& ctx);       // ATK / VXE NearLink and 8K Nano dongles
-void PollKysona(PollContext& ctx);            // also Pulsar, ATK / VXE, Hitscan Hyperlight, HECATE
+void PollHub5565Headsets(PollContext& ctx);   // MCHOSE X9 / V9 Turbo+, ATK N9 V2, VXE V1, Havit H2039BG headsets
+void PollKysona(PollContext& ctx);            // also Pulsar, ATK / VXE, Hitscan Hyperlight, HECATE, HATOR
 void PollCherry(PollContext& ctx);            // CHERRY MX 3.0S Wireless, CHERRY XTRFY
+void PollCrociris(PollContext& ctx);          // CROCIRIS X7 series mice (36F9:AA20)
 void PollArbiter(PollContext& ctx);           // Arbiter Studio Akitsu (373E, before LAMZU)
 void PollLamzu(PollContext& ctx);             // LAMZU mice on vendor ids 373E / 37B0
 void PollEndgame(PollContext& ctx);           // Endgame Gear 4K mice
@@ -421,30 +462,44 @@ void PollNinjutso(PollContext& ctx);          // Ninjutso Sora V2 / Ten
 void PollSprime(PollContext& ctx);            // Sprime PM1
 void PollAkko(PollContext& ctx);              // Akko V9 Dash Pro / Dash V9 Ultra
 void PollRongyuan(PollContext& ctx);          // Rongyuan receivers (Attack Shark, Ajazz keyboards, ...)
-void PollSonyInzone(PollContext& ctx);        // Sony INZONE H9 II / H5 / Buds
+void PollVgnTurbo(PollContext& ctx);          // VGN Dragonfly Turbo mice (391D "kc2" receivers)
+void PollSonixFefc(PollContext& ctx);         // AJAZZ AK820 MAX / AULA F87 Pro V2C on the SONiX 0C45:FEFC receiver
+void PollAjazzAj200p(PollContext& ctx);       // AJAZZ AJ200 / AJ200P NL AI mice (363C receivers)
+void PollHecateG5(PollContext& ctx);          // HECATE G5 Max headset
+void PollFnatic(PollContext& ctx);            // FNATIC BOLT (2F0E:0203 receiver / 0204 cable)
+void PollEweadnX23(PollContext& ctx);         // EWEADN X23 Pro (04F3:026F receiver, passive reports)
+void PollSonyInzone(PollContext& ctx);        // Sony INZONE H9 II / H5 / Buds (HID), H9 / H7 (serial port)
+void PollPlayStationLink(PollContext& ctx);   // PULSE Explore earbuds on the PlayStation Link adapter
 void PollFractal(PollContext& ctx);           // Fractal Design Scape
 void PollJbl(PollContext& ctx);               // JBL Quantum headsets
 void PollRog(PollContext& ctx);               // ASUS ROG keyboards, mice and headsets
 void PollZowie(PollContext& ctx);             // BenQ ZOWIE EC-CW / DW / U2 mice
 void PollMchoseA5(PollContext& ctx);          // MCHOSE A5 Pro / Pro Max
-void PollRapoo(PollContext& ctx);             // Rapoo VT gaming mice (passive battery reports)
-void PollAreson(PollContext& ctx);            // Redragon mice on Areson receivers (M913, M915RGB-WL)
+void PollRapoo(PollContext& ctx);             // Rapoo VT gaming mice (mostly passive battery reports)
+void PollAreson(PollContext& ctx);            // Areson receivers (Redragon M913 / M915RGB-WL, Xtrfy M4)
 void PollMchoseG3(PollContext& ctx);          // MCHOSE G3 V2
 void PollMsi(PollContext& ctx);               // MSI wireless mice
 void PollMachenike(PollContext& ctx);         // Machenike L7 Arctic / L7 Mix
 void PollMchoseModern(PollContext& ctx);      // MCHOSE K7 V2 Ultra+ and other Nordic mice
 void PollMchoseHeadset(PollContext& ctx);     // MCHOSE V9 Pro 2 headset
-void PollMchoseKeyboard(PollContext& ctx);    // MCHOSE keyboards on the 3837:3033 receiver
+void PollMchoseV9Pro(PollContext& ctx);       // MCHOSE V9 / V9 PRO / S9 PRO / G9 PRO headsets (291D:385D)
+void PollMchoseKeyboard(PollContext& ctx);    // MCHOSE keyboards on the 3837:3033 / 300D receivers
 void PollMiscMice(PollContext& ctx);          // Motospeed X6, Xenta receivers, Ajazz AJ179 and AJ159/AJ-series
-void PollRazerHeadsets(PollContext& ctx);     // Razer BlackShark V3 / V3 Pro / V3 X
+void PollRazerHeadsets(PollContext& ctx);     // Razer BlackShark V3 / V2 Pro (2020), Barracuda X (2021) / X Chroma, Nari
+void PollRazerKrakenV3Pro(PollContext& ctx);  // Razer Kraken V3 Pro (dongle's virtual COM port)
 void PollHyperX(PollContext& ctx);
+void PollLogitechG735(PollContext& ctx);      // Logitech G735 (046D:0AD8)
+void PollLogitechCenturion(PollContext& ctx); // Logitech G PRO X 2 / G522 / ASTRO A20 X (Centurion)
+void PollLogitechG321(PollContext& ctx);      // Logitech G321 LIGHTSPEED
 void PollAstro(PollContext& ctx);             // ASTRO / Logitech A50 and A20 headsets
 void PollLogitech(PollContext& ctx);
 void PollRazer(PollContext& ctx);
 void PollSteelSeriesElite(PollContext& ctx);  // SteelSeries Arctis Nova Elite
+void PollSteelSeriesOmni(PollContext& ctx);   // SteelSeries Arctis Nova Pro Omni
 void PollSteelSeries(PollContext& ctx);
-void PollAudeze(PollContext& ctx);            // Audeze Maxwell
-void PollEndorfy(PollContext& ctx);           // ENDORFY Viro Wireless
+void PollAudeze(PollContext& ctx);            // Audeze Maxwell / Maxwell 2
+void PollEndorfy(PollContext& ctx);           // ENDORFY Viro Wireless, LIV Plus Wireless, Celeris 1800
+void PollRoccat(PollContext& ctx);            // ROCCAT Syn Max Air headset, Kone Pro Air mouse
 void PollAkg(PollContext& ctx);               // AKG N9 Hybrid
 void PollNzxt(PollContext& ctx);              // NZXT Lift Elite Wireless
 void PollCorsair(PollContext& ctx);
@@ -452,8 +507,11 @@ void PollCoolerMaster(PollContext& ctx);
 void PollPlayStation(PollContext& ctx);
 void PollSwitchPro(PollContext& ctx);         // Switch Pro-compatible controllers (passive)
 void PollGameSir(PollContext& ctx);           // Nova Lite / Nova 2 / Nova 2 Lite / Nova Lite 2
+void PollMojhon(PollContext& ctx);            // MOJHON gamepads (E2B7:122C)
+void PollSonyPulse3d(PollContext& ctx);       // Sony PULSE 3D, Gold / Platinum Wireless (passive)
 void PollPhoneLink(PollContext& ctx);         // phone battery from Microsoft Phone Link
 void PollAlienware(PollContext& ctx);         // Alienware AW920H headset
+void PollHidBatteryClass(PollContext& ctx);   // QCY H3 Pro (Windows HID battery class)
 // Fallbacks.
 void PollBluetooth(PollContext& ctx);
 void PollGenericHid(PollContext& ctx);
@@ -703,16 +761,25 @@ std::vector<HidColl> EnumHid() {
         det->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
         if (!SetupDiGetDeviceInterfaceDetailW(di, &ifd, det, need, nullptr, nullptr)) continue;
         HANDLE h = CreateFileW(det->DevicePath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (h == INVALID_HANDLE_VALUE) continue;
+        if (h == INVALID_HANDLE_VALUE && GetLastError() != ERROR_SHARING_VIOLATION) continue;
         HidColl c;
         c.path = det->DevicePath;
-        HIDD_ATTRIBUTES a{ sizeof(a) };
-        if (HidD_GetAttributes(h, &a)) { c.vid = a.VendorID; c.pid = a.ProductID; }
-        PHIDP_PREPARSED_DATA pp;
-        if (HidD_GetPreparsedData(h, &pp)) { HidP_GetCaps(pp, &c.caps); HidD_FreePreparsedData(pp); }
-        CloseHandle(h);
         std::wstring lower = c.path;
         for (auto& ch : lower) ch = towlower(ch);
+        if (h != INVALID_HANDLE_VALUE) {
+            HIDD_ATTRIBUTES a{ sizeof(a) };
+            if (HidD_GetAttributes(h, &a)) { c.vid = a.VendorID; c.pid = a.ProductID; c.version = a.VersionNumber; }
+            PHIDP_PREPARSED_DATA pp;
+            if (HidD_GetPreparsedData(h, &pp)) { HidP_GetCaps(pp, &c.caps); HidD_FreePreparsedData(pp); }
+            CloseHandle(h);
+        } else {
+            // Exclusive lock held by a vendor UWP app (e.g. Astro Command Center): recover VID/PID from path.
+            size_t v = lower.find(L"vid_");
+            size_t p = lower.find(L"pid_");
+            if (v != std::wstring::npos) c.vid = (USHORT)wcstoul(lower.c_str() + v + 4, nullptr, 16);
+            if (p != std::wstring::npos) c.pid = (USHORT)wcstoul(lower.c_str() + p + 4, nullptr, 16);
+            if (!c.vid || !c.pid) continue;
+        }
         size_t mi = lower.find(L"&mi_");
         if (mi != std::wstring::npos) c.iface = (int)wcstol(lower.c_str() + mi + 4, nullptr, 16);
         out.push_back(std::move(c));
@@ -1093,13 +1160,23 @@ void PollAirPods(PollContext& ctx, bool refreshPaired) {
     const auto now = GetTickCount64();
     // Rotating BLE addresses cannot prove ownership. Only models paired with this PC are used, with
     // the strongest recent broadcast of each, labelled as unverified (it can come from someone else's
-    // AirPods of the same model).
+    // AirPods of the same model). Broadcasts arrive every 1-2 s, so the strongest one heard in the last
+    // 10 s wins, and an address that went quiet yields to a weaker active one; without any, the latest.
+    constexpr ULONGLONG kActiveMs = 10000;
     std::map<uint16_t, Seen> strongest;
     for (const auto& [address, seen] : s->seen) {
         if (now - seen.when > 120000 || !g_paired.count(seen.battery.model)) continue;
         auto it = strongest.find(seen.battery.model);
-        if (it == strongest.end() || seen.rssi > it->second.rssi || now - it->second.when > 15000)
+        if (it == strongest.end()) {
             strongest[seen.battery.model] = seen;
+            continue;
+        }
+        const Seen& best = it->second;
+        const bool active = now - seen.when < kActiveMs, bestActive = now - best.when < kActiveMs;
+        if ((active && !bestActive) ||
+            (active && bestActive && (seen.rssi > best.rssi || (seen.rssi == best.rssi && seen.when > best.when))) ||
+            (!active && !bestActive && seen.when > best.when))
+            it->second = seen;
     }
     for (const auto& [model, seen] : strongest) {
         const auto& b = seen.battery;
@@ -1164,56 +1241,249 @@ void RefreshAirPods(std::vector<DeviceStatus>& v) {
     }
 }
 
+namespace wb_driver_ajazz_aula_receivers {
+// AJAZZ AJ200 / AJ200P receivers, the SONiX FEFC keyboard receiver and VGN Dragonfly Turbo mice. Untested here.
+
+// AJAZZ AJ200 / AJ200P "NL AI" mice on their 2.4 GHz receivers (VID 363C, e.g. 363C:ED0A). Protocol as documented
+// by OpenMouse mouse-protocol (AGPL-3.0, docs/ajazz-aj200p.md and src/ajazz/aj200p.ts; hardware-checked there on
+// the ED1C receiver only). Vendor collection FFA0:0002, 128-byte input and output reports:
+//   request  0B 13 00 ...                13 = read identity and battery
+//   reply    0A|0B 13 LEN 00 <payload>   00 = ok; payload [13] charging, [14] level %, [16] 1 = wireless
+void PollAjazzAj200p(PollContext& ctx) {
+    constexpr USHORT kVid = 0x363C;
+    const USHORT receivers[] = { 0xED00, 0xED05, 0xED08, 0xED0A, 0xED0C, 0xED1C, 0xED1E, 0xED26,
+                                 0xFC08, 0xFC0A, 0xFC0C, 0xFC1C, 0xFC1E, 0xFC26 };
+    for (USHORT pid : receivers) {
+        if (ctx.IsClaimed(kVid, pid)) continue;
+        auto colls = ctx.Find(kVid, pid, [](const HidColl& c) {
+            return c.page() == 0xFFA0 && c.usage() == 0x0002 && c.inLen() == 128 && c.outLen() == 128;
+        });
+        if (colls.empty()) continue;
+        DeviceStatus s;
+        s.key = L"aj200p:" + Hex4(pid);
+        s.name = HidProduct(*colls[0]);
+        if (s.name.empty()) s.name = L"AJAZZ AJ200 mouse";
+        s.kind = DeviceKind::Mouse;
+        s.via = L"2.4 GHz receiver";
+        s.graceSec = 1800;
+        s.connected = false;
+        for (const HidColl* c : colls) {
+            HidDev d;
+            if (!d.Open(*c)) continue;
+            if (AskHid(d, { 0x0B, 0x13, 0x00 }, 500, [&](const std::vector<BYTE>& r) {
+                    if (r.size() < 21 || (r[0] != 0x0A && r[0] != 0x0B) || r[1] != 0x13 || r[2] < 18 || r[3] != 0) return false;
+                    if (r[18] < 1 || r[18] > 100) return false;
+                    s.percent = r[18];
+                    s.charging = r[20] != 1 && r[17] == 1;
+                    s.connected = true;
+                    return true;
+                }))
+                break;
+        }
+        ctx.Add(s, kVid, pid);
+    }
+}
+
+// AJAZZ AK820 MAX, AULA F87 Pro V2C and other keyboards on the SONiX 2.4 GHz receiver 0C45:FEFC. Protocol as
+// documented by HaloBattery (MIT, providers/aula.py: recovered from AULA HUB and confirmed on an F87 Pro V2C on
+// this receiver). Vendor collection FF80:0001, 33-byte reports (report ID 0 + 32 bytes):
+//   request  AA 10 00 ...
+//   reply    55 10 .. ... LL ...     LL (byte 25 of the 32) = level 1..100
+// No charging state. A keyboard that is off or asleep does not answer; it is then not listed (the last level
+// is kept, dimmed).
+void PollSonixFefc(PollContext& ctx) {
+    constexpr USHORT kVid = 0x0C45, kPid = 0xFEFC;
+    if (ctx.IsClaimed(kVid, kPid)) return;
+    auto colls = ctx.Find(kVid, kPid, [](const HidColl& c) {
+        return c.page() == 0xFF80 && c.usage() == 0x0001 && c.inLen() == 33 && c.outLen() == 33;
+    });
+    for (const HidColl* c : colls) {
+        HidDev d;
+        if (!d.Open(*c)) continue;
+        int level = -1;
+        auto accept = [&](const std::vector<BYTE>& r) {
+            if (r.size() <= 25 || r[0] != 0x55 || r[1] != 0x10 || r[25] < 1 || r[25] > 100) return false;
+            level = r[25];
+            return true;
+        };
+        if (!AskHid(d, { 0x00, 0xAA, 0x10 }, 750, accept) && !AskHid(d, { 0x00, 0xAA, 0x10 }, 750, accept)) continue;
+        DeviceStatus s;
+        s.key = L"aula-hub:fefc";
+        std::wstring name = HidProduct(*c), lower = name;
+        for (auto& ch : lower) ch = (wchar_t)towlower(ch);
+        bool generic = name.empty() || lower.find(L"2.4g") != std::wstring::npos || lower.find(L"dongle") != std::wstring::npos ||
+                       lower.find(L"receiver") != std::wstring::npos;
+        s.name = generic ? L"Wireless keyboard" : name;
+        s.kind = DeviceKind::Keyboard;
+        s.via = L"2.4 GHz receiver";
+        s.percent = level;
+        s.graceSec = 1800;
+        ctx.Add(s, kVid, kPid);
+        return;
+    }
+}
+
+// VGN Dragonfly Turbo mice on their 2.4 GHz receivers (VID 391D, VGN HUB's "kc2" family). Protocol from MyFinder
+// (github.com/wushuai0802/myfinder-device-battery, engine/providers/vgn_kc2.py, from VGN HUB's driver), as ported in
+// VGN HUB. Vendor collection FFC1:0001, numbered 64-byte reports:
+//   request  B3 06 00 ...      device info (read only)
+//   reply    B4 06 ... [20]    bits 0..6 = level %, 0 = asleep. No charging state.
+void PollVgnTurbo(PollContext& ctx) {
+    constexpr USHORT kVid = 0x391D;
+    struct Mouse { USHORT pid; const wchar_t* name; };
+    const Mouse mice[] = {
+        { 0x1A20, L"VGN Dragonfly 3 Turbo" },        { 0x1A21, L"VGN Dragonfly 3 Turbo+" },
+        { 0x1A22, L"VGN Dragonfly F1 V5 Turbo" },    { 0x1A23, L"VGN Dragonfly F1 V5 Turbo+" },
+        { 0x1A35, L"VGN Dragonfly 3 MINI Turbo" },   { 0x1A36, L"VGN Dragonfly 3 MINI Turbo+" },
+        { 0x1A3B, L"VGN Dragonfly F1 V5 Air Turbo" }, { 0x1A3C, L"VGN Dragonfly F1 V5 Air Turbo+" },
+        { 0x1A3E, L"VGN Dragonfly 3 RT+" },
+    };
+    for (const Mouse& m : mice) {
+        if (ctx.IsClaimed(kVid, m.pid)) continue;
+        auto colls = ctx.Find(kVid, m.pid, [](const HidColl& c) {
+            return c.page() == 0xFFC1 && c.usage() == 0x0001 && c.inLen() == 64 && c.outLen() == 64;
+        });
+        if (colls.empty()) continue;
+        HidDev d;
+        if (!d.Open(*colls[0])) continue;
+        DeviceStatus s;
+        s.key = L"vgn:" + Hex4(m.pid);
+        s.name = m.name;
+        s.kind = DeviceKind::Mouse;
+        s.via = L"2.4 GHz receiver";
+        s.graceSec = 1800;
+        s.connected = false;
+        AskHid(d, { 0xB3, 0x06 }, 600, [&](const std::vector<BYTE>& r) {
+            if (r.size() < 21 || r[0] != 0xB4 || r[1] != 0x06) return false;
+            int level = r[20] & 0x7F;
+            if (level < 1 || level > 100) return false;
+            s.percent = level;
+            s.connected = true;
+            return true;
+        });
+        ctx.Add(s, kVid, m.pid);
+    }
+}
+
+}
+
+void PollAjazzAj200p(PollContext& ctx) { wb_driver_ajazz_aula_receivers::PollAjazzAj200p(ctx); }
+void PollSonixFefc(PollContext& ctx) { wb_driver_ajazz_aula_receivers::PollSonixFefc(ctx); }
+void PollVgnTurbo(PollContext& ctx) { wb_driver_ajazz_aula_receivers::PollVgnTurbo(ctx); }
 namespace wb_driver_akg {
 // AKG N9 Hybrid on its USB-C dongle (0ECB:20D9, Harman vendor id).
 // The dongle is an Airoha part and speaks Airoha's RACE protocol on the vendor collection FF13:0001
 // (interface 3), wrapped the same way as the Audeze Maxwell:
 //   request:  62-byte output report 06: [06][07][80][05 5A 03 00 D6 0C 00]
-//             = RACE command (05 5A), length 3, id 0x0CD6 (battery), agent 00
-//   answer:   62-byte input report 07, fetched with GetInputReport: [07][valid length][80] followed by recent
-//             RACE frames; the battery reply is [05 5D 05 00 D6 0C][status 00][agent][percent].
-//             With the headset off there is no battery reply in the valid part (only notifications 2C80 / 2CB1).
+//             = RACE command (05 5A), length 3, id 0x0CD6 (battery), agent 00; byte 1 = the 7 RACE bytes
+//   answer:   62-byte input report 07, fetched with GetInputReport: [07][valid length][80] followed by
+//             RACE bytes; the rest of the report is left over from earlier answers. A RACE frame can be split
+//             over several reports. The dongle acknowledges with 05 5B .. D6 0C, then replies
+//             [05 5D 05 00 D6 0C][status 00][agent][percent].
+//             With the headset off there is no battery reply (only notifications 2C80 / 2CB1).
 // Checked on an AKG N9 Hybrid playing music on the dongle: 05 5D 05 00 D6 0C 00 00 32 = 50 %, the level the
-// AKG Headphones app showed at the same time. The dongle also acknowledges with 05 5B ... D6 0C 00 and keeps
-// sending other RACE notifications (ids 0901, 2C80, 2C82, 2CB1) that are not needed here.
+// AKG Headphones app showed at the same time. The dongle also keeps sending other RACE notifications (ids
+// 0901, 2C80, 2C82, 2CB1) that are not needed here.
+// From a user who debugged it on real hardware:
+//   * queued unsolicited reports 07 are drained (until byte 1 is 0) before the query, so they are not
+//     taken for the answer;
+//   * the valid bytes of each report are put back together, and the 5D reply only counts after its 5B ack;
+//   * one retry, and a grace period so the reading survives multipoint / Bluetooth source switches;
+//   * a frame whose length bytes do not match (e.g. 06 08 80 ...) locks the dongle until it is replugged,
+//     so the request is built from its RACE bytes and checked before it is sent.
 // Only this single read-only query is sent. No charging flag is known.
 namespace {
 
 constexpr USHORT kVid = 0x0ECB, kN9HybridDongle = 0x20D9;
+constexpr USHORT kBatteryId = 0x0CD6;
+constexpr int kReportLen = 62;
 
-// The newest battery reply in a report 07 buffer, or -1. Byte 1 is the number of valid bytes from byte 3 on;
-// the rest of the report is left over from earlier answers. With the headset off the dongle stops answering
-// the query, but an old battery frame can still sit in that leftover tail, so it must not be read.
-int FindLevel(const std::vector<BYTE>& b) {
-    if (b.size() < 4) return -1;
-    size_t end = (std::min)(b.size(), (size_t)3 + b[1]);
-    int level = -1;
-    for (size_t i = 3; i + 8 < end; i++) {
-        if (b[i] != 0x05 || b[i + 1] != 0x5D || b[i + 2] != 0x05 || b[i + 3] != 0x00) continue;
-        if (b[i + 4] != 0xD6 || b[i + 5] != 0x0C || b[i + 6] != 0x00) continue;  // id 0x0CD6, status ok
-        if (b[i + 8] <= 100) level = b[i + 8];
-    }
-    return level;
+// Report 06 carrying one RACE frame: [06][RACE byte count][80][05 5A <len LE16> <payload>].
+std::vector<BYTE> BuildRequest() {
+    const BYTE payload[] = { (BYTE)kBatteryId, (BYTE)(kBatteryId >> 8), 0x00 };  // id, agent
+    std::vector<BYTE> race = { 0x05, 0x5A, (BYTE)sizeof(payload), 0x00 };
+    race.insert(race.end(), std::begin(payload), std::end(payload));
+    std::vector<BYTE> req(kReportLen, 0);
+    req[0] = 0x06;
+    req[1] = (BYTE)race.size();
+    req[2] = 0x80;
+    std::copy(race.begin(), race.end(), req.begin() + 3);
+    return req;
 }
 
-int ReadLevel(const HidColl& c) {
-    HidDev d;
-    if (!d.Open(c)) return -1;
-    std::vector<BYTE> req(c.outLen(), 0);
-    const BYTE q[] = { 0x06, 0x07, 0x80, 0x05, 0x5A, 0x03, 0x00, 0xD6, 0x0C, 0x00 };
-    std::copy(std::begin(q), std::end(q), req.begin());
-    if (!d.Write(req)) return -1;
+// True only for a report 06 whose wrapper count and RACE length agree with each other and the report size.
+bool WellFormed(const std::vector<BYTE>& req) {
+    if (req.size() != (size_t)kReportLen || req[0] != 0x06 || req[2] != 0x80) return false;
+    size_t n = req[1];
+    if (n < 4 || 3 + n > req.size() || req[3] != 0x05) return false;
+    size_t raceLen = req[5] | (req[6] << 8);
+    return raceLen + 4 == n;
+}
+
+// RACE frames put back together from the valid bytes of successive reports 07.
+struct Stream {
+    std::vector<BYTE> bytes;
+    bool acked = false;
     int level = -1;
+
+    void Add(const std::vector<BYTE>& r) {
+        if (r.size() < 4 || r[0] != 0x07 || r[1] == 0) return;
+        size_t end = (std::min)(r.size(), (size_t)3 + r[1]);
+        bytes.insert(bytes.end(), r.begin() + 3, r.begin() + end);
+        Parse();
+    }
+
+    void Parse() {
+        for (;;) {
+            if (bytes.empty()) return;
+            if (bytes[0] != 0x05) { bytes.erase(bytes.begin()); continue; }  // resync on the next frame start
+            if (bytes.size() < 4) return;
+            size_t len = bytes[2] | (bytes[3] << 8);
+            if (len > 256) { bytes.erase(bytes.begin()); continue; }  // not a frame header
+            if (bytes.size() < 4 + len) return;                     // rest of the frame still to come
+            BYTE type = bytes[1];
+            USHORT id = len >= 2 ? (USHORT)(bytes[4] | (bytes[5] << 8)) : 0;
+            if (id == kBatteryId && type == 0x5B) acked = true;
+            if (id == kBatteryId && type == 0x5D && acked && len >= 5 && bytes[6] == 0x00 && bytes[8] <= 100)
+                level = bytes[8];
+            bytes.erase(bytes.begin(), bytes.begin() + 4 + len);
+        }
+    }
+};
+
+// Empties the queue of unsolicited reports 07 (valid length 0 = nothing left). Bounded.
+void Drain(HidDev& d) {
+    for (int i = 0; i < 32; i++) {
+        std::vector<BYTE> r;
+        if (!d.GetInputReport(0x07, r) || r.size() < 2 || r[1] == 0) return;
+    }
+}
+
+int Exchange(HidDev& d, const std::vector<BYTE>& req) {
+    Drain(d);
+    if (!d.Write(req)) return -1;
+    Stream s;
     ULONGLONG end = GetTickCount64() + 600;  // the reply shows up within ~100 ms while the headset is on
     while (GetTickCount64() < end) {
         Sleep(15);
         std::vector<BYTE> r;
         if (!d.GetInputReport(0x07, r)) continue;
-        int l = FindLevel(r);
-        if (l >= 0) level = l;
-        if (level >= 0) break;
+        s.Add(r);
+        if (s.level >= 0) return s.level;
     }
-    return level;
+    return -1;
+}
+
+int ReadLevel(const HidColl& c) {
+    const std::vector<BYTE> req = BuildRequest();
+    if (!WellFormed(req) || c.outLen() != req.size()) return -1;  // never send a frame the dongle could choke on
+    HidDev d;
+    if (!d.Open(c)) return -1;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int level = Exchange(d, req);
+        if (level >= 0) return level;
+    }
+    return -1;
 }
 
 }  // namespace
@@ -1231,6 +1501,7 @@ void PollAkg(PollContext& ctx) {
         s.kind = DeviceKind::Headset;
         s.via = L"USB dongle";
         s.percent = level;
+        s.graceSec = 600;  // multipoint / Bluetooth source switches leave the dongle without answers for a while
         ctx.Add(s, kVid, kN9HybridDongle);
         break;
     }
@@ -1569,17 +1840,22 @@ namespace wb_driver_areson {
 //  * https://github.com/Doomguy-BFG9000/redragon-m913-battery-tray (M913 battery reader)
 //  * BatteryHub's capture of the official Redragon software against an M915RGB-WL on the 25A7:FA07
 //    receiver, which is what pinned down the two collections and the reply layout above.
-// Only the FA07/FA08 product ids are handled: the FA7B/FA7C family reports the level on a
-// different scale, and reporting it here would show a wrong percentage.
+// Only the FA07/FA08/FA99 product ids are handled: the FA7B/FA7C family reports the level on a
+// different scale, and reporting it here would show a wrong percentage. FA99 is the Xtrfy M4 RGB
+// Wireless (BatteryHub device request #2448, untested): its dump lists the same two collections,
+// if1 FF02:0002 with a 17-byte feature report and if1 FF01:0000 with 17-byte input reports.
 namespace {
 
 // One GetPower exchange. percent is 0..100, or -1 when the mouse never answered.
+// `flexible` also accepts the sibling Fantech reply layout (level 0..100 directly), used by some
+// 25A7 receivers such as the Xtrfy M4 (FA99): the level is then at byte 5/6 instead of byte 6 in
+// tens. Both variants answer the same read-only 08 04 request, so nothing new is sent to the mouse.
 struct Power {
     int percent = -1;
     bool charging = false;
 };
 
-bool QueryPower(HidDev& cmd, HidDev& reply, Power& out) {
+bool QueryPower(HidDev& cmd, HidDev& reply, Power& out, bool flexible) {
     std::vector<BYTE> req(17, 0);
     req[0] = 0x08;  // report id
     req[1] = 0x04;  // GetPower
@@ -1594,10 +1870,27 @@ bool QueryPower(HidDev& cmd, HidDev& reply, Power& out) {
         if (reply.Read(r, 1800) < 17) continue;  // asleep or out of range
         unsigned total = 0;
         for (BYTE b : r) total += b;
-        if ((total & 0xFF) != 0x55 || r[0] != 0x09 || r[1] != 0x04 || r[2] != 0x00 || r[6] > 10) continue;
-        out.percent = Clamp100(r[6] * 10);
-        out.charging = r[7] != 0;
-        return true;
+        if ((total & 0xFF) == 0x55 && r[0] == 0x09 && r[1] == 0x04 && r[2] == 0x00 && r[6] <= 10) {
+            out.percent = Clamp100(r[6] * 10);  // Areson: level in tens (0..10)
+            out.charging = r[7] != 0;
+            return true;
+        }
+        if (flexible) {
+            // Fantech-style reply: the command byte can be at index 0 or 1, and the level is
+            // a plain percentage. Accepted only for products we know need it (FA99).
+            auto plausible = [&](size_t level, size_t charge) {
+                if (r.size() <= charge) return false;
+                int p = r[level], c = r[charge];
+                if (p < 1 || p > 100 || c > 1) return false;
+                out.percent = p;
+                out.charging = c != 0;
+                return true;
+            };
+            if (r[0] == 0x04 && plausible(5, 6)) return true;
+            if (r[0] == 0x04 && plausible(4, 5)) return true;
+            if (r[1] == 0x04 && plausible(6, 7)) return true;
+        }
+        continue;
     }
     return false;
 }
@@ -1610,11 +1903,11 @@ bool Probe(PollContext& ctx, const HidColl& cmdColl, const HidColl& replyColl, U
     HidDev reply;
     if (!reply.Open(replyColl)) return false;
     Power p;
-    if (!QueryPower(cmd, reply, p)) return false;
+    if (!QueryPower(cmd, reply, p, pid == 0xFA99)) return false;
 
     DeviceStatus s;
     s.key = L"areson:" + Hex4(vid) + L":" + Hex4(pid);
-    s.name = L"Redragon wireless mouse";
+    s.name = pid == 0xFA99 ? L"Xtrfy M4 RGB Wireless" : L"Redragon wireless mouse";
     s.kind = DeviceKind::Mouse;
     s.via = L"2.4 GHz receiver";
     s.percent = p.percent;
@@ -1628,7 +1921,7 @@ bool Probe(PollContext& ctx, const HidColl& cmdColl, const HidColl& replyColl, U
 
 void PollAreson(PollContext& ctx) {
     for (auto [vid, pid] : ctx.Products(0x25A7)) {
-        if (pid != 0xFA07 && pid != 0xFA08) continue;  // FA7B/FA7C report the level on another scale
+        if (pid != 0xFA07 && pid != 0xFA08 && pid != 0xFA99) continue;  // FA7B/FA7C report the level on another scale
         bool done = false;
         for (const HidColl* c : ctx.Find(vid, pid, [](const HidColl& c) {
                  return c.iface == 1 && c.page() == 0xFF02 && c.usage() == 0x0002 && c.featLen() >= 17;
@@ -1933,6 +2226,7 @@ namespace {
 
 const USHORT kVid = 0x373B;
 const USHORT kNanoDongle = 0x1216;
+const USHORT kNkCable = 0x124C;  // VXE R1 NK on its USB-C cable (PR #100)
 const USHORT kNano8kDongle = 0x1178;
 const USHORT kZeroCable = 0x1154;
 
@@ -2051,24 +2345,34 @@ void PollNano8k(PollContext& ctx) {
 void PollAtkBitmouse(PollContext& ctx) {
     PollZero(ctx);
     PollNano8k(ctx);
-    if (ctx.IsClaimed(kVid, kNanoDongle)) return;
-    for (const HidColl* c : ctx.Find(kVid, kNanoDongle, [](const HidColl& c) {
-             return c.page() == 0xFF05 && c.usage() == 0x0001 && c.outLen() >= 64 && c.inLen() >= 8;
-         })) {
-        HidDev d;
-        if (!d.Open(*c)) continue;
-        int level = Query(d, 0x07);
-        if (level < 1 || level > 100) continue;  // asleep / off, or no valid reading
-        DeviceStatus s;
-        s.key = L"atknk:" + Hex4(kNanoDongle);
-        s.name = L"ATK / VXE NK mouse";  // the dongle is shared by several NearLink models
-        s.kind = DeviceKind::Mouse;
-        s.via = L"2.4 GHz receiver";
-        s.graceSec = 1800;  // the dongle stops answering while the mouse sleeps: keep the last value
-        s.percent = level;
-        s.charging = Query(d, 0x0F) == 1;
-        ctx.Add(s, kVid, kNanoDongle);
-        break;
+    // The VXE R1 NK on its USB-C cable (373B:124C, PR #100) answers the same NearLink frames, target 01, on
+    // the same FF05:0001 collection. The cable is tried first so an idle dongle cannot hand back a stale
+    // reading while the mouse is wired; both report under the dongle's key, so charging is one entry.
+    for (USHORT pid : { kNkCable, kNanoDongle }) {
+        if (ctx.IsClaimed(kVid, pid)) continue;
+        const bool wired = pid == kNkCable;
+        bool added = false;
+        for (const HidColl* c : ctx.Find(kVid, pid, [](const HidColl& c) {
+                 return c.page() == 0xFF05 && c.usage() == 0x0001 && c.outLen() >= 64 && c.inLen() >= 8;
+             })) {
+            HidDev d;
+            if (!d.Open(*c)) continue;
+            int level = Query(d, 0x07);
+            if (level < 1 || level > 100) continue;  // asleep / off, or no valid reading
+            DeviceStatus s;
+            s.key = L"atknk:" + Hex4(kNanoDongle);
+            std::wstring product = wired ? HidProduct(*c) : L"";
+            s.name = product.empty() ? L"ATK / VXE NK mouse" : product;  // the dongle is shared by several models
+            s.kind = DeviceKind::Mouse;
+            s.via = wired ? L"USB cable" : L"2.4 GHz receiver";
+            s.graceSec = 1800;  // the dongle stops answering while the mouse sleeps: keep the last value
+            s.percent = level;
+            s.charging = wired || Query(d, 0x0F) == 1;
+            ctx.Add(s, kVid, pid);
+            added = true;
+            break;
+        }
+        if (added && wired) ctx.Claim(kVid, kNanoDongle);  // the mouse is listed once, from its cable
     }
 }
 
@@ -2118,6 +2422,10 @@ const Model kModels[] = {
     { L"VXE V87 2.4G Dongle", true },       { L"VXE V87", true },
     { L"VXE V87 RGB", true },
     { L"Wireless Gaming Keyboard", false },  // generic receiver name (Feker Alice80 and others)
+    // Wobkey Rainy 75, first hardware: the same Evision controller under Wobkey's name, on the
+    // cable id (320F:5055) rather than the 36B0 ids of the Rainy75 V2. It answered
+    // 0x1A with the level in r[8] on hardware while plugged in.
+    { L"Rainy 75", false },
 };
 
 const Model* FindModel(std::wstring& name) {
@@ -2272,6 +2580,116 @@ void PollAtkKeyboard(PollContext& ctx) {
 }
 
 void PollAtkKeyboard(PollContext& ctx) { wb_driver_atk_keyboard::PollAtkKeyboard(ctx); }
+namespace wb_driver_atk_mercury {
+// ATK Mercury I / M1 headset on its 373B:107C 2.4 GHz receiver. The receiver exposes a
+// 64-byte feature-report mailbox on FF22:0001 (mi_00/col02). Each command is sent with
+// SetFeature, followed by a 300 ms wait and GetFeature. The protocol and addresses come from
+// Joule PR #79: https://github.com/DillanCidral/Joule/pull/79
+// Both commands are reads: AA 01 returns the firmware signature, AA 03 00 01 04 <address, big endian>
+// returns the 4-byte value at that address (AA 03 04 <value, little endian>).
+namespace {
+
+constexpr USHORT kVid = 0x373B, kPid = 0x107C, kReceiverVersion = 0x0005;
+constexpr DWORD kPowerPointerAddress = 0x0100FE94;
+constexpr DWORD kExpectedPowerPointer = 0x0100FE5C;
+constexpr DWORD kCapacityAddress = 0x0100FE78;
+
+bool IsMercuryCollection(const HidColl& c) {
+    std::wstring path = c.path;
+    std::transform(path.begin(), path.end(), path.begin(), towlower);
+    return c.version == kReceiverVersion && c.page() == 0xFF22 && c.usage() == 0x0001 &&
+           c.featLen() == 64 && path.find(L"&mi_00&col02") != std::wstring::npos;
+}
+
+bool Query(HidDev& d, const std::vector<BYTE>& request, std::vector<BYTE>& reply) {
+    if (request.size() != 64 || !d.SetFeature(request)) return false;
+    Sleep(300);
+    return d.GetFeature(request[0], reply) && reply.size() == 64;
+}
+
+bool KnownFirmwareReply(const std::vector<BYTE>& reply) {
+    static const BYTE joule[] = { 0xAA, 0x01, 0x00, 0x00, 0x00, 0x07 };
+    static const BYTE mercuryM1[] = {
+        0xAA, 0x01, 0x00, 0x00, 0x01, 0x03, 0xFF, 0x25, 0x05, 0x08, 0x11, 0x34
+    };
+    return reply.size() == 64 &&
+           (std::equal(std::begin(joule), std::end(joule), reply.begin()) ||
+            std::equal(std::begin(mercuryM1), std::end(mercuryM1), reply.begin()));
+}
+
+std::vector<BYTE> MemoryRequest(DWORD address) {
+    std::vector<BYTE> request(64, 0);
+    request[0] = 0xAA;
+    request[1] = 0x03;
+    request[3] = 0x01;
+    request[4] = 0x04;
+    request[5] = (BYTE)(address >> 24);
+    request[6] = (BYTE)(address >> 16);
+    request[7] = (BYTE)(address >> 8);
+    request[8] = (BYTE)address;
+    return request;
+}
+
+bool ParseMemoryReply(const std::vector<BYTE>& reply, DWORD& value) {
+    if (reply.size() != 64 || reply[0] != 0xAA || reply[1] != 0x03 || reply[2] != 0x04)
+        return false;
+    value = (DWORD)reply[3] | ((DWORD)reply[4] << 8) | ((DWORD)reply[5] << 16) |
+            ((DWORD)reply[6] << 24);
+    return true;
+}
+
+bool ReadBattery(const HidColl& c, int& percent) {
+    HidDev d;
+    if (!d.OpenFeatureOnly(c)) return false;
+
+    std::vector<BYTE> request(64, 0), reply;
+    request[0] = 0xAA;
+    request[1] = 0x01;
+    if (!Query(d, request, reply) || !KnownFirmwareReply(reply)) return false;
+
+    DWORD value = 0;
+    if (!Query(d, MemoryRequest(kPowerPointerAddress), reply) ||
+        !ParseMemoryReply(reply, value) || value != kExpectedPowerPointer)
+        return false;
+
+    if (!Query(d, MemoryRequest(kCapacityAddress), reply) ||
+        !ParseMemoryReply(reply, value) || value > 100)
+        return false;
+    percent = (int)value;
+    return true;
+}
+
+}  // namespace
+
+void PollAtkMercury(PollContext& ctx) {
+    if (ctx.IsClaimed(kVid, kPid)) return;
+
+    bool present = false;
+    for (const HidColl& c : ctx.colls)
+        present |= c.vid == kVid && c.pid == kPid;
+    if (!present) return;
+
+    // This VID:PID belongs to the headset receiver even if its firmware or collection layout is
+    // unknown. Keep later drivers from sending an unrelated protocol to it.
+    ctx.Claim(kVid, kPid);
+    for (const HidColl* c : ctx.Find(kVid, kPid, IsMercuryCollection)) {
+        int percent = -1;
+        if (!ReadBattery(*c, percent)) continue;
+
+        DeviceStatus s;
+        s.key = L"atk_mercury:107C";
+        s.name = L"ATK Mercury I / M1";
+        s.kind = DeviceKind::Headset;
+        s.via = L"2.4 GHz receiver";
+        s.percent = percent;
+        ctx.Add(s, kVid, kPid);
+        return;
+    }
+}
+
+}
+
+void PollAtkMercury(PollContext& ctx) { wb_driver_atk_mercury::PollAtkMercury(ctx); }
 namespace wb_driver_atk_serial {
 // ATK N9 Pro (VID 373B: dongle 11CB, wired 11CA) and first-generation N9 Ultra (dongle 1204,
 // wired 1203) headsets. Unlike other headsets they are not queried over HID but over a USB
@@ -2413,16 +2831,27 @@ namespace wb_driver_audeze {
 // Audeze Maxwell headsets (VID 3329) on the USB dongle or the USB-C cable.
 // Ported from HaloBattery (github.com/HeyOkay/HaloBattery, providers/audeze.py, MIT; the dongle 4B19 and the
 // cable 4B1A were tested there on hardware), whose packets come from HeadsetControl
-// (lib/devices/audeze_maxwell.hpp).
+// (lib/devices/audeze_maxwell.hpp). The Xbox dongle 4B18 and the Xbox cable 4B1E were tested with BatteryHub;
+// captured frames and the protocol notes are in its docs/audeze_maxwell.md.
 //   Vendor collection FF13:0001. Request: 62-byte output report 06; answer: 62-byte input report 07,
 //   fetched with GetInputReport. The answer is a rolling buffer of recent replies, so it is scanned for the
 //   battery marker D6 0C 00 00 <percent>.
+//   Byte 1 of an answer is the length of the new data in it, and 0 means "nothing new yet" whatever the other
+//   bytes hold (HeadsetControl, lib/devices/audeze_maxwell_device.hpp). The headset answers after 60-120 ms, so
+//   three reads 60 ms apart are always made, and while no battery marker has come the dongle is read up to 10
+//   times (about 0.6 s) before this poll gives up.
 // Only the single battery query (attribute 0x0CD6) is sent, which HaloBattery measured to be enough on the
 // dongle and the cable. HaloBattery falls back to HeadsetControl's 14-packet initialisation, which contains
 // one packet it could not confirm to be a pure read, so that fallback is deliberately left out here.
-// With no headset linked the dongle names itself "... Dongle" and keeps answering with a stale value, so it
-// is not asked then. There is no charging flag: a Maxwell always charges on its USB-C cable, so the cable
-// answering means charging.
+// With no headset linked the dongle names itself "... Dongle" ("Audeze Maxwell XBOX Dongle" for the Xbox one)
+// and keeps answering with a stale value, so it is not asked then. There is no charging flag: a Maxwell always
+// charges on its USB-C cable, so the cable answering means charging.
+// Stuck dongle: a dongle can stop passing requests to the headset while audio keeps playing. It then answers
+// every request with an empty frame (07 00 80 00 ...) until it is unplugged and plugged back in; no request is
+// known to bring it back. Seen on the Xbox dongle 4B18 (HaloBattery PR #107, and in BatteryHub testing), on
+// a Maxwell 2 dongle (HeadsetControl issue #573) and likely in HeadsetControl issue #460. One such poll is shown
+// as asleep (a headset that is just waking up); from the second in a row the dongle is shown with no level and
+// the advice to replug it, instead of "asleep" forever.
 namespace {
 
 constexpr USHORT kVid = 0x3329;
@@ -2430,48 +2859,69 @@ struct Model { USHORT pid; bool cable; const wchar_t* name; };
 const Model kModels[] = { { 0x4B1A, true, L"Audeze Maxwell" }, { 0x4B1E, true, L"Audeze Maxwell" },  // cables first: the direct connection wins
                           { 0x4B19, false, L"Audeze Maxwell" }, { 0x4B18, false, L"Audeze Maxwell" },
                           { 0x4B29, false, L"Audeze Maxwell 2" }, { 0x4B28, false, L"Audeze Maxwell 2" } };
+constexpr int kReads = 3;       // always made: the answer can arrive a little later; the newest frame counts
+constexpr int kMaxReads = 10;   // while no battery marker has come
+constexpr int kStuckPolls = 2;  // polls in a row with only empty frames before a dongle counts as stuck
 
-// Only the valid part of the report is scanned: as with the AKG dongle's report, byte 1 is the number of valid
-// bytes from byte 3 on, and the tail can hold an old battery reply.
+// The acknowledgement 5B 03 00 D6 0C <status 00> is not a level, although it looks like the marker with 0% when
+// zero padding follows it in a frame of its own; the result is 5D 05 00 D6 0C 00 00 <percent>.
+bool IsAcknowledgement(const std::vector<BYTE>& b, size_t i) {
+    return i >= 3 && b[i - 3] == 0x5B && b[i - 2] == 0x03 && b[i - 1] == 0x00;
+}
+
+// Only the new data (the byte 1 count, from byte 3 on) is scanned: the tail can hold an old battery reply.
 int FindLevel(const std::vector<BYTE>& b) {
     if (b.size() < 4) return -1;
     size_t end = (std::min)(b.size(), (size_t)3 + b[1]);
     for (size_t i = 3; i + 4 < end; i++)
-        if (b[i] == 0xD6 && b[i + 1] == 0x0C && b[i + 2] == 0x00 && b[i + 3] == 0x00 && b[i + 4] <= 100) return b[i + 4];
+        if (b[i] == 0xD6 && b[i + 1] == 0x0C && b[i + 2] == 0x00 && b[i + 3] == 0x00 && b[i + 4] <= 100 &&
+            !IsAcknowledgement(b, i))
+            return b[i + 4];
     return -1;
 }
 
-int ReadLevel(const HidColl& c) {
+// Input report 07 whose length byte says it carries nothing new.
+bool IsEmptyFrame(const std::vector<BYTE>& r) { return r.size() >= 3 && r[0] == 0x07 && r[1] == 0x00; }
+
+struct Reading {
+    int level = -1;
+    bool silent = false;  // the dongle answered, but every frame was empty
+};
+
+Reading ReadLevel(const HidColl& c) {
+    Reading out;
     HidDev d;
-    if (!d.Open(c)) return -1;
+    if (!d.Open(c)) return out;
     std::vector<BYTE> req(62, 0);
     BYTE q[] = { 0x06, 0x07, 0x80, 0x05, 0x5A, 0x03, 0x00, 0xD6, 0x0C };
     std::copy(std::begin(q), std::end(q), req.begin());
-    int level = -1;
-    for (int attempt = 0; attempt < 2; attempt++) {
-        if (!d.Write(req)) return -1;
-        for (int i = 0; i < 4; i++) {  // the answer can arrive a little later; the newest frame counts
-            Sleep(60);
-            std::vector<BYTE> r;
-            if (!d.GetInputReport(0x07, r)) continue;
-            int l = FindLevel(r);
-            if (l >= 0) level = l;
-            if (i >= 2 && level >= 0) return level;
-        }
-        if (level >= 0) return level;
+    if (!d.Write(req)) return out;
+    int frames = 0, empty = 0;
+    for (int i = 0; i < kMaxReads; i++) {  // up to ~0.6 s for a late answer
+        if (i >= kReads && (out.level >= 0 || frames == 0)) break;  // answered, or the dongle cannot be read
+        Sleep(60);
+        std::vector<BYTE> r;
+        if (!d.GetInputReport(0x07, r)) continue;
+        frames++;
+        if (IsEmptyFrame(r)) empty++;
+        int l = FindLevel(r);
+        if (l >= 0) out.level = l;
     }
-    return level;
+    out.silent = out.level < 0 && frames > 0 && empty == frames;
+    return out;
 }
 
 }  // namespace
 
 void PollAudeze(PollContext& ctx) {
     static std::map<USHORT, ULONGLONG> firstSeen;  // a headset reports 0% for a moment right after power-on
+    static std::map<USHORT, int> silentPolls;      // polls in a row with only empty frames (stuck dongle)
     for (const Model& m : kModels) {
         if (ctx.IsClaimed(kVid, m.pid)) continue;
         auto colls = ctx.Find(kVid, m.pid, [](const HidColl& c) { return c.page() == 0xFF13 && c.usage() == 0x0001 && c.inLen() > 0; });
         if (colls.empty()) {
             firstSeen.erase(m.pid);
+            silentPolls.erase(m.pid);
             continue;
         }
         std::wstring product = HidProduct(*colls[0]);
@@ -2480,9 +2930,12 @@ void PollAudeze(PollContext& ctx) {
         if (!m.cable && lower.size() >= 6 && lower.compare(lower.size() - 6, 6, L"dongle") == 0) {
             ctx.Claim(kVid, m.pid);  // no headset linked: nothing to read (and the stored value is stale)
             firstSeen.erase(m.pid);
+            silentPolls.erase(m.pid);
             continue;
         }
-        int level = ReadLevel(*colls[0]);
+        Reading r = ReadLevel(*colls[0]);
+        int& silent = silentPolls[m.pid];
+        silent = r.silent ? silent + 1 : 0;
         ULONGLONG now = GetTickCount64();
         if (!firstSeen.count(m.pid)) firstSeen[m.pid] = now;
         DeviceStatus s;
@@ -2491,10 +2944,12 @@ void PollAudeze(PollContext& ctx) {
         s.kind = DeviceKind::Headset;
         s.via = m.cable ? L"USB cable" : L"2.4 GHz dongle";
         s.graceSec = 300;
-        if (level < 0 || (level == 0 && now - firstSeen[m.pid] < 90000)) {
+        if (!m.cable && silent >= kStuckPolls) {
+            s.detailText = L"unplug the dongle and plug it back in";  // stuck: only a replug brings the answers back
+        } else if (r.level < 0 || (r.level == 0 && now - firstSeen[m.pid] < 90000)) {
             s.asleep = true;  // no reading yet (or the power-on 0%): keep the last value
         } else {
-            s.percent = level;
+            s.percent = r.level;
             s.charging = m.cable;
         }
         ctx.Add(s, kVid, m.pid);
@@ -3016,8 +3471,11 @@ void PollAula(PollContext& ctx) {
                 s.name = mchose ? L"MCHOSE wireless keyboard" : L"AULA wireless keyboard";
             s.kind = DeviceKind::Keyboard;
             s.via = L"2.4 GHz receiver";
-            s.percent = level;
             s.charging = (r[6] >> 4) == 1;  // high nibble: AULA's 0x10 cable flag, M HUB's chargeStatus
+            // With the cable in, the level stays where it was when charging began (an F84 read 17% for as
+            // long as it was wired), so it is not shown: the last known level is kept with the charging
+            // mark. 100 with the cable in is shown, as fully charged.
+            if (!s.charging || level == 100) s.percent = level;
             // An idle keyboard sometimes misses the 4 s deadline (4 of 15 polls on an F75 that was awake);
             // keep the last value instead of dropping the keyboard until the next poll.
             s.graceSec = 1800;
@@ -3063,6 +3521,69 @@ void PollAula(PollContext& ctx) {
 
 void PollAula(PollContext& ctx) { wb_driver_aula::PollAula(ctx); }
 
+namespace wb_driver_aula_headset {
+// AULA A7Pro 2.4 GHz receiver (38A6:0001, interface 0, FF90:0001, 64-byte reports).
+// AULA Audio Center 1.0.1.0 sends the read-only battery query 55 65 01, padded with zeros.
+// Verified on hardware via interrupt I/O. Reply bytes 2/3 are battery percent and power state:
+// 00 with the cable connected, 02 on battery. At 100% with the cable connected the charge light is
+// off, so 00 identifies external power rather than active charging; it is not reported as charging at 100%.
+namespace {
+
+constexpr USHORT kVid = 0x38A6, kPid = 0x0001;
+constexpr BYTE kReport = 0x55, kBattery = 0x65;
+constexpr int kReportLength = 64;
+
+bool IsBatteryCollection(const HidColl& c) {
+    return c.iface == 0 && c.page() == 0xFF90 && c.usage() == 0x0001 &&
+           c.inLen() == kReportLength && c.outLen() == kReportLength && c.featLen() == 0;
+}
+
+bool ReadBattery(const HidColl& c, int& percent, bool& externalPower) {
+    HidDev d;
+    if (!d.Open(c)) return false;
+    d.Flush();
+    const ULONGLONG deadline = GetTickCount64() + 750;
+    if (!d.Write({kReport, kBattery, 0x01}, 200)) return false;
+
+    std::vector<BYTE> r;
+    for (ULONGLONG now = GetTickCount64(); now < deadline; now = GetTickCount64()) {
+        if (d.Read(r, static_cast<int>(deadline - now)) < 0) break;
+        if (r.size() != kReportLength || r[0] != kReport || r[1] != kBattery || r[2] > 100 ||
+            (r[3] != 0x00 && r[3] != 0x02))
+            continue;
+        percent = r[2];
+        externalPower = r[3] == 0x00;
+        return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+void PollAulaHeadset(PollContext& ctx) {
+    if (ctx.IsClaimed(kVid, kPid)) return;
+    for (const HidColl* c : ctx.Find(kVid, kPid, IsBatteryCollection)) {
+        // AULA also uses this VID:PID and collection layout for the A700 (BatteryHub issue #3436).
+        if (HidProduct(*c) != L"AULA-A7Pro") continue;
+        int percent = -1;
+        bool externalPower = false;
+        if (!ReadBattery(*c, percent, externalPower)) continue;
+
+        DeviceStatus s;
+        s.key = L"aula:a7pro";
+        s.name = L"AULA A7Pro";
+        s.kind = DeviceKind::Headset;
+        s.via = L"2.4 GHz receiver";
+        s.percent = percent;
+        s.charging = externalPower && percent < 100;
+        ctx.Add(s, kVid, kPid);
+        break;
+    }
+}
+
+}
+
+void PollAulaHeadset(PollContext& ctx) { wb_driver_aula_headset::PollAulaHeadset(ctx); }
 namespace wb_driver_aula_mouse {
 // AULA X9 Ultra, verified on receiver 320F:22A0, FF1C:0092, 64-byte reports.
 // This receiver ID is shared with V9 mice, so do not infer the model from the ID.
@@ -3459,6 +3980,12 @@ namespace wb_driver_corsair {
 //    Property 0F = battery (0..1000), 10 = charge state (1 charging, 3 full), 12 = product id (as in OpenRGB). Target 08 is the device
 //    or receiver itself, 09+ are devices paired to a receiver. GET is read-only; we never switch the
 //    device into software mode.
+//    Slot routing: https://github.com/ckb-next/ckb-next/blob/master/src/daemon/usb_bragi.c
+//    and https://github.com/ckb-next/ckb-next/blob/master/src/daemon/keymap.c (process_input_urb).
+//    Requests use 08 | child id; replies identify that child as source 0..7.
+//    A receiver holds up to seven children (ids 1-7, targets 09..0F); its property 36 is a bitmask of the
+//    connected ones (bit i = child i), as ckb-next's bragi_update_dongle_subdevs reads it. A headset
+//    receiver such as the HS80 RGB Wireless (0A6B) can carry a Slipstream mouse in a later slot.
 //  * Compx mice (e.g. Corsair Sabre V2 Pro Ultralight Wireless, 1B1C:2B2A):
 //    17-byte report ID 08, command 03 = online status, command 04 = battery.
 //    Byte 6 = percent, byte 7 = charging, bytes 8-9 = millivolts, byte 16 = checksum.
@@ -3469,7 +3996,10 @@ namespace {
 
 const USHORT kVoidPids[] = { 0x1B1C, 0x1B27, 0x0A14, 0x0A16, 0x0A17, 0x0A1D, 0x0A1A, 0x1B2A, 0x1B23,
                              0x1B29, 0x0A55, 0x0A51, 0x0A52, 0x0A38, 0x0A4F, 0x0A2B, 0x0A75, 0x0A56 };
-const USHORT kBragiPids[] = { 0x2A08, 0x2A02, 0x0A97, 0x0A64, 0x0A62, 0x0A3E, 0x0A3D, 0x2B00 };
+// 2B22: the Scimitar Elite Wireless SE on its own USB cable (target 08 = the mouse itself; listed but
+// untested on the cable).
+// 1BDC / 1BA6: more Slipstream receivers with the same unnumbered GET.
+const USHORT kBragiPids[] = { 0x2A08, 0x2A02, 0x0A97, 0x0A64, 0x0A62, 0x0A3E, 0x0A3D, 0x2B00, 0x2B22, 0x1BDC, 0x1BA6 };
 
 // Corsair mice using the Compx battery protocol.
 struct CorsairCompxModel { USHORT pid; const wchar_t* name; };
@@ -3528,7 +4058,7 @@ private:
         else req = numbered_ ? std::vector<BYTE>{ 0x02, target, 0x02, prop } : std::vector<BYTE>{ 0x00, 0x02, target, 0x02, prop };
         d_.Flush();
         if (!d_.Write(req)) return false;
-        BYTE source = target == 0x08 ? 0x00 : 0x01;
+        BYTE source = target & 0x07;  // receiver = 0, paired slots 09/0A/0B = 1/2/3
         size_t o = plain ? 0 : 1;  // offset of the source byte in the reply
         ULONGLONG end = GetTickCount64() + timeoutMs;
         std::vector<BYTE> r;
@@ -3559,6 +4089,18 @@ const PairedModel kPairedModels[] = {
 const PairedModel* FindPaired(unsigned pid) {
     for (const auto& m : kPairedModels) if (m.pid == pid) return &m;
     return nullptr;
+}
+
+constexpr BYTE kPropChildren = 0x36;  // receiver: bitmask of connected children (bit i = child i)
+
+// The targets to ask on a receiver: the children its bitmask names, or children 1-3 when it does not
+// answer property 36. Target 08 (the device itself, wired / Bluetooth) is always asked last.
+std::vector<BYTE> Targets(bool haveBits, unsigned bits) {
+    std::vector<BYTE> t;
+    for (int i = 1; i <= 7; i++)
+        if (haveBits ? ((bits >> i) & 1) != 0 : i <= 3) t.push_back((BYTE)(0x08 | i));
+    t.push_back(0x08);
+    return t;
 }
 
 // Corsair Compx battery protocol (17-byte reports).
@@ -3642,7 +4184,9 @@ void PollCorsair(PollContext& ctx) {
             bool any = false;
             std::wstring product = HidProduct(*c);
             // Paired devices behind a receiver first, then the device itself (wired / Bluetooth).
-            for (BYTE target : { 0x09, 0x0A, 0x0B, 0x08 }) {
+            unsigned bits = 0;
+            bool haveBits = b.Get(0x08, kPropChildren, bits) && (bits & 0xFE) != 0;
+            for (BYTE target : Targets(haveBits, bits)) {
                 if (target == 0x08 && any) break;
                 unsigned level = 0;
                 bool ok = b.Get(target, 0x0F, level);
@@ -3655,19 +4199,30 @@ void PollCorsair(PollContext& ctx) {
                 // A receiver names itself, not the device behind it, and has mouse collections of its own.
                 // Property 12 is the paired device's product id (read-only); Corsair headsets use 0Axx.
                 unsigned devPid = 0;
-                if (target != 0x08 && b.Get(target, 0x12, devPid)) {
+                bool otherDevice = false;  // a paired device that is not a headset (Slipstream mouse / keyboard)
+                bool receiver = product.empty() || product.find(L"Receiver") != std::wstring::npos;
+                if (target != 0x08 && b.Get(target, 0x12, devPid) && devPid) {
                     if (const PairedModel* m = FindPaired(devPid)) {
                         s.name = m->name;
                         s.kind = m->kind;
                     } else if ((devPid >> 8) == 0x0A) {
                         s.kind = DeviceKind::Headset;
-                        if (product.find(L"Receiver") != std::wstring::npos) s.name = L"Corsair wireless headset";
+                        if (receiver) s.name = L"Corsair wireless headset";
+                    } else {
+                        otherDevice = true;
+                        // The receiver's own name ("... SLIPSTREAM WIRELESS USB Receiver") is not the device's.
+                        if (receiver) s.name = L"Corsair wireless device";
+                        if (s.kind == DeviceKind::Headset) s.kind = DeviceKind::Other;
                     }
                 }
                 // Corsair headsets and their receivers use product ids 0Axx (HS80 RGB receiver 0A6B names
                 // itself "... Wireless Gaming Receiver", and its collections look like a keyboard).
-                if (s.kind == DeviceKind::Other && (pid >> 8) == 0x0A) s.kind = DeviceKind::Headset;
-                if (s.kind == DeviceKind::Other) s.kind = KindFromCollections(ctx.colls, vid, pid);
+                // A mouse or keyboard behind a headset receiver keeps an unknown kind: those collections say nothing.
+                bool headsetReceiver = (pid >> 8) == 0x0A;
+                if (s.kind == DeviceKind::Other && headsetReceiver && !otherDevice) s.kind = DeviceKind::Headset;
+                if (s.kind == DeviceKind::Other && !(headsetReceiver && otherDevice)) s.kind = KindFromCollections(ctx.colls, vid, pid);
+                if (otherDevice && receiver && s.kind == DeviceKind::Mouse) s.name = L"Corsair wireless mouse";
+                if (otherDevice && receiver && s.kind == DeviceKind::Keyboard) s.name = L"Corsair wireless keyboard";
                 s.via = target == 0x08 ? L"USB / Bluetooth" : L"Corsair receiver";
                 s.percent = Clamp100((int)(level + 5) / 10);
                 unsigned charge = 0;
@@ -3684,6 +4239,99 @@ void PollCorsair(PollContext& ctx) {
 
 void PollCorsair(PollContext& ctx) { wb_driver_corsair::PollCorsair(ctx); }
 
+namespace wb_driver_crociris {
+// CROCIRIS X7 series wireless mice through their 8K receiver (36F9:AA20, "X7 Receiver 8K").
+// CROCIRIS is XIBERIA's mouse brand; the X7 and X7 Ultra Max ship with this receiver.
+//
+// Protocol read from the vendor's own WebHID driver (hub.crociris.com, its index-*.js bundle: the
+// "LE" codec with encodeMouseFrame/parseMouseFrame) and confirmed on hardware, showing 97% while
+// the mouse was linked through its receiver:
+//   vendor collection FF0A:0001, report id 0, 64 bytes of report data (65 with the leading id byte)
+//   request: AA <cmd> <len> 00 <payload...>   zero padded to the report length
+//   reply:   55 <cmd> <len> 00 <payload...>
+//   cmd 0x12 = GetDeviceStatus, empty payload, read-only
+//   reply payload[0] = charging (1 = yes), payload[1] = battery percent, payload[2] = full,
+//   payload[3] & 0x0F = link mode (1 = the mouse is linked through this receiver)
+// While the mouse sleeps the receiver keeps answering, but reports 0 for the level. A powered mouse
+// is never at 0%, so 0 is treated as a missing reading: the last value is kept, dimmed, until a
+// plausible level arrives.
+namespace {
+
+constexpr USHORT kVid = 0x36F9;
+constexpr USHORT kReceiver = 0xAA20;
+constexpr BYTE kRequestHeader = 0xAA;
+constexpr BYTE kReplyHeader = 0x55;
+constexpr BYTE kGetDeviceStatus = 0x12;
+constexpr int kPollBudgetMs = 1000;
+
+// HidDev::Read drops a leading 0 report id, so the reply starts at r[0] = 0x55 and payload[0] is r[4].
+bool ReadBattery(const HidColl& c, int& percent, bool& charging) {
+    HidDev d;
+    if (!d.Open(c)) return false;
+    d.Flush();
+    std::vector<BYTE> req(c.outLen(), 0);
+    req[0] = 0x00;  // unnumbered report: the buffer still starts with the id byte
+    req[1] = kRequestHeader;
+    req[2] = kGetDeviceStatus;
+    req[3] = 0x00;  // payload length
+    req[4] = 0x00;
+    if (!d.Write(req)) return false;
+
+    const ULONGLONG end = GetTickCount64() + kPollBudgetMs;
+    std::vector<BYTE> r;
+    while ((LONGLONG)end - (LONGLONG)GetTickCount64() > 0) {
+        int n = d.Read(r, 100);
+        if (n < 6 || r[0] != kReplyHeader || r[1] != kGetDeviceStatus) continue;
+        const int len = r[2];
+        if (len < 2 || n < 4 + len) continue;
+        if (r[4] > 1 || r[5] == 0 || r[5] > 100) continue;  // charging flag or level not plausible
+        charging = r[4] == 1;
+        percent = r[5];
+        return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+void PollCrociris(PollContext& ctx) {
+    if (ctx.IsClaimed(kVid, kReceiver)) return;
+    // The mouse sleeps on its own schedule; keep the last reading for the next poll.
+    static int lastPercent = -1;
+    static bool lastCharging = false;
+
+    for (const HidColl* c : ctx.Find(kVid, kReceiver, [](const HidColl& c) {
+             return c.page() == 0xFF0A && c.usage() == 0x0001 && c.inLen() >= 6 && c.outLen() >= 5;
+         })) {
+        int percent = -1;
+        bool charging = false;
+        const bool answered = ReadBattery(*c, percent, charging);
+        if (!answered) {
+            percent = lastPercent;
+            charging = lastCharging;
+        } else if (percent >= 0) {
+            lastPercent = percent;
+            lastCharging = charging;
+        }
+
+        DeviceStatus s;
+        s.key = L"crociris:x7";
+        s.name = HidProduct(*c);
+        if (s.name.empty()) s.name = L"CROCIRIS X7";
+        s.kind = DeviceKind::Mouse;
+        s.via = L"2.4 GHz receiver";
+        s.percent = percent;
+        s.charging = charging;
+        s.asleep = !answered;
+        s.graceSec = 1800;
+        ctx.Add(s, kVid, kReceiver);
+        return;
+    }
+}
+
+}
+
+void PollCrociris(PollContext& ctx) { wb_driver_crociris::PollCrociris(ctx); }
 namespace wb_driver_dareu {
 // DAREU EM901X receiver (260D:1074) and USB cable (260D:1090), verified on hardware.
 // Battery query from the official EM901X AIM-WL driver v1.0 (GetPower / SendCommand); protocol analysis:
@@ -3694,6 +4342,10 @@ namespace wb_driver_dareu {
 // Sharkoon Skiller SGM50W (260D:1125, BatteryHub issue #1377): Sharkoon's firmware updater for it is a Compx tool
 // (DeviceVidPid=260d1124, the ID it flashes over the cable) and the device exposes the same FF02:0002 feature-17 /
 // FF01:0000 input-17 pair, so the same query is sent. Not tested on hardware.
+// iRocks M31R (14A5:C009, Discord request): its dump lists the same Compx collections (FF02:0002 feature 17,
+// FF01:0000 input 17, plus FF03:0000 8/0 and FF04:0002 feature 8), so the same query is sent. Interface
+// numbers were not in the report, so any interface is accepted there. Not tested on hardware: the level is
+// read as a percentage like the EM901X; older Areson receivers send 0..10 in this byte instead.
 //
 // DAREU A84 keyboard (260D:0022, SONiX chip). From the official "DAREU A84 THREE MODE MECHANICAL
 // KEYBOARD V1.6" driver (dareu.com/pages/keyboard-driver): its launcher (DeviceDriver.exe, config
@@ -3703,9 +4355,10 @@ namespace wb_driver_dareu {
 //   then up to three reads until byte 15 is non-zero; byte 5 is the level in percent.
 // That is the launcher's only HID command, used just for its battery icon. No charging flag is read.
 
-// DAREU Togran protocol on receiver 260D:1131 and A980 Pro cable 260D:1148 (verified on hardware), read from DAREU's own driver
-// feature report 0A (65 bytes) on the consumer-control collection: [0A][slot<<4][len][class][cmd], reply echoes class/cmd
-// slot 0 class 00/A0 lists paired mice, slot n class 07/80 gives [7]=status [8]=level [9]=max, status 1 = charging
+// DAREU Togran protocol on receivers 260D:1131 and 260D:0042, A980 Pro cable 260D:1148 and EK75 Pro
+// cable 260D:0046 (verified on hardware), read from DAREU's own driver (dr.dareu.com, js/device/ohiddevice.js)
+// feature report 0A (65 bytes) on consumer-control: [0A][slot<<4][len][class][cmd], reply echoes class/cmd
+// slot 0 class 00/A0 lists paired devices, slot n class 07/80 gives [7]=status [8]=level [9]=max, status 1 = charging
 static bool TogranQuery(HidDev& dev, BYTE slot, BYTE len, BYTE cls, BYTE cmd, std::vector<BYTE>& r) {
     std::vector<BYTE> req(65, 0);
     req[0] = 0x0A;
@@ -3722,25 +4375,28 @@ static bool TogranQuery(HidDev& dev, BYTE slot, BYTE len, BYTE cls, BYTE cmd, st
     return false;
 }
 
-static void AddTogranBattery(PollContext& ctx, HidDev& dev, BYTE slot, USHORT pid, USHORT mousePid) {
+static void AddTogranBattery(PollContext& ctx, HidDev& dev, BYTE slot, USHORT pid, USHORT devicePid) {
     std::vector<BYTE> b;
     if (!TogranQuery(dev, slot, 4, 0x07, 0x80, b)) return;
     BYTE maxLevel = b[9] ? b[9] : 100;
     if (b[8] > maxLevel) return;
     DeviceStatus s;
-    s.key = L"dareu:260D:" + Hex4(pid) + (pid == mousePid ? L"" : L":" + Hex4(mousePid));
-    s.name = mousePid == 0x1148 ? L"DAREU A980 Pro" : L"DAREU " + Hex4(mousePid);
-    s.kind = DeviceKind::Mouse;
+    USHORT stablePid = (devicePid == 0x0046 && pid == 0x0046) ? 0x0042 : pid;
+    s.key = L"dareu:260D:" + Hex4(stablePid) + (stablePid == devicePid ? L"" : L":" + Hex4(devicePid));
+    s.name = devicePid == 0x1148   ? L"DAREU A980 Pro"
+             : devicePid == 0x0046 ? L"DAREU EK75 Pro"
+                                   : L"DAREU " + Hex4(devicePid);
+    s.kind = devicePid == 0x0046 ? DeviceKind::Keyboard : DeviceKind::Mouse;
     s.via = slot ? L"2.4 GHz receiver" : L"USB cable";
     s.percent = (int)b[8] * 100 / maxLevel;
     s.charging = b[7] == 1;
     ctx.Add(s, 0x260D, pid);
+    if (devicePid == 0x0046 && pid == 0x0046) ctx.Claim(0x260D, 0x0042);
 }
 
-// receiver 1131 lists mice by slot, the A980 Pro on its cable (1148) answers the battery query on slot 0.
-// while wired the receiver keeps the mouse listed with status 0, so it isn't shown twice
+// receivers 1131 and 0042 list paired devices by slot, cables answer on slot 0.
 static void PollDareuTogran(PollContext& ctx) {
-    for (USHORT pid : { USHORT(0x1131), USHORT(0x1148) }) {
+    for (USHORT pid : { USHORT(0x1131), USHORT(0x0046), USHORT(0x0042), USHORT(0x1148) }) {
         if (ctx.IsClaimed(0x260D, pid)) continue;
         auto colls = ctx.Find(0x260D, pid, [](const HidColl& c) {
             return c.page() == 0x000C && c.usage() == 1 && c.featLen() == 65;
@@ -3748,7 +4404,7 @@ static void PollDareuTogran(PollContext& ctx) {
         if (colls.size() != 1) continue;
         HidDev dev;
         if (!dev.OpenFeatureOnly(*colls[0])) continue;
-        if (pid != 0x1131) {
+        if (pid == 0x1148 || pid == 0x0046) {
             AddTogranBattery(ctx, dev, 0, pid, pid);
             continue;
         }
@@ -3797,21 +4453,79 @@ void PollDareuA84(PollContext& ctx) {
     }
 }
 
+// DAREU A950 Wing: USB cable 260D:1196, 2.4 GHz 8K receiver 260D:1154 (verified on hardware).
+// Compx 17-byte output report on FF02:0002; reply gives percent, charging flag and millivolts.
+void PollDareuA950Wing(PollContext& ctx) {
+    const USHORT vid = 0x260D;
+    const USHORT kCablePid = 0x1196;
+    const USHORT kReceiverPid = 0x1154;
+    // Cable comes before receiver; an answering cable claims the receiver so the mouse is listed once.
+    for (USHORT pid : { kCablePid, kReceiverPid }) {
+        if (ctx.IsClaimed(vid, pid)) continue;
+        auto colls = ctx.Find(vid, pid, [](const HidColl& c) {
+            return c.iface == 1 && c.page() == 0xFF02 && c.usage() == 2 && c.inLen() == 17 && c.outLen() == 17;
+        });
+        if (colls.size() != 1) continue;
+
+        HidDev dev;
+        if (!dev.Open(*colls[0])) continue;
+        std::vector<BYTE> req(17, 0), r;
+        req[0] = 0x08;
+        req[1] = 0x04;
+        req[16] = 0x49;
+        dev.Flush();
+        if (!dev.Write(req)) continue;
+        ULONGLONG end = GetTickCount64() + 1000;
+        for (int reports = 0; reports < 32; reports++) {
+            int left = (int)((LONGLONG)end - (LONGLONG)GetTickCount64());
+            if (left <= 0 || dev.Read(r, left) < 0) break;
+            if (r.size() != 17 || r[0] != 0x08 || r[1] != 0x04 || r[6] > 100) continue;
+            BYTE sum = 0;
+            for (BYTE b : r) sum += b;
+            if (sum != 0x55) continue;
+            DeviceStatus s;
+            s.key = L"dareu:260D:" + Hex4(kReceiverPid);
+            s.name = L"DAREU A950 Wing";
+            s.kind = DeviceKind::Mouse;
+            s.via = pid == kCablePid ? L"USB cable" : L"2.4 GHz receiver";
+            s.percent = r[6];
+            s.charging = r[7] != 0;
+            s.millivolts = (r[8] << 8) | r[9];
+            s.graceSec = 1800;
+            ctx.Add(s, vid, pid);
+            if (pid == kCablePid) ctx.Claim(vid, kReceiverPid);
+            break;
+        }
+    }
+}
+
 }  // namespace
 
 void PollDareu(PollContext& ctx) {
     PollDareuTogran(ctx);
     PollDareuA84(ctx);
-    const USHORT vid = 0x260D;
+    PollDareuA950Wing(ctx);
+    struct Compx {
+        USHORT vid, pid;
+        const wchar_t* name;
+        bool cable, anyInterface;
+    };
+    static const Compx kCompx[] = {
+        { 0x260D, 0x1090, L"DAREU EM901X", true, false },
+        { 0x260D, 0x1074, L"DAREU EM901X", false, false },
+        { 0x260D, 0x1125, L"Sharkoon Skiller SGM50W", false, false },
+        { 0x14A5, 0xC009, L"iRocks M31R", false, true },
+    };
     // Prefer a valid cable reading over potentially cached receiver telemetry.
     bool em901xRead = false;
-    for (USHORT pid : { USHORT(0x1090), USHORT(0x1074), USHORT(0x1125) }) {
+    for (const Compx& m : kCompx) {
+        const USHORT vid = m.vid, pid = m.pid;
         if (ctx.IsClaimed(vid, pid) || (em901xRead && pid == 0x1074)) continue;
-        auto inputs = ctx.Find(vid, pid, [](const HidColl& c) {
-            return c.iface == 1 && c.page() == 0xFF01 && c.usage() == 0 && c.inLen() == 17;
+        auto inputs = ctx.Find(vid, pid, [&m](const HidColl& c) {
+            return (m.anyInterface || c.iface == 1) && c.page() == 0xFF01 && c.usage() == 0 && c.inLen() == 17;
         });
-        auto features = ctx.Find(vid, pid, [](const HidColl& c) {
-            return c.iface == 1 && c.page() == 0xFF02 && c.usage() == 2 && c.featLen() == 17;
+        auto features = ctx.Find(vid, pid, [&m](const HidColl& c) {
+            return (m.anyInterface || c.iface == 1) && c.page() == 0xFF02 && c.usage() == 2 && c.featLen() == 17;
         });
         // Do not pair arbitrary collections when multiple devices share a product ID.
         if (inputs.size() != 1 || features.size() != 1) continue;
@@ -3831,13 +4545,13 @@ void PollDareu(PollContext& ctx) {
             if (r.size() != 17 || r[0] != 0x09 || r[1] != 0x04 || r[2] != 0 || r[6] > 100) continue;
             DeviceStatus s;
             s.key = L"dareu:" + Hex4(vid) + L":" + Hex4(pid);
-            s.name = pid == 0x1125 ? L"Sharkoon Skiller SGM50W" : L"DAREU EM901X";
+            s.name = m.name;
             s.kind = DeviceKind::Mouse;
-            s.via = pid == 0x1090 ? L"USB cable" : L"2.4 GHz receiver";
+            s.via = m.cable ? L"USB cable" : L"2.4 GHz receiver";
             s.percent = r[6];
             s.charging = r[7] != 0;
             ctx.Add(s, vid, pid);
-            em901xRead = pid != 0x1125;
+            em901xRead = vid == 0x260D && pid != 0x1125;
             break;
         }
     }
@@ -3957,9 +4671,11 @@ BYTE NrfChecksum(const std::vector<BYTE>& frame) {
     return static_cast<BYTE>((kNrfSum - sum) & 0xFF);
 }
 
-bool NrfReadBattery(HidDev& device, int& percent) {
+// op 0x41 asks over a receiver, 0x01 on the M3 PRO's own cable (072D), whose reply has not been seen to carry
+// the trailing checksum (as read off Darmoshark's software in a USB capture). reply[5] != 0 = charging.
+bool NrfReadBattery(HidDev& device, int& percent, bool& charging, BYTE op = 0x41) {
     std::vector<BYTE> request(kNrfFrame + 1, 0);  // [0] = report id 0
-    request[1] = 0x41;
+    request[1] = op;
     request[3] = 0x81;
     request[4] = 0x01;
     request[kNrfFrame] = NrfChecksum(std::vector<BYTE>(request.begin() + 1, request.end()));
@@ -3974,9 +4690,11 @@ bool NrfReadBattery(HidDev& device, int& percent) {
         const int n = device.Read(reply, waitMs);
         if (n == HidDev::kReadError) return false;
         if (n < static_cast<int>(kNrfFrame)) continue;
-        if (reply[0] != 0x41 || reply[2] != 0x8C || reply[3] != 0x01) continue;
-        if (reply[kNrfFrame - 1] != NrfChecksum(reply) || reply[6] > 100) continue;
+        if (reply[0] != op || reply[2] != 0x8C || reply[3] != 0x01) continue;
+        if (op == 0x41 && reply[kNrfFrame - 1] != NrfChecksum(reply)) continue;
+        if (reply[6] > 100 || (op == 0x01 && reply[6] == 0)) continue;
         percent = reply[6];
+        charging = reply[5] != 0;
         return true;
     }
     return false;
@@ -3984,25 +4702,37 @@ bool NrfReadBattery(HidDev& device, int& percent) {
 }  // namespace
 
 void PollDarmosharkNrf(PollContext& ctx) {
-    if (ctx.IsClaimed(kNrfVid, kNrfReceiver)) return;
-    for (const HidColl* coll : ctx.Find(kNrfVid, kNrfReceiver, [](const HidColl& c) {
-             return c.iface == 3 && c.page() == 0xFF0A && c.usage() == 1 &&
-                    c.inLen() == 65 && c.outLen() == 65;
-         })) {
-        // 1915 is Nordic's vendor id, which other brands' receivers use too.
-        if (HidProduct(*coll) != L"1K NRF Receiver") continue;
-        HidDev device;
-        int percent = 0;
-        if (!device.Open(*coll) || !NrfReadBattery(device, percent)) continue;
+    // M3S Pro on the Nordic 1K receiver (0723, interface 3), and the M3 PRO on its receivers 0725 / 0734 and its
+    // USB cable 072D, which share one entry (the cable is asked first and claims the receivers).
+    struct Link { USHORT pid; BYTE op; bool m3pro; };
+    for (const Link& l : { Link{ 0x072D, 0x01, true }, Link{ kNrfReceiver, 0x41, false }, Link{ 0x0725, 0x41, true }, Link{ 0x0734, 0x41, true } }) {
+        if (ctx.IsClaimed(kNrfVid, l.pid)) continue;
+        for (const HidColl* coll : ctx.Find(kNrfVid, l.pid, [&l](const HidColl& c) {
+                 return (l.pid != kNrfReceiver || c.iface == 3) && c.page() == 0xFF0A && c.usage() == 1 &&
+                        c.inLen() == 65 && c.outLen() == 65;
+             })) {
+            // 1915 is Nordic's vendor id, which other brands' receivers use too.
+            if (l.pid == kNrfReceiver && HidProduct(*coll) != L"1K NRF Receiver") continue;
+            HidDev device;
+            int percent = 0;
+            bool charging = false;
+            if (!device.Open(*coll) || !NrfReadBattery(device, percent, charging, l.op)) continue;
 
-        DeviceStatus status;
-        status.key = L"darmoshark:" + Hex4(kNrfVid) + L":" + Hex4(kNrfReceiver);
-        status.name = L"Darmoshark M3S Pro";
-        status.kind = DeviceKind::Mouse;
-        status.via = L"2.4 GHz receiver";
-        status.percent = percent;
-        ctx.Add(status, kNrfVid, kNrfReceiver);
-        return;
+            DeviceStatus status;
+            status.key = l.m3pro ? L"darmoshark:m3pro" : L"darmoshark:" + Hex4(kNrfVid) + L":" + Hex4(kNrfReceiver);
+            status.name = l.m3pro ? L"Darmoshark M3 PRO" : L"Darmoshark M3S Pro";
+            status.kind = DeviceKind::Mouse;
+            status.via = l.op == 0x01 ? L"USB cable" : L"2.4 GHz receiver";
+            status.percent = percent;
+            status.charging = l.m3pro && charging;
+            status.graceSec = l.m3pro ? 1800 : 0;
+            ctx.Add(status, kNrfVid, l.pid);
+            if (l.op == 0x01) {
+                ctx.Claim(kNrfVid, 0x0725);
+                ctx.Claim(kNrfVid, 0x0734);
+            }
+            break;
+        }
     }
 }
 
@@ -4064,11 +4794,9 @@ void PollEndgame(PollContext& ctx) {
         if (!d.OpenFeatureOnly(*c)) continue;
         std::vector<BYTE> r;
         int st = Command(d, 0xB4, 0x00, r);
-        if (st != 0x01 && st != 0x08 && st != 0x11) {
-            // Unexpected status or no answer: probe the dongle and the mouse once, then retry.
+        if (st != 0x01) {
             std::vector<BYTE> p;
-            Command(d, 0x0F, 0x01, p);
-            Command(d, 0x0F, 0x0F, p);
+            if (Command(d, 0x0F, 0x0F, p) != 0x01) Command(d, 0x0F, 0x01, p);
             st = Command(d, 0xB4, 0x00, r);
         }
         bool awake = st == 0x01 && r[16] <= 100;
@@ -4200,7 +4928,8 @@ void PollEndgameWe(PollContext& ctx) {
 
 void PollEndgameWe(PollContext& ctx) { wb_driver_endgame_we::PollEndgameWe(ctx); }
 namespace wb_driver_endorfy {
-// ENDORFY Viro Wireless headset on its 2.4 GHz dongle (3738:0072), BatteryHub issue #1398.
+// ENDORFY Viro Wireless headset (3738:0072), LIV Plus Wireless mouse (Compx 3299:00A7)
+// and Celeris 1800 keyboard (3738:00BB), all on their 2.4 GHz receivers.
 // No ENDORFY source documents this dongle. Its HID layout is the stock Airoha USB dongle one: a single
 // vendor collection FF13:0001 on interface 3 with 62-byte input and output reports (report 06 out,
 // report 07 in), next to the telephony and consumer collections. That is the layout the Audeze Maxwell,
@@ -4222,11 +4951,64 @@ namespace wb_driver_endorfy {
 namespace {
 
 constexpr USHORT kVid = 0x3738, kViroDongle = 0x0072;
+constexpr USHORT kLivVid = 0x3299, kLivDongle = 0x00A7;
+constexpr USHORT kCelerisDongle = 0x00BB;
 constexpr BYTE kOutId = 0x06, kInId = 0x07;
 constexpr size_t kReportLen = 62;
 constexpr BYTE kRaceHead = 0x05, kRaceIndication = 0x5D;
 constexpr USHORT kOpBattery = 0x0CD6;
 constexpr int kReads = 12, kReadDelayMs = 60;  // the answer arrives within ~40 ms on other Airoha dongles
+
+BYTE CompxChecksum(const BYTE* b) {
+    unsigned sum = 0;
+    for (int i = 0; i < 16; i++) sum += b[i];
+    return (BYTE)(0x55 - sum);
+}
+
+bool CompxQuery(HidDev& d, BYTE cmd, std::vector<BYTE>& r) {
+    std::vector<BYTE> req(17, 0);
+    req[0] = 0x08;
+    req[1] = cmd;
+    req[16] = CompxChecksum(req.data());
+    d.Flush();
+    if (!d.Write(req)) return false;
+    ULONGLONG end = GetTickCount64() + 500;
+    for (;;) {
+        int left = (int)((LONGLONG)end - (LONGLONG)GetTickCount64());
+        if (left <= 0 || d.Read(r, left) < 17) return false;
+        if (r[0] == 0x08 && r[1] == cmd && r[16] == CompxChecksum(r.data())) return true;
+    }
+}
+
+// Celeris 1800's 2.4 GHz receiver uses the read-only EVision keyboard battery request.
+// Report 04 echoes the 16-bit request id and command 1A; bytes 8 and 9 are level and charge state.
+bool ReadCelerisBattery(HidDev& d, DeviceStatus& s) {
+    static USHORT nextId = (USHORT)GetTickCount64();
+    if (!nextId) nextId = 1;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        USHORT id = nextId++;
+        if (!nextId) nextId = 1;
+        std::vector<BYTE> req(64, 0);
+        req[0] = 0x04;
+        req[1] = (BYTE)id;
+        req[2] = (BYTE)(id >> 8);
+        req[3] = 0x1A;
+        d.Flush();
+        if (!d.Write(req)) continue;
+        ULONGLONG end = GetTickCount64() + 500;
+        std::vector<BYTE> r;
+        while (true) {
+            int left = (int)((LONGLONG)end - (LONGLONG)GetTickCount64());
+            if (left <= 0 || d.Read(r, left) < 10) break;
+            if (r[0] != 0x04 || r[1] != (BYTE)id || r[2] != (BYTE)(id >> 8) || r[3] != 0x1A) continue;
+            if (r[4] || r[5] || r[6] || r[7] || r[8] > 100 || r[9] > 2) continue;
+            s.percent = r[8];
+            s.charging = r[9] != 0;
+            return true;
+        }
+    }
+    return false;
+}
 
 bool IsVendorCollection(const HidColl& c) {
     return c.page() == 0xFF13 && c.usage() == 0x0001 && c.inLen() == kReportLen && c.outLen() == kReportLen;
@@ -4273,6 +5055,60 @@ int ReadLevel(const HidColl& c) {
 }  // namespace
 
 void PollEndorfy(PollContext& ctx) {
+    // LIV Plus Wireless on its Compx 2.4 GHz receiver (the USB cable and Bluetooth use
+    // different identities and are left to the generic HID / Windows battery paths).
+    if (!ctx.IsClaimed(kLivVid, kLivDongle)) {
+        for (const HidColl* c : ctx.Find(kLivVid, kLivDongle, [](const HidColl& c) {
+                 return c.page() == 0xFF02 && c.usage() == 0x0002 && c.inLen() >= 17 && c.outLen() >= 17;
+             })) {
+            HidDev d;
+            if (!d.Open(*c)) continue;
+            DeviceStatus s;
+            std::vector<BYTE> r;
+            bool answered = CompxQuery(d, 0x03, r);
+            if (answered) s.connected = r[6] != 0;
+            if (!answered || s.connected) {
+                if (CompxQuery(d, 0x04, r)) {
+                    answered = true;
+                    s.connected = true;
+                    if (r[6] <= 100) s.percent = r[6];
+                    s.charging = r[7] != 0;
+                    s.millivolts = (r[8] << 8) | r[9];
+                } else if (answered && s.connected) {
+                    s.asleep = true;
+                }
+            }
+            if (!answered) continue;
+            if (!s.connected) { ctx.Claim(kLivVid, kLivDongle); break; }
+            s.key = L"endorfy:liv-plus";
+            s.name = L"ENDORFY LIV Plus Wireless";
+            s.kind = DeviceKind::Mouse;
+            s.via = L"2.4 GHz receiver";
+            s.graceSec = 1800;
+            ctx.Add(s, kLivVid, kLivDongle);
+            break;
+        }
+    }
+
+    // Celeris 1800 2.4 GHz receiver (3738:00BB), FF1C:0092 vendor collection.
+    if (!ctx.IsClaimed(kVid, kCelerisDongle)) {
+        for (const HidColl* c : ctx.Find(kVid, kCelerisDongle, [](const HidColl& c) {
+                 return c.page() == 0xFF1C && c.usage() == 0x0092 && c.inLen() == 64 && c.outLen() == 64;
+             })) {
+            HidDev d;
+            if (!d.Open(*c)) continue;
+            DeviceStatus s;
+            if (!ReadCelerisBattery(d, s)) continue;
+            s.key = L"endorfy:celeris-1800";
+            s.name = L"ENDORFY Celeris 1800";
+            s.kind = DeviceKind::Keyboard;
+            s.via = L"2.4 GHz receiver";
+            s.graceSec = 1800;
+            ctx.Add(s, kVid, kCelerisDongle);
+            break;
+        }
+    }
+
     if (ctx.IsClaimed(kVid, kViroDongle)) return;
     for (const HidColl* c : ctx.Find(kVid, kViroDongle, IsVendorCollection)) {
         int level = ReadLevel(*c);
@@ -4293,6 +5129,114 @@ void PollEndorfy(PollContext& ctx) {
 }
 
 void PollEndorfy(PollContext& ctx) { wb_driver_endorfy::PollEndorfy(ctx); }
+namespace wb_driver_fnatic_eweadn_x23 {
+// FNATIC BOLT and EWEADN X23 Pro.
+
+// FNATIC BOLT on its wireless receiver (2F0E:0203) or USB cable (2F0E:0204); from USBPcap captures. A read-only 0C query on the receiver's interface 1 (vendor collection
+// 00FF:0001, 65-byte reports) answers 0C LL (level %). The cable's own 0C reply can say 100 % all along, so it is
+// never asked: with the cable plugged in the mouse is shown on the cable, charging (inferred, not a hardware flag),
+// with the receiver's level, or the last receiver level for up to 15 minutes.
+void PollFnatic(PollContext& ctx) {
+    constexpr USHORT kVid = 0x2F0E, kReceiver = 0x0203, kCable = 0x0204;
+    static int lastLevel = -1;
+    static ULONGLONG lastAt = 0;
+    auto any = [](const HidColl&) { return true; };
+    bool cable = !ctx.Find(kVid, kCable, any).empty(), dongle = !ctx.Find(kVid, kReceiver, any).empty();
+    if (!cable && !dongle) return;
+    if ((cable && ctx.IsClaimed(kVid, kCable)) || (dongle && ctx.IsClaimed(kVid, kReceiver))) return;
+    int level = -1;
+    if (dongle) {
+        for (const HidColl* c : ctx.Find(kVid, kReceiver, [](const HidColl& c) {
+                 return c.iface == 1 && c.page() == 0x00FF && c.usage() == 0x0001 && c.inLen() == 65 && c.outLen() == 65;
+             })) {
+            HidDev d;
+            if (!d.Open(*c)) continue;
+            if (AskHid(d, { 0x00, 0x0C }, 1200, [&](const std::vector<BYTE>& r) {
+                    if (r.size() != 64 || r[0] != 0x0C || r[1] > 100) return false;
+                    level = r[1];
+                    return true;
+                }))
+                break;
+        }
+    }
+    ULONGLONG now = GetTickCount64();
+    if (level >= 0) {
+        lastLevel = level;
+        lastAt = now;
+    } else if (lastLevel >= 0 && now - lastAt <= 15 * 60 * 1000) {
+        level = lastLevel;
+    } else {
+        lastLevel = -1;
+    }
+    DeviceStatus s;
+    s.key = L"fnatic:bolt";
+    s.name = L"FNATIC BOLT";
+    s.kind = DeviceKind::Mouse;
+    s.via = cable ? L"USB cable" : L"2.4 GHz receiver";
+    s.graceSec = 60;
+    s.percent = level;
+    s.charging = cable && level != 100;
+    if (!cable && level < 0) s.connected = false;
+    ctx.Add(s, kVid, cable ? kCable : kReceiver);
+    if (cable) ctx.Claim(kVid, kCable);
+    if (dongle) ctx.Claim(kVid, kReceiver);
+}
+
+// EWEADN X23 Pro on its 2.4 GHz receiver (04F3:026F, "X23 Pro Receiver"). Protocol as documented by
+// eweadn-battery-tray (MIT, github.com/17iii/eweadn-battery-tray, EweadnBattery.cs), verified on real 04F3:026F
+// hardware: the 000A:0000 collection (32-byte input report) pushes
+// 04 01 02 02 LL ... (LL = level %) about every 5 s with nothing written. No charging flag. The handle stays open
+// between polls so the reports queue up.
+void PollEweadnX23(PollContext& ctx) {
+    constexpr USHORT kVid = 0x04F3, kPid = 0x026F;
+    static std::map<std::wstring, std::unique_ptr<HidDev>> open;
+    if (ctx.IsClaimed(kVid, kPid)) return;
+    auto colls = ctx.Find(kVid, kPid, [](const HidColl& c) { return c.page() == 0x000A && c.inLen() == 32; });
+    if (colls.empty()) {
+        open.clear();
+        return;
+    }
+    DeviceStatus s;
+    s.key = L"eweadn:026f";
+    s.name = L"EWEADN X23 Pro";
+    s.kind = DeviceKind::Mouse;
+    s.via = L"2.4 GHz receiver";
+    s.graceSec = 1800;
+    s.connected = false;
+    for (const HidColl* c : colls) {
+        auto& d = open[c->path];
+        bool fresh = !d;
+        if (fresh) {
+            d = std::make_unique<HidDev>();
+            if (!d->OpenReadOnly(*c)) { open.erase(c->path); continue; }
+        }
+        // A handle open since the last poll has queued every report: nothing there means the mouse is off.
+        ULONGLONG end = GetTickCount64() + (fresh ? 6000 : 0);
+        std::vector<BYTE> r;
+        int level = -1;
+        int n;
+        // Drain what queued since the last poll (the newest counts), then wait for one if nothing was there.
+        while ((n = d->Read(r, 30)) >= 0)
+            if (r.size() >= 5 && r[0] == 0x04 && (r[1] | r[2] | r[3]) && r[4] <= 100) level = r[4];
+        while (level < 0 && n != HidDev::kReadError) {
+            int left = (int)((LONGLONG)end - (LONGLONG)GetTickCount64());
+            if (left <= 0 || (n = d->Read(r, left)) < 0) break;
+            if (r.size() >= 5 && r[0] == 0x04 && (r[1] | r[2] | r[3]) && r[4] <= 100) level = r[4];
+        }
+        if (n == HidDev::kReadError) open.erase(c->path);  // e.g. replugged: reopened at the next poll
+        if (level >= 0) {
+            s.percent = level;
+            s.connected = true;
+            break;
+        }
+    }
+    ctx.Add(s, kVid, kPid);
+}
+
+}
+
+void PollFnatic(PollContext& ctx) { wb_driver_fnatic_eweadn_x23::PollFnatic(ctx); }
+void PollEweadnX23(PollContext& ctx) { wb_driver_fnatic_eweadn_x23::PollEweadnX23(ctx); }
 namespace wb_driver_fractal {
 // Fractal Design Scape headset (VID 36BC): 2.4 GHz dongle (PID 0001) or the headset itself on its
 // USB-C cable (PID 2001). Both expose a 64-byte vendor collection on usage page FF00 / usage 01.
@@ -4434,6 +5378,23 @@ namespace wb_driver_generic {
 //    Battery System "Absolute State Of Charge") in a feature or input report.
 //  * Bluetooth devices: Windows keeps the level it reads over HFP (classic) or the GATT Battery
 //    Service (LE) in a device property, the same value Settings > Bluetooth & devices shows.
+
+// Plausibility rules for battery levels read through the generic paths (the HID battery usage and
+// Windows' Bluetooth battery property), where the device itself is not known to any driver.
+namespace battery_sanity {
+
+// A device that answers at all is not at a true 0%: at an empty battery a mouse, keyboard or headset
+// stops working long before it could report it. A 0 there comes from a battery field the device
+// declares but never fills in (BatteryHub issue #9: a Promate SamoTri mouse always showed 0%). It is
+// shown as "no reading" instead of a false empty battery. A device charging at 0% is plausible and kept.
+inline int GenericLevel(int percent, bool charging) {
+    if (percent < 0 || percent > 100) return -1;
+    if (percent == 0 && !charging) return -1;
+    return percent;
+}
+
+}  // namespace battery_sanity
+
 namespace {
 
 bool IsBatteryUsage(USHORT page, USAGE usage) {
@@ -4487,10 +5448,25 @@ DeviceKind KindFromCategory(const std::wstring& c) {
 
 // Bluetooth LE keyboards that also expose a mouse collection (for the knob or macros), so
 // KindFromCollections would call them a mouse. Matched on the exact HID vid/pid seen on the LE link:
-// 3151:4013 Attack Shark K86 (Rongyuan firmware), 19F5:324A NuPhy WH80.
+// 3151:4013 Attack Shark K86 (Rongyuan firmware), 19F5:324A NuPhy WH80, 0C45:FEFE AJAZZ V83 Pro and
+// MINI60HE MAX-1 (both reuse their 2.4 GHz dongle's ids over Bluetooth).
 DeviceKind KindFromBleIds(USHORT vid, USHORT pid) {
     if (vid == 0x3151 && pid == 0x4013) return DeviceKind::Keyboard;
     if (vid == 0x19F5 && pid == 0x324A) return DeviceKind::Keyboard;
+    if (vid == 0x0C45 && pid == 0xFEFE) return DeviceKind::Keyboard;
+    return DeviceKind::Other;
+}
+
+// Same trap as above, but keyed off the collection layout instead of a fixed vid/pid list: a keyboard
+// with a knob or macro keys exposes one extra mouse collection, and KindFromCollections sees the
+// mouse first. A real mouse that emulates a few keyboard keys still has a single keyboard collection,
+// so two or more keyboard collections (usage page 0x01 / usage 0x06) mean this is a keyboard.
+DeviceKind KindFromDuplicateKeyboardCollections(const std::vector<HidColl>& all, USHORT vid, USHORT pid) {
+    int keyboards = 0;
+    for (const auto& c : all) {
+        if (c.vid != vid || c.pid != pid || c.page() != 0x01) continue;
+        if (c.usage() == 0x06 && ++keyboards >= 2) return DeviceKind::Keyboard;
+    }
     return DeviceKind::Other;
 }
 
@@ -4534,6 +5510,45 @@ std::wstring ContainerOf(const std::wstring& path) {
     return result;
 }
 
+// Charging state from the USB HID Battery System page (0x85) in the report that carried the level:
+// 0x44 Charging, 0x45 Discharging, 0x46 Fully Charged, 0xD0 AC Present, declared either as buttons or
+// as 1-bit / 8-bit values. Devices without these usages are left as not charging.
+void ReadHidCharge(HIDP_REPORT_TYPE type, PHIDP_PREPARSED_DATA pp, std::vector<BYTE>& report, DeviceStatus& s) {
+    bool charging = false, full = false, ac = false, discharging = false;
+    PCHAR buf = (PCHAR)report.data();
+    ULONG len = (ULONG)report.size();
+    ULONG max = HidP_MaxUsageListLength(type, 0x85, pp);
+    if (max) {
+        std::vector<USAGE> on(max);
+        ULONG count = max;
+        if (HidP_GetUsages(type, 0x85, 0, on.data(), &count, pp, buf, len) == HIDP_STATUS_SUCCESS) {
+            for (ULONG i = 0; i < count; i++) {
+                charging |= on[i] == 0x44;
+                discharging |= on[i] == 0x45;
+                full |= on[i] == 0x46;
+                ac |= on[i] == 0xD0;
+            }
+        }
+    }
+    USHORT n = 0;
+    if (HidP_GetValueCaps(type, nullptr, &n, pp) == HIDP_STATUS_BUFFER_TOO_SMALL && n) {
+        std::vector<HIDP_VALUE_CAPS> vc(n);
+        if (HidP_GetValueCaps(type, vc.data(), &n, pp) == HIDP_STATUS_SUCCESS) {
+            for (const auto& v : vc) {
+                USAGE u = v.IsRange ? v.Range.UsageMin : v.NotRange.Usage;
+                if (v.UsagePage != 0x85 || (u != 0x44 && u != 0x45 && u != 0x46 && u != 0xD0)) continue;
+                ULONG val = 0;
+                if (HidP_GetUsageValue(type, 0x85, v.LinkCollection, u, &val, pp, buf, len) != HIDP_STATUS_SUCCESS || !val) continue;
+                charging |= u == 0x44;
+                discharging |= u == 0x45;
+                full |= u == 0x46;
+                ac |= u == 0xD0;
+            }
+        }
+    }
+    s.charging = charging || full || (ac && !discharging);
+}
+
 }  // namespace
 
 void PollGenericHid(PollContext& ctx) {
@@ -4555,6 +5570,7 @@ void PollGenericHid(PollContext& ctx) {
         if (!HidD_GetPreparsedData(h, &pp)) { CloseHandle(h); continue; }
 
         int pct = -1;
+        DeviceStatus s;
         for (HIDP_REPORT_TYPE type : { HidP_Feature, HidP_Input }) {
             USHORT n = type == HidP_Feature ? c.caps.NumberFeatureValueCaps : c.caps.NumberInputValueCaps;
             USHORT len = type == HidP_Feature ? c.featLen() : c.inLen();
@@ -4578,20 +5594,20 @@ void PollGenericHid(PollContext& ctx) {
                 if (percentQuirk) pct = (int)val;
                 else if (v.LogicalMax > v.LogicalMin) pct = Clamp100((int)(((LONG)val - v.LogicalMin) * 100 / (v.LogicalMax - v.LogicalMin)));
                 else if (val <= 100) pct = (int)val;
+                if (pct >= 0) ReadHidCharge(type, pp, buf, s);
             }
             if (pct >= 0) break;
         }
         HidD_FreePreparsedData(pp);
         CloseHandle(h);
         if (pct < 0) continue;
-        DeviceStatus s;
         s.name = HidProduct(c);
         if (s.name.empty()) s.name = L"Wireless device";
         s.key = L"hid:" + Hex4(c.vid) + L":" + Hex4(c.pid);
         s.via = L"HID";
         s.kind = KindFromCollections(ctx.colls, c.vid, c.pid);
         if (s.kind == DeviceKind::Other) s.kind = GuessKind(s.name);
-        s.percent = pct;
+        s.percent = battery_sanity::GenericLevel(pct, s.charging);  // a declared but unused field reads 0
         ctx.Add(s, c.vid, c.pid);
     }
 }
@@ -4676,7 +5692,7 @@ void PollBluetooth(PollContext& ctx) {
         if (s.name.empty()) s.name = L"Bluetooth device";
         if (IsDuplicateBluetoothDevice(s, ctx.out)) continue;
         s.via = L"Bluetooth";
-        s.percent = f.pct;
+        s.percent = battery_sanity::GenericLevel(f.pct, false);  // Windows reports 0 for a level it never got
         auto cod = containerCod.find(cid);
         s.kind = cod != containerCod.end() ? KindFromClassOfDevice(cod->second) : DeviceKind::Other;
         if (s.kind == DeviceKind::Other) {
@@ -4687,7 +5703,21 @@ void PollBluetooth(PollContext& ctx) {
         auto ids = hidIds.find(cid);
         if (s.kind == DeviceKind::Other && ids != hidIds.end()) s.kind = KindFromBleIds(ids->second.first, ids->second.second);
         if (s.kind == DeviceKind::Other && ids != hidIds.end()) s.kind = KindFromCollections(ctx.colls, ids->second.first, ids->second.second);
+        if (s.kind == DeviceKind::Mouse && ids != hidIds.end()) {
+            // A mouse collection next to two keyboard collections is a keyboard, not a mouse.
+            DeviceKind strong = KindFromDuplicateKeyboardCollections(ctx.colls, ids->second.first, ids->second.second);
+            if (strong != DeviceKind::Other) s.kind = strong;
+        }
         if (s.kind == DeviceKind::Other) s.kind = GuessKind(s.name);
+        {
+            // Marshall Major IV announces itself as "MAJOR IV": a proper name and a headset icon.
+            std::wstring n = s.name;
+            for (auto& ch : n) ch = (wchar_t)towlower(ch);
+            if (n == L"major iv" || n == L"marshall major iv" || n == L"major 4" || n == L"marshall major 4") {
+                s.name = L"Marshall Major IV";
+                s.kind = DeviceKind::Headset;
+            }
+        }
         ctx.out.push_back(s);
         ctx.btContainers.insert(cid);
     }
@@ -4856,13 +5886,292 @@ void PollGlorious(PollContext& ctx) { wb_driver_glorious::PollGlorious(ctx); }
 const wchar_t* GWolvesModelName(USHORT p) { return wb_driver_glorious::GWolvesModelName(p); }
 bool GWolvesIsCable(USHORT p) { return wb_driver_glorious::GWolvesIsCable(p); }
 
+namespace wb_driver_hecate_mojhon {
+// HECATE G5 Max headset and MOJHON gamepads. Untested here.
+
+// HECATE G5 Max Wireless headset on its 2.4 GHz receiver (35BB:A00B) or USB cable (35BB:A211). Protocol
+// captured from HECATE's software by a user and verified on the headset over both connections. Vendor collections FF02:0002 with 64-byte reports:
+//   receiver  D0 35 BB 01 00 ...  ->  D0 35 BB 0A 00 01 LL CH
+//   cable     E0 35 BB 01 00 ...  ->  E0 35 BB 07 00 01 LL CH     LL = level %, CH = charging
+// The cable is asked first; both connections are one headset.
+void PollHecateG5(PollContext& ctx) {
+    constexpr USHORT kVid = 0x35BB;
+    struct Link { USHORT pid; BYTE report, kind; const wchar_t* via; };
+    for (const Link& l : { Link{ 0xA211, 0xE0, 0x07, L"USB cable" }, Link{ 0xA00B, 0xD0, 0x0A, L"2.4 GHz receiver" } }) {
+        if (ctx.IsClaimed(kVid, l.pid)) continue;
+        bool listed = false;
+        for (const auto& o : ctx.out) listed |= o.key == L"hecate:g5max";
+        if (listed) { ctx.Claim(kVid, l.pid); continue; }
+        auto colls = ctx.Find(kVid, l.pid, [](const HidColl& c) {
+            return c.page() == 0xFF02 && c.usage() == 0x0002 && c.inLen() == 64 && c.outLen() == 64;
+        });
+        if (colls.empty()) continue;
+        DeviceStatus s;
+        s.key = L"hecate:g5max";
+        s.name = L"HECATE G5 Max";
+        s.kind = DeviceKind::Headset;
+        s.via = l.via;
+        s.graceSec = 600;
+        s.connected = false;
+        for (const HidColl* c : colls) {
+            HidDev d;
+            if (!d.Open(*c)) continue;
+            if (AskHid(d, { l.report, 0x35, 0xBB, 0x01 }, 800, [&](const std::vector<BYTE>& r) {
+                    if (r.size() < 8 || r[0] != l.report || r[1] != 0x35 || r[2] != 0xBB || r[3] != l.kind || r[4] != 0x00 ||
+                        r[5] != 0x01 || r[6] < 1 || r[6] > 100)
+                        return false;
+                    s.percent = r[6];
+                    s.charging = r[7] != 0;
+                    s.connected = true;
+                    return true;
+                }))
+                break;
+        }
+        ctx.Add(s, kVid, l.pid);
+    }
+}
+
+// MOJHON (BIGBIGWON) gamepads on their 2.4 GHz receiver or cable (E2B7:122C, e.g. Storm 2 / "GALE2"). Protocol
+// from VigilWatt (MIT, github.com/evren-oct/vigil-watt, docs/hardware/brands/mojhon.md, from USB captures of
+// the maker's app). Vendor collection FFAB, 64-byte frames (65 with report ID 0):
+//   request  A5 04 04 SS             read register 04; SS = sum of the bytes before it
+//   reply    A5 NN 04 LL CC .. SS    NN = frame length, LL = level %, CC = 01 charging
+// No reply: the pad is off (the receiver stays enumerated).
+void PollMojhon(PollContext& ctx) {
+    constexpr USHORT kVid = 0xE2B7, kPid = 0x122C;
+    if (ctx.IsClaimed(kVid, kPid)) return;
+    auto colls = ctx.Find(kVid, kPid, [](const HidColl& c) { return c.page() == 0xFFAB && c.inLen() == 65 && c.outLen() == 65; });
+    if (colls.empty()) return;
+    HidDev d;
+    if (!d.Open(*colls[0])) return;
+    DeviceStatus s;
+    s.key = L"mojhon:122c";
+    s.name = L"MOJHON gamepad";
+    s.kind = DeviceKind::Gamepad;
+    s.via = L"2.4 GHz receiver";
+    s.graceSec = 300;
+    s.connected = false;
+    AskHid(d, { 0x00, 0xA5, 0x04, 0x04, 0xAD }, 800, [&](const std::vector<BYTE>& r) {
+        if (r.size() < 2) return false;
+        size_t len = r[1];
+        if (r[0] != 0xA5 || len < 5 || len > r.size() || r[2] != 0x04 || r[3] > 100) return false;
+        BYTE sum = 0;
+        for (size_t i = 0; i + 1 < len; i++) sum = (BYTE)(sum + r[i]);
+        if (sum != r[len - 1]) return false;
+        s.percent = r[3];
+        s.charging = len > 5 && r[4] == 0x01;
+        s.connected = true;
+        return true;
+    });
+    ctx.Add(s, kVid, kPid);
+}
+
+}
+
+void PollHecateG5(PollContext& ctx) { wb_driver_hecate_mojhon::PollHecateG5(ctx); }
+void PollMojhon(PollContext& ctx) { wb_driver_hecate_mojhon::PollMojhon(ctx); }
+namespace wb_driver_hid_battery_class {
+// USB devices whose HID battery Windows exposes as a battery device (GUID_DEVICE_BATTERY, "HID battery"),
+// read with the documented battery IOCTLs. Only the ids listed here are read, so a UPS or a laptop battery is
+// never taken for a device.
+//   QCY H3 Pro in USB mode (3654:4A55): its report shows HidBatt beside the audio and media-key interfaces.
+// Not confirmed on hardware.
+
+namespace {
+
+const GUID kBatteryClass = { 0x72631e54, 0x78a4, 0x11d0, { 0xbc, 0xf7, 0x00, 0xaa, 0x00, 0xb7, 0xb3, 0x2a } };
+
+struct Model {
+    USHORT vid, pid;
+    const wchar_t* name;
+    DeviceKind kind;
+};
+const Model kModels[] = {
+    { 0x3654, 0x4A55, L"QCY H3 Pro", DeviceKind::Headset },
+};
+
+std::vector<std::wstring> BatteryPaths() {
+    std::vector<std::wstring> out;
+    HDEVINFO di = SetupDiGetClassDevsW(&kBatteryClass, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (di == INVALID_HANDLE_VALUE) return out;
+    SP_DEVICE_INTERFACE_DATA ifd{ sizeof(ifd) };
+    for (DWORD i = 0; SetupDiEnumDeviceInterfaces(di, nullptr, &kBatteryClass, i, &ifd); i++) {
+        DWORD need = 0;
+        SetupDiGetDeviceInterfaceDetailW(di, &ifd, nullptr, 0, &need, nullptr);
+        if (need < sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W)) continue;
+        std::vector<DWORD> buf((need + 3) / 4);
+        auto* det = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(buf.data());
+        det->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+        if (SetupDiGetDeviceInterfaceDetailW(di, &ifd, det, need, nullptr, nullptr)) out.push_back(det->DevicePath);
+    }
+    SetupDiDestroyDeviceInfoList(di);
+    return out;
+}
+
+bool IsOf(std::wstring path, USHORT vid, USHORT pid) {
+    for (auto& ch : path) ch = towlower(ch);
+    wchar_t want[32];
+    swprintf(want, 32, L"vid_%04x&pid_%04x", vid, pid);
+    return path.find(want) != std::wstring::npos;
+}
+
+bool Read(const std::wstring& path, int& percent, bool& charging) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool ok = false;
+    DWORD n = 0, wait = 0;
+    ULONG tag = 0;
+    if (DeviceIoControl(h, IOCTL_BATTERY_QUERY_TAG, &wait, sizeof(wait), &tag, sizeof(tag), &n, nullptr) && tag) {
+        BATTERY_QUERY_INFORMATION q{};
+        q.BatteryTag = tag;
+        q.InformationLevel = BatteryInformation;
+        BATTERY_INFORMATION info{};
+        BATTERY_WAIT_STATUS ws{};
+        ws.BatteryTag = tag;
+        BATTERY_STATUS st{};
+        if (DeviceIoControl(h, IOCTL_BATTERY_QUERY_INFORMATION, &q, sizeof(q), &info, sizeof(info), &n, nullptr) &&
+            DeviceIoControl(h, IOCTL_BATTERY_QUERY_STATUS, &ws, sizeof(ws), &st, sizeof(st), &n, nullptr) &&
+            info.FullChargedCapacity > 0 && info.FullChargedCapacity != BATTERY_UNKNOWN_CAPACITY && st.Capacity != BATTERY_UNKNOWN_CAPACITY) {
+            unsigned long long p = ((unsigned long long)st.Capacity * 100 + info.FullChargedCapacity / 2) / info.FullChargedCapacity;
+            percent = (int)(p > 100 ? 100 : p);
+            charging = (st.PowerState & BATTERY_CHARGING) != 0;
+            ok = true;
+        }
+    }
+    CloseHandle(h);
+    return ok;
+}
+
+}  // namespace
+
+void PollHidBatteryClass(PollContext& ctx) {
+    std::vector<std::wstring> paths;
+    bool listed = false;
+    for (const Model& m : kModels) {
+        // The battery list is read only while the device is plugged in.
+        if (ctx.IsClaimed(m.vid, m.pid) || ctx.Find(m.vid, m.pid, [](const HidColl&) { return true; }).empty()) continue;
+        if (!listed) { paths = BatteryPaths(); listed = true; }
+        for (const std::wstring& p : paths) {
+            int percent = -1;
+            bool charging = false;
+            if (!IsOf(p, m.vid, m.pid) || !Read(p, percent, charging)) continue;
+            DeviceStatus s;
+            wchar_t key[40];
+            swprintf(key, 40, L"hidbatt:%04x:%04x", m.vid, m.pid);
+            s.key = key;
+            s.name = m.name;
+            s.kind = m.kind;
+            s.via = L"USB cable";
+            s.percent = percent;
+            s.charging = charging;
+            ctx.Add(s, m.vid, m.pid);
+            break;
+        }
+    }
+}
+
+}
+
+void PollHidBatteryClass(PollContext& ctx) { wb_driver_hid_battery_class::PollHidBatteryClass(ctx); }
+namespace wb_driver_hub_5565_headsets {
+// Headsets whose 2.4 GHz dongle answers the "55 65" battery read on the vendor collection FF90:0001
+// (report 55, 64 bytes each way):
+//   * MCHOSE X9 (3837:6045) and V9 Turbo+ (3837:600A). Protocol from HeadsetControl (GPL-3.0,
+//     lib/devices/mchose_x9.hpp, from a USB capture of M HUB); the V9 Turbo+ answered 55 65 64 02 (100 %,
+//     matching M HUB) in HaloBattery (MIT) issue #193 / PR #215.
+//   * ATK N9 V2 Ultimate / PRO / Ultra (373B:1262 / 12D4 / 12D6). Protocol from BrimDeck (Brands/AtkHeadsets.cs,
+//     after Voltide's MIT provider, checked there on an Ultimate dongle).
+//   * VXE V1 (10D6:0016) and Havit H2039BG (10D6:B011), experimental. Both dongles show the same vendor
+//     collection (FF90:0001, 64/64, next to FF82:0001 64/64) as the ATK N9 V2 (VXE is ATK's brand), but
+//     other Actions 10D6 dongles with that collection (10D6:4801 / 4802) accept 55 65 and never reply, so
+//     these two are only listed once a valid 55 xx reply comes back; silence adds and claims nothing.
+//
+//   request  55 65 01 00 ...
+//   reply    55 65 LL SS      LL = level %, SS = 02 on battery, 03 charging, 04 full, 1A headset gone
+//            55 0A ...        headset off
+//
+// Only this read is sent. Untested here.
+namespace {
+
+struct Model {
+    USHORT vid, pid;
+    const wchar_t* key;
+    const wchar_t* name;
+    bool needsReply = false;  // list only after a valid reply (unconfirmed dongles)
+};
+
+const Model kModels[] = {
+    { 0x3837, 0x6045, L"mchose:x9", L"MCHOSE X9" },
+    { 0x3837, 0x600A, L"mchose:v9turbo", L"MCHOSE V9 Turbo+" },
+    { 0x373B, 0x1262, L"atkn9:1262", L"ATK N9 V2 Ultimate" },
+    { 0x373B, 0x12D4, L"atkn9:12d4", L"ATK N9 V2 PRO" },
+    { 0x373B, 0x12D6, L"atkn9:12d6", L"ATK N9 V2 Ultra" },
+    { 0x10D6, 0x0016, L"vxe:v1", L"VXE V1", true },
+    { 0x10D6, 0xB011, L"havit:h2039bg", L"Havit H2039BG", true },
+};
+
+}  // namespace
+
+void PollHub5565Headsets(PollContext& ctx) {
+    for (const Model& m : kModels) {
+        if (ctx.IsClaimed(m.vid, m.pid)) continue;
+        auto colls = ctx.Find(m.vid, m.pid, [](const HidColl& c) {
+            return c.page() == 0xFF90 && c.usage() == 0x0001 && c.inLen() == 64 && c.outLen() == 64;
+        });
+        if (colls.empty()) continue;
+        DeviceStatus s;
+        s.key = m.key;
+        s.name = m.name;
+        s.kind = DeviceKind::Headset;
+        s.via = L"2.4 GHz receiver";
+        s.graceSec = 600;
+        s.connected = false;
+        bool answered = false;
+        for (const HidColl* c : colls) {
+            HidDev d;
+            if (!d.Open(*c)) continue;
+            answered = AskHid(d, { 0x55, 0x65, 0x01 }, 1500, [&](const std::vector<BYTE>& r) {
+                if (r.size() < 2 || r[0] != 0x55) return false;
+                if (r[1] == 0x0A) return true;  // headset off
+                if (r[1] != 0x65 || r.size() < 4) return false;
+                BYTE level = r[2], state = r[3];
+                if (state == 0x1A) return true;  // headset gone
+                if (state == 0x04) {
+                    s.connected = true;
+                    s.percent = level <= 100 && level > 0 ? level : 100;
+                    return true;
+                }
+                if ((state == 0x02 || state == 0x03) && level <= 100) {
+                    s.connected = true;
+                    s.percent = level;
+                    s.charging = state == 0x03;
+                    return true;
+                }
+                return false;
+            });
+            if (answered) break;
+        }
+        if (m.needsReply && !answered) continue;
+        ctx.Add(s, m.vid, m.pid);
+    }
+}
+
+}
+
+void PollHub5565Headsets(PollContext& ctx) { wb_driver_hub_5565_headsets::PollHub5565Headsets(ctx); }
 namespace wb_driver_hyperx {
-// HyperX wireless headsets and Pulsefire Haste 2 mice (HP VID 03F0, older Kingston VID 0951).
+// HyperX wireless headsets and Pulsefire Haste 2 / Dart mice (HP VID 03F0, older Kingston VID 0951).
 // Protocols: Pulsefire Haste 2 Core Wireless (03F0:0AB5), Haste 2 Wireless (03F0:0F98) and Haste 2 Mini (03F0:0DA0)
 // verified on hardware, see HasteWireless;
 // Cloud III Wireless verified on hardware (03F0:0C9D) and github.com/Medprj/HyperXWM;
 // Cloud III S from github.com/LennardKittner/HyperHeadset; Cloud Stinger Core from
 // github.com/davidsantanaalves/HyperBatteryMonitor (also Cloud Core Wireless DTS 0951:173F, verified on hardware);
+// Cloud II Wireless (Kingston) framing and the report-6 pre-read from
+// github.com/auto94/HyperX-Cloud-2-Battery-Monitor;
+// Pulsefire Dart (0951:16E1, read on hardware) follows the reverse-engineering notes in
+// github.com/santeri3700/hyperx_pulsefire_dart_reverse_engineering (CC0), also implemented in
+// github.com/radoslavchobanov/PlasmaNGenuity (MIT), see PulsefireDart;
 // the others follow github.com/Sapd/HeadsetControl.
 
 namespace {
@@ -4897,7 +6206,9 @@ bool Cloud3(const HidColl& c, DeviceStatus& s) {
     };
     std::vector<BYTE> r;
     if (!q(0x82, r)) return false;
-    s = Base(c.pid, (c.pid == 0x069F || c.pid == 0x0995) ? L"HyperX Cloud II Core Wireless" : L"HyperX Cloud III Wireless");
+    bool core = c.pid == 0x069F || c.pid == 0x0995 || c.pid == 0x0795;
+    // 0795 is the second id the Cloud II Core Wireless shows (e.g. while charging): one entry for both.
+    s = Base(c.pid == 0x0795 ? 0x0995 : c.pid, core ? L"HyperX Cloud II Core Wireless" : L"HyperX Cloud III Wireless");
     s.connected = r[2] != 0;
     if (s.connected) {
         if (q(0x8A, r)) s.charging = r[2] == 1;
@@ -4925,10 +6236,20 @@ bool Cloud2(const HidColl& c, DeviceStatus& s) {
 
 // Cloud II Wireless (Kingston 0951:1718) and Cloud Flight S (0951:16EA/16EB):
 // fixed 62-byte frame, reply 0B 00 BB <cmd>.
+// The Cloud II Kingston dongle only answers on its FF13:0001 collection, drops the write unless a
+// report-6 input report has been read from the control pipe on the same handle first, and accepts a
+// single write per handle (all three observed on hardware 2026-11-21, 0951:1718). That is the same
+// pre-read as github.com/auto94/HyperX-Cloud-2-Battery-Monitor (MainForm.cpp), so only the level is
+// queried there: charging and voltage are not decoded for this dongle.
 bool Cloud2Kingston(const HidColl& c, DeviceStatus& s) {
+    const bool cloud2 = c.pid == 0x1718;
     HidDev d;
     if (!d.Open(c)) return false;
     auto q = [&](BYTE cmd, std::vector<BYTE>& r) {
+        if (cloud2) {  // prime the dongle: without it the write is dropped
+            std::vector<BYTE> echo;
+            d.GetInputReport(0x06, echo);
+        }
         std::vector<BYTE> req = { 0x06, 0x00, 0x02, 0x00, 0x9A, 0x00, 0x00, 0x68, 0x4A, 0x8E, 0x0A, 0x00, 0x00, 0x00, 0xBB, cmd, 0x00 };
         return Query(d, req, r, 1000, [cmd](const std::vector<BYTE>& r) { return r.size() >= 8 && r[0] == 0x0B && r[2] == 0xBB && r[3] == cmd; });
     };
@@ -4936,7 +6257,7 @@ bool Cloud2Kingston(const HidColl& c, DeviceStatus& s) {
     if (!q(0x02, r) || r[7] > 100) return false;
     s = Base(c.pid, (c.pid == 0x16EA || c.pid == 0x16EB) ? L"HyperX Cloud Flight S" : L"HyperX Cloud II Wireless");
     s.percent = r[7];
-    if (q(0x03, r)) s.charging = r[4] == 1;
+    if (!cloud2 && q(0x03, r)) s.charging = r[4] == 1;
     return true;
 }
 
@@ -4976,6 +6297,30 @@ bool CloudAlpha2(const HidColl& c, DeviceStatus& s) {
     return true;
 }
 
+// Original Pulsefire Haste Wireless (not Haste 2): NGENUITY2 64-byte vendor output/input reports.
+// Source: github.com/OpenMouse-Project/mouse-protocol (src/hyperx/index.ts and src/drivers/hyperx/hid.ts),
+// building on github.com/evan-razzaque/open-pulsefire-haste. Only the GET_BATTERY (0x51) opcode is sent.
+// HID buffers include the unnumbered report ID 0; the payload starts with 0x51, reply echoes it.
+// 03F0:028E = 2.4 GHz receiver, 03F0:048E = cable / wired mode.
+bool HasteOriginal(const HidColl& c, DeviceStatus& s) {
+    HidDev d;
+    if (!d.Open(c)) return false;
+    std::vector<BYTE> r;
+    if (!Query(d, { 0x00, 0x51 }, r, 800, [](const std::vector<BYTE>& r) {
+            return r.size() >= 6 && r[0] == 0x51;
+        })) return false;
+
+    s = Base(c.pid, L"HyperX Pulsefire Haste Wireless");
+    s.kind = DeviceKind::Mouse;
+    s.via = c.pid == 0x028E ? L"2.4 GHz receiver" : L"USB cable";
+    // 0 and FF mean unavailable on this protocol, notably in wired mode.
+    if (r[4] >= 1 && r[4] <= 100) {
+        s.percent = r[4];
+        s.charging = r[5] == 0x01 || r[5] == 0x02;
+    }
+    return true;
+}
+
 // Pulsefire Haste 2 (Core) Wireless: NGENUITY's read-only battery query, the same 52 01 / 50 02 pair as
 // Cloud Alpha 2, on the dongle's vendor collection (interface 2). 64-byte reports.
 // From github.com/PMarinov1994/ngenuity-linux-cli (Haste 2 Wireless). Verified on a Core Wireless (03F0:0AB5), on
@@ -5010,6 +6355,7 @@ bool HasteWireless(const HidColl& c, DeviceStatus& s) {
 
     s = Base(c.pid, c.pid == 0x0AB5 ? L"HyperX Pulsefire Haste 2 Core Wireless"
                  : c.pid == 0x0DA0 ? L"HyperX Pulsefire Haste 2 Mini"
+                 : c.pid == 0x06BF ? L"HyperX Pulsefire Saga Pro"
                  : L"HyperX Pulsefire Haste 2 Wireless");
     s.kind = DeviceKind::Mouse;
     s.connected = linked;
@@ -5018,6 +6364,34 @@ bool HasteWireless(const HidColl& c, DeviceStatus& s) {
         s.charging = r[3] == 0x01 || r[3] == 0x02;
         s.millivolts = r[6] | (r[7] << 8);
     }
+    return true;
+}
+
+// Pulsefire Dart (Kingston dongle 0951:16E1, vendor collection FF00 on interface 2): the "heartbeat"
+// query, a 64-byte zero-padded output report whose first byte is the command 0x51 (sent here with report ID 0).
+// The documented reply is the input report 51 00 00 03 <battery 0..100 %> <1 = charging> ...; bytes [6..10] are
+// undocumented, so no voltage is reported. The dongle can also answer 51 00 02 EC 05 00 ...: on a real 16E1 dongle
+// (2026-11-21) it did so in stretches of half a minute to minutes while NGENUITY showed 69%, trigger unknown. That
+// 05 is not a level (reading it as one showed 5%), so only the 00 00 03 layout gives a level; any other heartbeat
+// reply lists the mouse as asleep with an unknown level, and the tray keeps the last reading.
+// Source: community reverse engineering from NGENUITY captures (see the credits at the top of the driver). Read on a
+// real 16E1 dongle on Windows: the collection is MI_02 FF00:0001 with 65-byte input/output/feature reports, and
+// the documented reply gave 69%, the level NGENUITY showed at the same time; charging not yet observed. The cable
+// variant (0951:16E2, FF13) is not handled.
+bool PulsefireDart(const HidColl& c, DeviceStatus& s) {
+    HidDev d;
+    if (!d.Open(c)) return false;
+    std::vector<BYTE> r;
+    auto heartbeat = [](const std::vector<BYTE>& r) { return r.size() >= 6 && r[0] == 0x51; };
+    if (!Query(d, { 0x00, 0x51 }, r, 1000, heartbeat)) return false;
+    s = Base(c.pid, L"HyperX Pulsefire Dart");
+    s.kind = DeviceKind::Mouse;
+    if (r[1] != 0x00 || r[2] != 0x00 || r[3] != 0x03 || r[4] > 100) {
+        s.asleep = true;  // answered without a level (e.g. 51 00 02 EC 05): keep the last reading
+        return true;
+    }
+    s.percent = r[4];
+    s.charging = r[5] == 0x01;
     return true;
 }
 
@@ -5056,7 +6430,7 @@ bool Cloud3S(const HidColl& c, DeviceStatus& s) {
     };
     std::vector<BYTE> r;
     if (!q(0x02, r)) return false;
-    s = Base(c.pid, L"HyperX Cloud III S Wireless");
+    s = Base(c.pid, c.pid == 0x03C6 ? L"HyperX Cloud Stinger 3 Wireless" : L"HyperX Cloud III S Wireless");
     s.connected = r[6] == 2;
     if (!s.connected) return true;
     if (q(0x06, r) && r[6] <= 100) s.percent = r[6];
@@ -5068,16 +6442,14 @@ bool Cloud3S(const HidColl& c, DeviceStatus& s) {
 // From github.com/davidsantanaalves/HyperBatteryMonitor (Devices/CloudStingerCoreWirelessDevice.cs, MIT);
 // the PlayStation receiver 03F0:0A93 was verified on hardware there (PR #6: 52 queries, codes 03/05/06).
 // SetFeature(command), wait 20 ms, GetFeature(FF):
-//   connection: reply [11] == 1 means the headset is on.
-//   battery:    reply [9] = 03 discharging / 05 charging / 06 full, [11..12] = battery mV (little endian).
-// The PlayStation receivers (03F0:0A93, 0951:1713) and DTS receiver (03F0:0A8E) can hand back a previous report;
-// their battery reply is FF 12 05, so on them the reply is read again (up to 10 x 20 ms) until it looks right.
-// 0951:1713 (Kingston PlayStation receiver, same MI_03 layout as 0A93) was verified on hardware.
-// 0951:173F (Kingston receiver of the Cloud Core Wireless DTS, same MI_03 layout) was verified on hardware:
-// connection reply [11] == 1 when the headset is on, 3 when it is off; battery reply FF 12 05 with [9] == 03
-// while discharging and 05 while charging. The mV-to-percent curve is the Stinger Core one, not calibrated for
-// this model.
-// DTS 03F0:0A8E: battery/charging verified on Windows; same FF 12 05 reply (HyperBatteryMonitor PR #16).
+//   connection: reply [11] == 1 means the headset is on (3 when off; header FF 0C 05 on 0951:170B).
+//   battery:    reply FF 12 05, [9] = 03 discharging / 05 charging / 06 full, [11..12] = battery mV (LE).
+// All five receivers (03F0:0A93, 03F0:0A8E, 0951:170B, 0951:1713, 0951:173F) can return a stale previous
+// report with header FF 01 00 at 20 ms before the fresh reply arrives (observed at 40 ms on 0951:170B,
+// where reading the stale connection reply as battery produced 0x0E01 = 3585 mV / 5% or dropped the reading).
+// Replies are therefore polled up to 10 x 20 ms until a fresh connection or FF 12 05 battery frame arrives.
+// Hardware verified: 0951:170B (discharging, charging, off), 0951:1713, 0951:173F (Cloud Core Wireless DTS,
+// using the Stinger Core mV curve), and 03F0:0A8E (HyperBatteryMonitor PR #16).
 bool StingerCore(const HidColl& c, DeviceStatus& s) {
     static const std::vector<BYTE> kConnection = { 0xFF, 0x07, 0x00, 0xFD, 0x04, 0x00, 0x00, 0x02, 0x82, 0x03,
                                                    0x05, 0x29, 0x0F, 0x00, 0x00, 0x03, 0x68, 0x10, 0x00, 0x00 };
@@ -5089,22 +6461,23 @@ bool StingerCore(const HidColl& c, DeviceStatus& s) {
 
     HidDev d;
     if (!d.Open(c)) return false;
-    const bool ps = c.pid == 0x0A93 || c.pid == 0x1713 || c.pid == 0x173F || c.pid == 0x0A8E;
     auto exchange = [&](const std::vector<BYTE>& cmd, std::vector<BYTE>& r, bool (*good)(const std::vector<BYTE>&)) {
         if (!d.SetFeature(cmd)) return false;
-        for (int i = 0; i < (ps ? 10 : 1); i++) {
+        for (int i = 0; i < 10; i++) {
             Sleep(20);
             if (!d.GetFeature(0xFF, r) || r.size() < 13) return false;
-            if (!ps || good(r)) return true;
+            if (good(r)) return true;
         }
         return false;
     };
-    auto fresh = [](const std::vector<BYTE>& r) { return !(r[1] == 0x01 && r[2] == 0x00); };
+    auto fresh = [](const std::vector<BYTE>& r) {
+        return !(r[1] == 0x01 && r[2] == 0x00) && !(r[1] == 0x12 && r[2] == 0x05);
+    };
     auto battery = [](const std::vector<BYTE>& r) { return r[0] == 0xFF && r[1] == 0x12 && r[2] == 0x05; };
 
     std::vector<BYTE> r;
-    // The connection reply's header isn't documented, so after 10 stale-looking reads the last one is used.
-    if (!exchange(kConnection, r, fresh) && !(ps && r.size() >= 13 && !fresh(r))) return false;
+    // Some receivers only expose FF 01 00 on connection reads, so keep the last one after 10 retries.
+    if (!exchange(kConnection, r, fresh) && !(r.size() >= 13 && r[1] == 0x01 && r[2] == 0x00)) return false;
     s = Base(c.pid, c.pid == 0x173F ? L"HyperX Cloud Core Wireless"
                   : c.pid == 0x0A8E ? L"HyperX Cloud Stinger Core Wireless DTS"
                   : L"HyperX Cloud Stinger Core Wireless");
@@ -5118,6 +6491,134 @@ bool StingerCore(const HidColl& c, DeviceStatus& s) {
     return true;
 }
 
+// When a HyperX Cloud Stinger 2 Wireless receiver (03F0:0D93) may be queried. Users reported the headset dropping
+// its link, sometimes until the receiver was replugged, when the receiver was queried often, e.g. a few seconds
+// after a USB arrival or resume, right while it was pairing. This gate keeps every query round at least kMinGapMs
+// apart, gives a newly plugged receiver kSettleMs before the first query, and backs off after failed rounds.
+namespace stinger2 {
+
+constexpr std::uint64_t kMinGapMs = 60 * 1000;          // at most one query round a minute
+constexpr std::uint64_t kSettleMs = 15 * 1000;          // a receiver that just appeared is left alone this long
+constexpr std::uint64_t kBackoffBaseMs = 2 * 60 * 1000;  // after a failed round: 2, 4, 8, 16, 30 min
+constexpr std::uint64_t kBackoffMaxMs = 30 * 60 * 1000;
+
+class Gate {
+public:
+    // Call on every poll that sees the receiver. appRunning is false on the app's first poll, when the receiver
+    // has presumably been plugged in for a while and need not settle.
+    void Seen(std::uint64_t now, bool appRunning) {
+        if (seen_) return;
+        seen_ = true;
+        notBefore_ = appRunning ? now + kSettleMs : now;
+    }
+    bool MayQuery(std::uint64_t now) const {
+        return seen_ && now >= notBefore_ && now >= retryAt_ && (!queried_ || now - lastQuery_ >= kMinGapMs);
+    }
+    bool BackingOff(std::uint64_t now) const { return failures_ > 0 && now < retryAt_; }
+    void Begin(std::uint64_t now) {
+        queried_ = true;
+        lastQuery_ = now;
+    }
+    void Succeeded() {
+        failures_ = 0;
+        retryAt_ = 0;
+    }
+    void Failed(std::uint64_t now) {
+        int shift = std::min(failures_, 4);
+        ++failures_;
+        retryAt_ = now + std::min(kBackoffBaseMs << shift, kBackoffMaxMs);
+    }
+
+private:
+    bool seen_ = false, queried_ = false;
+    std::uint64_t notBefore_ = 0, lastQuery_ = 0, retryAt_ = 0;
+    int failures_ = 0;
+};
+
+}  // namespace stinger2
+
+// Cloud Stinger 2 Wireless (03F0:0D93): the Cloud II Wireless read-only request 06 FF BB <cmd> on the FF90:0303
+// collection (MI_03 Col03); 01 -> [4] 1 = headset linked, 02 -> [7] %, 03 -> [4] 1 charging / 2 full.
+// Bytes from github.com/esdedev/nogenuity (docs/PROTOCOL.md and the 0D93 hid.log in issue #22, where 02 answered
+// 06 FF BB 02 00 0F 12 3E = 62%). Unlike the Cloud II, the link state is asked first, so nothing goes to the
+// headset while it is off, and the charge state only once a level came back. Not verified on hardware here.
+bool QueryStinger2(const HidColl& c, DeviceStatus& s) {
+    HidDev d;
+    if (!d.Open(c)) return false;
+    auto q = [&](BYTE cmd, std::vector<BYTE>& r) {
+        return Query(d, { 0x06, 0xFF, 0xBB, cmd }, r, 1000,
+                     [cmd](const std::vector<BYTE>& r) { return r.size() >= 8 && r[0] == 0x06 && r[1] == 0xFF && r[2] == 0xBB && r[3] == cmd; });
+    };
+    std::vector<BYTE> r;
+    if (!q(0x01, r)) return false;
+    s = Base(c.pid, L"HyperX Cloud Stinger 2 Wireless");
+    s.connected = r[4] == 0x01;
+    if (!s.connected) return true;
+    if (q(0x02, r) && r[7] <= 100) s.percent = r[7];
+    if (s.percent >= 0 && q(0x03, r)) s.charging = r[4] == 0x01 || r[4] == 0x02;
+    return true;
+}
+
+// The Stinger 2 receiver is claimed whenever it is present, so the generic HID fallback never probes its
+// collections, and it is only queried when stinger2::Gate allows it. Between rounds the last reading is
+// reported again; while backing off after a failure it is reported as asleep, which keeps the last level dimmed.
+void PollStinger2(PollContext& ctx) {
+    constexpr USHORT kVid = 0x03F0, kPid = 0x0D93;
+    struct Receiver {
+        stinger2::Gate gate;
+        DeviceStatus last;
+        bool haveLast = false;
+    };
+    static std::map<std::wstring, Receiver> receivers;  // by HID path: a replugged receiver starts over
+    static bool polled = false;
+    const bool appRunning = polled;
+    polled = true;
+
+    if (ctx.IsClaimed(kVid, kPid)) return;
+    bool present = false;
+    for (const auto& c : ctx.colls) present |= c.vid == kVid && c.pid == kPid;
+    auto colls = ctx.Find(kVid, kPid, [](const HidColl& c) { return c.page() == 0xFF90 && c.usage() == 0x0303; });
+    for (auto it = receivers.begin(); it != receivers.end();) {
+        bool still = false;
+        for (const HidColl* c : colls) still |= c->path == it->first;
+        it = still ? std::next(it) : receivers.erase(it);
+    }
+    if (!present) return;
+    ctx.Claim(kVid, kPid);
+    if (colls.empty()) return;
+
+    const HidColl& c = *colls.front();
+    Receiver& rx = receivers[c.path];
+    const ULONGLONG now = GetTickCount64();
+    rx.gate.Seen(now, appRunning);
+    auto reportLast = [&](bool stale) {
+        if (!rx.haveLast) return;
+        DeviceStatus s = rx.last;
+        if (stale && s.connected) {
+            s.asleep = true;
+            s.percent = -1;
+        }
+        ctx.Add(s, kVid, kPid);
+    };
+    if (!rx.gate.MayQuery(now)) {
+        reportLast(rx.gate.BackingOff(now));
+        return;
+    }
+    rx.gate.Begin(now);
+    DeviceStatus s;
+    bool answered = QueryStinger2(c, s);
+    if (answered && (!s.connected || s.percent >= 0)) {
+        rx.gate.Succeeded();
+        rx.last = s;
+        rx.haveLast = true;
+        ctx.Add(s, kVid, kPid);
+        return;
+    }
+    rx.gate.Failed(now);
+    if (answered) ctx.Add(s, kVid, kPid);  // linked, level missing: shown without a level
+    else reportLast(true);
+}
+
 struct Model {
     USHORT vid;
     std::vector<USHORT> pids;
@@ -5126,13 +6627,16 @@ struct Model {
 };
 
 const Model kModels[] = {
-    { 0x03F0, { 0x05B7, 0x0C9D }, [](const HidColl& c) { return c.outLen() == 62 && c.inLen() == 62; }, Cloud3 },
+    { 0x03F0, { 0x0FCC, 0x05B7, 0x0C9D }, [](const HidColl& c) { return c.outLen() == 62 && c.inLen() == 62; }, Cloud3 },
     // Cloud II Core Wireless: same 66 <cmd> protocol as Cloud III Wireless, 64-byte reports (HyperHeadset).
-    { 0x03F0, { 0x069F, 0x0995 }, [](const HidColl& c) { return c.page() >= 0xFF00 && c.outLen() >= 62 && c.inLen() >= 62; }, Cloud3 },
+    // 0795: the same headset's second id (as listed by HyperHeadset and HaloBattery).
+    { 0x03F0, { 0x069F, 0x0995, 0x0795 }, [](const HidColl& c) { return c.page() >= 0xFF00 && c.outLen() >= 62 && c.inLen() >= 62; }, Cloud3 },
     // Cloud III S: report 0C lives on the 64/64-byte collection, which Windows lists under usage page 01C0
     // (not a vendor page). The FF13 (62-byte) and FFC0 (32-byte) collections don't carry it.
-    { 0x03F0, { 0x06BE, 0x02CC }, [](const HidColl& c) { return c.outLen() == 64 && c.inLen() == 64; }, Cloud3S },
-    { 0x03F0, { 0x0696, 0x018B, 0x0D93, 0x0C8C }, [](const HidColl& c) { return c.page() == 0xFF90 && c.usage() == 0x0303; }, Cloud2 },  // 0C8C: Cloud Flight for PS, untested
+    // Cloud Stinger 3 Wireless (03C6) answers the same exchange (confirmed on the headset by a user).
+    { 0x03F0, { 0x06BE, 0x02CC, 0x03C6 }, [](const HidColl& c) { return c.outLen() == 64 && c.inLen() == 64; }, Cloud3S },
+    // 0D93 (Cloud Stinger 2 Wireless) is not here: PollStinger2 rate-limits it.
+    { 0x03F0, { 0x0696, 0x018B, 0x0C8C }, [](const HidColl& c) { return c.page() == 0xFF90 && c.usage() == 0x0303; }, Cloud2 },  // 0C8C: Cloud Flight for PS, untested
     { 0x0951, { 0x1718 }, [](const HidColl& c) { return c.outLen() == 62; }, Cloud2Kingston },
     // Cloud Flight S (0951:16EA / 16EB) shares the Cloud II Wireless read-only protocol.
     // 0951:16EA: FF13:0001 on interface 5, 62-byte input/output (BatteryHub issue #348).
@@ -5142,20 +6646,32 @@ const Model kModels[] = {
     }, Cloud2Kingston },
     { 0x03F0, { 0x098D }, [](const HidColl& c) { return c.page() >= 0xFF00 && c.outLen() >= 3; }, CloudAlpha },
     { 0x03F0, { 0x08BE }, [](const HidColl& c) { return c.page() == 0xFF13 && c.usage() == 0xFF00; }, CloudAlpha2 },
+    // Original Pulsefire Haste Wireless, both 2.4 GHz dongle and USB cable: 64-byte unnumbered vendor reports.
+    { 0x03F0, { 0x028E, 0x048E }, [](const HidColl& c) {
+        return c.page() == 0xFF00 && c.usage() == 0x0001 && c.inLen() >= 65 && c.outLen() >= 65;
+    }, HasteOriginal },
     // Pulsefire Haste 2 Wireless (0F98 tested, 0D97 untested), Haste 2 Core Wireless (0AB5 tested) and Haste 2 Mini
     // (0DA0 tested) dongles.
-    { 0x03F0, { 0x0AB5, 0x0D97, 0x0F98, 0x0DA0 }, [](const HidColl& c) { return c.page() >= 0xFF00 && c.outLen() >= 2 && c.inLen() >= 8; }, HasteWireless },
+    // Pulsefire Saga Pro (06BF): the same NGENUITY "universal" 50 02 read (ngenuity-linux-cli's device table;
+    // tested on hardware by a user).
+    { 0x03F0, { 0x0AB5, 0x0D97, 0x0F98, 0x0DA0, 0x06BF }, [](const HidColl& c) { return c.page() >= 0xFF00 && c.outLen() >= 2 && c.inLen() >= 8; }, HasteWireless },
+    // Pulsefire Dart dongle (Kingston): vendor collection FF00:0001 on MI_02, 65-byte reports on Windows.
+    { 0x0951, { 0x16E1 }, [](const HidColl& c) {
+        return c.page() == 0xFF00 && c.outLen() >= 2 && c.inLen() >= 6;
+    }, PulsefireDart },
     { 0x0951, { 0x16C4, 0x1723, 0x1749 }, [](const HidColl& c) { return c.page() >= 0xFF00 && c.outLen() >= 3; }, CloudFlight },
     { 0x03F0, { 0x0E90 }, [](const HidColl& c) { return c.page() >= 0xFF00 && c.outLen() >= 3; }, CloudFlight },  // Cloud Flight (HP)
     // Cloud Stinger Core Wireless: PlayStation receivers (HP 0A93, Kingston 1713), the HP DTS receiver (0A8E), the
     // original Kingston receiver, and the Cloud Core Wireless DTS receiver (Kingston 173F)
-    { 0x03F0, { 0x0A93, 0x0A8E }, [](const HidColl& c) { return c.page() == 0xFF00 && c.usage() == 0x0001 && c.featLen() >= 32; }, StingerCore },
+    // 0B93: another PlayStation receiver of the same headset, untested.
+    { 0x03F0, { 0x0A93, 0x0A8E, 0x0B93 }, [](const HidColl& c) { return c.page() == 0xFF00 && c.usage() == 0x0001 && c.featLen() >= 32; }, StingerCore },
     { 0x0951, { 0x170B, 0x1713, 0x173F }, [](const HidColl& c) { return c.page() == 0xFF00 && c.usage() == 0x0001 && c.featLen() >= 32; }, StingerCore },
 };
 
 }  // namespace
 
 void PollHyperX(PollContext& ctx) {
+    PollStinger2(ctx);
     for (const auto& m : kModels) {
         for (USHORT pid : m.pids) {
             if (ctx.IsClaimed(m.vid, pid)) continue;
@@ -5189,6 +6705,13 @@ namespace wb_driver_jbl {
 // Windows dump in BatteryHub issue #183 has no FF12 collection, only the 350's layout of a Generic
 // Desktop usage 0 collection (interface 5, 64-byte feature = the 63-byte HIDV1 reports) next to a
 // telephony one. Same read-only GET 68 / GET 49.
+//
+// Quantum 810 Wireless (0ECB:2069 2.4 GHz dongle, HID product string "JBL Quantum810 Wireless Chat"):
+// github.com/sidmax7/QuantumEngine (MIT / Apache-2.0), tested on this dongle, reads the battery with GET 49 and the
+// link with GET 68 (quantum-linux/crates/jbl-quantum/src/protocol.rs), the same HIDV1 reports as the 610.
+// A Windows `--dump` of a real 810 dongle (2026-11-20) shows a single HID collection on interface 5, FF13:0001
+// (input 2, output 62, feature 64 bytes), and no FF12 collection; the level read there (75%) matched JBL
+// QuantumENGINE.
 //
 // JBL Quantum 520 / 650 / 850 / 950 (and X variants) headsets, vendor 0ECB, "HIDV3" protocol on the
 // vendor collection with usage page FF12 (64-byte reports: input 86, output 87, feature 88).
@@ -5245,6 +6768,10 @@ constexpr Hidv1Model kHidv1Models[] = {
     { 0x206B, 3, 0x0001, L"JBL Quantum 350 Wireless" },
     { 0x205C, 5, 0, L"JBL Quantum 610 Wireless" },
     { 0x2115, 5, 0x0001, L"JBL Quantum 360 Wireless" },
+    { 0x2069, 5, 0, L"JBL Quantum 810 Wireless" },  // its interface 5 collection is FF13:0001
+    // Quantum 800 (203E): QuantumENGINE's Q800 HIDV1 uses the same GET 68 / GET 49 on interface 5, FF00:0001
+    // (read on hardware by a user). No charging state.
+    { 0x203E, 5, 0, L"JBL Quantum 800" },
 };
 
 void PollHidv1(PollContext& ctx) {
@@ -5256,8 +6783,15 @@ void PollHidv1(PollContext& ctx) {
              })) {
             HidDev d;
             BYTE linked = 0, percent = 0;
-            if (!d.OpenReadOnly(*c) || !d.GetFeatureByte(0x68, linked) || linked != 1 ||
-                !d.GetFeatureByte(0x49, percent) || percent > 100) continue;
+            // The Quantum 800 declares 64-byte feature reports: fall back to a full-length GET.
+            auto get = [&d](BYTE id, BYTE& v) {
+                if (d.GetFeatureByte(id, v)) return true;
+                std::vector<BYTE> r;
+                if (!d.GetFeature(id, r) || r.size() < 2 || r[0] != id) return false;
+                v = r[1];
+                return true;
+            };
+            if (!d.OpenReadOnly(*c) || !get(0x68, linked) || linked != 1 || !get(0x49, percent) || percent > 100) continue;
             DeviceStatus s;
             s.key = L"jbl:" + Hex4(m.pid);
             s.name = m.name;
@@ -5309,9 +6843,14 @@ namespace wb_driver_kysona {
 // 17-byte output/input report id 08: [08][cmd][0 x14][checksum], checksum = 0x55 - sum(bytes 0..15).
 //   cmd 03 = online status -> reply [6] = 1 when the mouse is connected to the dongle
 //   cmd 04 = battery       -> reply [6] = percent, [7] = charging, [8..9] = millivolts
-// ATK VXE Dragonfly R1 family (receivers 3554:F58A / F58E / F505, cables F58C / F58F / F506) uses the same
-// protocol on vendor collection FF02:0002; its receivers expose several other 17-byte vendor collections
-// (FF03..FF06), so FF02:0002 is tried first. IDs from upstream (verified on F505).
+//   cmd 10 = ReadCIDMID    -> reply [2] = 0 (ok), [6] = customer id, [7] = model id. Only asked on Pulsar's
+//            vendor id, whose shared dongles ("8K Dongle Gen.2") do not name the mouse; see PulsarModelName.
+//            Command number from Pulsar's web driver (bbb.pulsar.gg/cMouse) and github.com/DenzoNL/lamzuctl.
+// ATK VXE Dragonfly R1 family (receivers 3554:F58A / F58E / F505 and 373B:1085, cables 3554:F58C /
+// F58F / F506 and 373B:1272) uses the same protocol on vendor collection FF02:0002; its receivers expose
+// several other 17-byte vendor collections (FF03..FF06), so FF02:0002 is tried first. IDs from upstream
+// (verified on F505). The R1 Pro cable 373B:1272 is from issue #364; the R1 SE+ receiver 373B:1085 /
+// cable 3554:F58F pair is from a user's --dump taken while charging.
 // HECATE (Edifier) mice: dongle 35BB:D3FB, mouse over cable D3FA / D3FC / D3FD (HECATE Connect's
 // Config.ini). HECATE headsets on 35BB speak something else and are never sent these frames.
 // Reference: Linux drivers/hid/hid-kysona.c (Lode Willems) and the hid-pulsar patch discussion;
@@ -5328,14 +6867,17 @@ bool IsKnown(USHORT vid, USHORT pid) {
                 case 0xF57C: case 0xF57D: case 0xF5D5:  // Kysona M600 / M600 V2, Redragon
                 case 0xF55D: case 0xF55E:               // Redragon
                 case 0xF58A: case 0xF58C: case 0xF58E: case 0xF58F: case 0xF505: case 0xF506:  // VXE R1
+                case 0xFB43: case 0xFB44:               // Attack Shark R11 Ultra
                     return true;
                 default:
                     return false;
             }
-        case 0x373B: return pid == 0x1085;  // ATK VXE R1 SE receiver
+        case 0x373B: return pid == 0x1085 || pid == 0x1272;  // ATK VXE R1 SE+ receiver, R1 Pro cable
         case 0x3770: return pid == 0x0200;  // Hitscan Hyperlight
-        case 0x3710: return pid == 0x5406;  // Pulsar XS-1 8K Dongle
+        case 0x3710: return pid == 0x5406 || pid == 0x3510;  // Pulsar XS-1 8K Dongle, X2N CrazyLight cable
         case 0x35BB: return pid == 0xD3FA || pid == 0xD3FB || pid == 0xD3FC || pid == 0xD3FD;  // HECATE mice
+        // HATOR Quasar 3 PRO / Ultra / Ultima; the other 379A ids are Rongyuan receivers and keyboards.
+        case 0x379A: return pid == 0x3328 || pid == 0x0CEC || pid == 0x3319;
         case 0x33E4:
             switch (pid) {
                 case 0x1619: case 0x2119: case 0x2619: case 0x2719: case 0x3519: case 0x3619: case 0x3854: case 0x4219:
@@ -5352,22 +6894,51 @@ bool IsKnown(USHORT vid, USHORT pid) {
 // Redragon uses Compx's own ids, and its receiver only calls itself "2.4G Wireless Receiver".
 bool IsRedragon(USHORT vid, USHORT pid) { return vid == 0x3554 && (pid == 0xF55D || pid == 0xF5D5 || pid == 0xF55E); }
 
+// R1 variants pair a receiver with a cable, sometimes under a different vendor id. A cable reports
+// under its receiver's key, so charging updates the same entry instead of adding a second one during
+// the receiver's grace period (#2259). F58A/F58C is verified; the SE+ pair comes from a user's --dump
+// taken while the mouse was charging; F505/F506 follows the order PR #69 lists them in.
+struct R1Link {
+    USHORT rxVid, rxPid;  // receiver, also the canonical key
+    USHORT txVid, txPid;  // USB cable
+};
+constexpr R1Link kR1Links[] = {
+    { 0x3554, 0xF58A, 0x3554, 0xF58C },  // R1
+    { 0x3554, 0xF58A, 0x373B, 0x1272 },  // R1 Pro (issue #364)
+    { 0x373B, 0x1085, 0x3554, 0xF58F },  // R1 SE+
+    { 0x3554, 0xF505, 0x3554, 0xF506 },  // 4K receiver
+};
+
 bool IsVxeR1(USHORT vid, USHORT pid) {
-    return vid == 0x3554 &&
-           (pid == 0xF58A || pid == 0xF58C || pid == 0xF58E || pid == 0xF58F || pid == 0xF505 || pid == 0xF506);
+    if (vid == 0x3554 && pid == 0xF58E) return true;  // receiver from #69, no confirmed cable pair
+    for (const auto& l : kR1Links)
+        if ((vid == l.rxVid && pid == l.rxPid) || (vid == l.txVid && pid == l.txPid)) return true;
+    return false;
 }
 
-// A VXE R1 cable reports under its receiver's id, so the mouse is one entry on either connection.
-USHORT KeyPid(USHORT vid, USHORT pid) {
-    if (vid == 0x3554 && pid == 0xF58C) return 0xF58A;
-    if (vid == 0x3554 && pid == 0xF58F) return 0xF58E;
-    if (vid == 0x3554 && pid == 0xF506) return 0xF505;
-    return pid;
+// Attack Shark R11 Ultra (PR #3297): receiver 3554:FB44 and cable 3554:FB43, same protocol; one entry.
+bool IsR11Ultra(USHORT vid, USHORT pid) { return vid == 0x3554 && (pid == 0xFB43 || pid == 0xFB44); }
+
+std::pair<USHORT, USHORT> KeyIds(USHORT vid, USHORT pid) {
+    if (IsR11Ultra(vid, pid)) return { 0x3554, 0xFB44 };
+    for (const auto& l : kR1Links)
+        if ((vid == l.rxVid && pid == l.rxPid) || (vid == l.txVid && pid == l.txPid)) return { l.rxVid, l.rxPid };
+    return { vid, pid };
+}
+
+bool IsVxeCable(USHORT vid, USHORT pid) {
+    for (const auto& l : kR1Links)
+        if (vid == l.txVid && pid == l.txPid) return true;
+    return false;
 }
 
 bool IsCable(USHORT vid, USHORT pid) {
+    // Pulsar numbers its dongles 5xxx (5406, 5407, 5501...) and the mice on their cable 3xxx / 7xxx / 9xxx
+    // (pid lists in bbb.pulsar.gg/cMouse/cfg.json; 3510 = X2N CrazyLight verified).
+    bool pulsar_cable = vid == 0x3710 && (pid >> 12) != 5;
     return (vid == 0x33E4 && GWolvesIsCable(pid)) || (vid == 0x35BB && (pid == 0xD3FA || pid == 0xD3FC || pid == 0xD3FD)) ||
-           (vid == 0x3554 && (pid == 0xF55E || pid == 0xF507 || pid == 0xF57D || pid == 0xF58C || pid == 0xF58F || pid == 0xF506));
+           pulsar_cable || (vid == 0x3554 && (pid == 0xF55E || pid == 0xF507 || pid == 0xF57D || pid == 0xFB43)) ||
+           IsVxeCable(vid, pid);
 }
 
 BYTE Checksum(const BYTE* b) {
@@ -5396,21 +6967,123 @@ std::wstring CleanName(std::wstring n, USHORT vid, USHORT pid) {
     if (vid == 0x33E4) return GWolvesModelName(pid);
     if (IsRedragon(vid, pid)) return L"Redragon wireless mouse";  // shared by several models
     if (IsVxeR1(vid, pid)) return L"VXE Dragonfly R1";  // the receivers call themselves "VXE NordicMouse 1K Dongle" etc.
+    if (IsR11Ultra(vid, pid)) return L"Attack Shark R11 Ultra";
     for (const wchar_t* suffix : { L" Dongle", L" Receiver", L" 2.4G", L" Wireless Receiver" }) {
         size_t l = wcslen(suffix);
         if (n.size() > l && n.compare(n.size() - l, l, suffix) == 0) n = n.substr(0, n.size() - l);
     }
     if (vid == 0x3770) return L"Hitscan Hyperlight";  // the receiver only calls itself "Hitscan USB Receiver"
     if (vid == 0x35BB) return L"HECATE mouse";
+    if (vid == 0x379A) return pid == 0x3328 ? L"HATOR Quasar 3 PRO" : pid == 0x0CEC ? L"HATOR Quasar 3 Ultra" : L"HATOR Quasar 3 Ultima";
     if (n.empty()) n = vid == 0x373B ? L"ATK wireless mouse" : L"Wireless mouse";
     return n;
+}
+
+// Model names of Pulsar's XS-1 generation mice (X2 / X2H / X2N / X3 / Xlite CrazyLight, the signature
+// editions, ...). Their dongles are shared (3710:5406 calls itself "8K Dongle Gen.2"), so the model is
+// only known from the customer / model id the mouse reports to ReadCIDMID.
+// Table from Pulsar's web driver, https://bbb.pulsar.gg/cMouse/devicename.json (cid 87, entry = MID - 1);
+// colourways and editions of one shape are folded into the shape's name. MIDs it lists as a placeholder
+// ("Pulsar device") are left out. Verified on an X2N CrazyLight Mini (MID 26)
+// through 3710:5406 and on its cable (3710:3510, which names itself "X2N CrazyLight").
+const wchar_t* PulsarModelName(unsigned cid, unsigned mid) {
+    struct Model { const wchar_t* name; unsigned char mids[24]; };
+    static const Model kModels[] = {
+        { L"Pulsar X2 CrazyLight Mini",
+          { 1, 2, 3, 4, 5, 6, 9, 10, 12, 13, 14, 15, 16, 43, 44, 82, 85, 86, 95, 96, 130, 131, 132 } },
+        { L"Pulsar X2 CrazyLight Medium", { 27, 70, 79, 80, 81, 83, 84, 87, 88, 89, 90, 109 } },
+        { L"Pulsar X2 CrazyLight 5th Anniversary Edition", { 41 } },
+        { L"Pulsar X2 CrazyLight WildScape Desert Edition", { 42 } },
+        { L"Pulsar X2 CrazyLight 2 Mini", { 139, 146 } },
+        { L"Pulsar X2 CrazyLight 2 Medium", { 140, 147 } },
+        { L"Pulsar X2H CrazyLight Mini", { 23, 24, 97, 117 } },
+        { L"Pulsar X2H CrazyLight Medium", { 29, 76, 98, 119 } },
+        { L"Pulsar X2N CrazyLight Mini", { 25, 26, 105 } },
+        { L"Pulsar X2N CrazyLight Medium", { 77, 78, 106 } },
+        { L"Pulsar X2F CrazyLight", { 126 } },
+        { L"Pulsar X3 CrazyLight Mini", { 19, 20, 102 } },
+        { L"Pulsar X3 CrazyLight Medium", { 72, 73, 103 } },
+        { L"Pulsar X3 LHD CrazyLight Mini", { 21, 22 } },
+        { L"Pulsar X3 LHD CrazyLight Medium", { 74, 75, 104 } },
+        { L"Pulsar Xlite CrazyLight Mini", { 17, 18, 116 } },
+        { L"Pulsar Xlite CrazyLight Medium", { 34, 71, 118 } },
+        { L"Pulsar X2 Mini By You XS-1", { 28 } },
+        { L"Pulsar X2H Medium By You XS-1", { 30 } },
+        { L"Pulsar X2A Medium By You XS-1", { 31 } },
+        { L"Pulsar X2A Mini By You XS-1", { 32 } },
+        { L"Pulsar Xlite Mini By You XS-1", { 33 } },
+        { L"Pulsar Xlite Large By You XS-1", { 35 } },
+        { L"Pulsar Lab. X2F", { 36, 67 } },
+        { L"Pulsar eS FS-1", { 91, 127, 128, 129 } },
+        { L"Pulsar Feinmann F01", { 101 } },
+        { L"Pulsar TenZ", { 7, 8, 37, 40 } },
+        { L"Pulsar TenZ 2.0", { 107, 123 } },
+        { L"Pulsar TenZ Signature Edition 2.0", { 110, 122 } },
+        { L"Pulsar ZywOo The Chosen Mouse Gen.2", { 68, 69, 100 } },
+        { L"Pulsar ZywOo The Chosen Mouse Gen.3", { 133, 134, 135, 136 } },
+        { L"Pulsar JV-X", { 38 } },
+        { L"Pulsar Susanto-X", { 39 } },
+        { L"Pulsar Susanto-X 2.0", { 112, 120, 124, 125 } },
+        { L"Pulsar BUZZ-X", { 92 } },
+        { L"Pulsar STA-X", { 93 } },
+        { L"Pulsar CARPE-X", { 94 } },
+        { L"Pulsar Jinggg-X", { 99 } },
+        { L"Pulsar X VSPO!",
+          { 11, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66 } },
+    };
+    if (cid != 87 || mid == 0) return nullptr;
+    for (const Model& m : kModels)
+        for (unsigned char id : m.mids)
+            if (id == mid) return m.name;
+    return nullptr;
+}
+
+// The last answer is kept so the name does not fall back to the dongle's while the mouse sleeps. A
+// dongle whose awake mouse ignores the request is not asked again: every miss costs the full reply timeout.
+std::wstring PulsarModel(HidDev& d, USHORT pid, bool awake) {
+    static std::map<USHORT, std::wstring> known;
+    static std::set<USHORT> silent;
+    std::vector<BYTE> r;
+    if (awake && !silent.count(pid)) {
+        if (!Query(d, 0x10, r)) {
+            silent.insert(pid);
+        } else if (r[2] == 0 && r[5] >= 2) {
+            const wchar_t* model = PulsarModelName(r[6], r[7]);
+            known[pid] = model ? model : L"";
+        }
+    }
+    return known[pid];
+}
+
+// A mouse moved between dongle and cable answers under two ids with different names (SCYROX 8K
+// dongle, SCYROX V6 cable). While a Kysona device is live, the ids that went silent or answered
+// "not connected" are reported as off, so the tray hides them instead of holding them dimmed as
+// asleep. shortcut: also hides a second, sleeping Kysona mouse.
+using KysonaEntries = std::map<std::wstring, DeviceStatus>;
+
+// live: added this poll. off: answered "not connected" this poll. lastLive: live last poll, updated here.
+void HideSilentKysona(const KysonaEntries& live, KysonaEntries off, KysonaEntries& lastLive,
+                      std::vector<DeviceStatus>& out) {
+    if (live.empty()) return;  // nothing live: keep holding the last values (the mouse sleeps)
+    for (auto& [key, s] : lastLive)
+        if (!live.count(key)) off.emplace(key, s);
+    for (auto& [key, s] : off) {
+        if (live.count(key)) continue;
+        s.connected = false;
+        s.percent = -1;
+        s.charging = false;
+        out.push_back(s);
+    }
+    lastLive = live;
 }
 
 }  // namespace
 
 void PollKysona(PollContext& ctx) {
     std::vector<std::wstring> seenNames;
-    for (USHORT vendor : { (USHORT)0x3554, (USHORT)0x373B, (USHORT)0x3770, (USHORT)0x33E4, (USHORT)0x3710, (USHORT)0x35BB }) {
+    KysonaEntries live, off;  // off: answered "not connected" this poll
+    static KysonaEntries lastLive;
+    for (USHORT vendor : { (USHORT)0x3554, (USHORT)0x373B, (USHORT)0x3770, (USHORT)0x33E4, (USHORT)0x3710, (USHORT)0x35BB, (USHORT)0x379A }) {
         for (auto [vid, pid] : ctx.Products(vendor)) {
             if (!IsKnown(vid, pid)) continue;
             // Kysona exposes a dedicated 17-byte collection; ATK / VXE receivers put report 08 in a
@@ -5427,13 +7100,13 @@ void PollKysona(PollContext& ctx) {
                 if (!d.Open(*c)) continue;
                 std::vector<BYTE> r;
                 DeviceStatus s;
-                bool answered = false;
+                bool answered = false, battery = false;
                 if (Query(d, 0x03, r)) {
                     answered = true;
                     s.connected = r[6] != 0;
                 }
                 if ((!answered || s.connected) && Query(d, 0x04, r)) {
-                    answered = true;
+                    answered = battery = true;
                     s.connected = true;
                     if (r[6] <= 100) s.percent = r[6];
                     s.charging = r[7] != 0;
@@ -5442,16 +7115,21 @@ void PollKysona(PollContext& ctx) {
                     s.asleep = true;  // the receiver says online but the mouse did not answer: keep the last value
                 }
                 if (!answered) continue;
-                if (!s.connected) {
-                    ctx.Claim(vid, pid);
-                    break;
-                }
-                s.key = L"kysona:" + Hex4(vid) + L":" + Hex4(KeyPid(vid, pid));
-                s.name = CleanName(HidProduct(*c), vid, pid);
+                auto [keyVid, keyPid] = KeyIds(vid, pid);
+                s.key = L"kysona:" + Hex4(keyVid) + L":" + Hex4(keyPid);
+                if (vid == 0x3710) s.name = PulsarModel(d, pid, battery);
+                if (s.name.empty()) s.name = CleanName(HidProduct(*c), vid, pid);
                 s.kind = KindFromCollections(ctx.colls, vid, pid);
                 if (s.kind == DeviceKind::Other) s.kind = DeviceKind::Mouse;
                 s.via = IsCable(vid, pid) ? L"USB cable" : L"2.4 GHz receiver";
                 s.graceSec = 1800;
+                // The dongle also says "not connected" while the mouse sleeps. Report nothing, so the
+                // tray keeps the last value dimmed for graceSec instead of hiding the mouse.
+                if (!s.connected) {
+                    ctx.Claim(vid, pid);
+                    off[s.key] = s;
+                    break;  // the other collections of this receiver would say the same
+                }
                 // A mouse plugged in for charging can show up twice (cable + dongle); keep one.
                 bool dup = false;
                 for (auto& n : seenNames) dup |= n == s.name;
@@ -5462,11 +7140,13 @@ void PollKysona(PollContext& ctx) {
                 } else {
                     seenNames.push_back(s.name);
                     ctx.Add(s, vid, pid);
+                    live[s.key] = s;
                 }
                 break;
             }
         }
     }
+    HideSilentKysona(live, off, lastLive, ctx.out);
 }
 
 }
@@ -5617,24 +7297,27 @@ public:
         msg[3] = b3;
         size_t i = 4;
         for (BYTE v : params) if (i < msg.size()) msg[i++] = v;
+        l_.Flush();
+        s_.Flush();
         if (!(useLong ? l_ : s_).Write(msg)) return -1;
 
         ULONGLONG end = GetTickCount64() + timeoutMs;
         std::vector<BYTE> r;
         while ((LONGLONG)end - (LONGLONG)GetTickCount64() > 0) {
             for (HidDev* d : { &l_, &s_ }) {
-                if (!d->ok()) continue;
-                int n = d->Read(r, 15);
-                if (n == HidDev::kReadError) return -1;  // the device is gone
-                if (n < 7) continue;
-                if ((r[0] != 0x10 && r[0] != 0x11) || r[1] != idx) continue;
-                if (r[2] == b2 && r[3] == b3) {
-                    p.assign(r.begin() + 4, r.end());
-                    return 1;
-                }
-                if ((r[2] == 0xFF || r[2] == 0x8F) && r[3] == b2 && r[4] == b3) {
-                    err = r[5];
-                    return 0;
+                while (d->ok() && (LONGLONG)end - (LONGLONG)GetTickCount64() > 0) {
+                    int n = d->Read(r, 15);
+                    if (n == HidDev::kReadError) return -1;  // the device is gone
+                    if (n < 7) break;
+                    if ((r[0] != 0x10 && r[0] != 0x11) || r[1] != idx) continue;
+                    if (r[2] == b2 && r[3] == b3) {
+                        p.assign(r.begin() + 4, r.end());
+                        return 1;
+                    }
+                    if ((r[2] == 0xFF || r[2] == 0x8F) && r[3] == b2 && r[4] == b3) {
+                        err = r[5];
+                        return 0;
+                    }
                 }
             }
         }
@@ -5665,18 +7348,24 @@ int LiIonPercent(int mv) {
     return Interpolate(mv, v, p, 13);
 }
 
-// Voltage -> % for G headsets (calibration from HeadsetControl).
+// Voltage -> % for G headsets (HeadsetControl and G HUB power models).
 int HeadsetPercent(USHORT pid, int mv) {
     static const int g533v[] = { 4200, 3850, 3790, 3750, 3680, 3330 }, g533p[] = { 100, 50, 30, 20, 5, 0 };
     static const int g535v[] = { 4175, 3817, 3766, 3730, 3664, 3310 }, g535p[] = { 100, 50, 30, 20, 5, 0 };
     static const int g633v[] = { 4100, 3950, 3850, 3750, 3650, 3500, 3300, 3150 }, g633p[] = { 100, 80, 60, 40, 20, 10, 5, 0 };
+    // G733 046D:0AB5: sample G HUB's g733_0ab5/battery_0ab5.xml discharge curve
+    // at 5% intervals of remaining energy (the model records discharged mWh).
+    static const int g733v[] = { 4175, 4127, 4086, 4054, 4001, 3968, 3944, 3914, 3875, 3840, 3818,
+                                 3800, 3783, 3771, 3759, 3744, 3725, 3695, 3675, 3630, 3341 };
+    static const int g733p[] = { 100, 95, 90, 85, 80, 75, 70, 65, 60, 55, 50, 45, 40, 35, 30, 25, 20, 15, 10, 5, 0 };
     static const int gprov[] = { 4150, 3830, 3780, 3740, 3670, 3320 }, gprop[] = { 100, 50, 30, 20, 5, 0 };
     static const int proxv[] = { 4102, 4046, 3993, 3950, 3915, 3877, 3838, 3809, 3789, 3772, 3758, 3747, 3736, 3722, 3707, 3687, 3661, 3644, 3548, 3426, 3293 }, proxp[] = { 100, 95, 90, 85, 80, 75, 70, 65, 60, 55, 50, 45, 40, 35, 30, 25, 20, 15, 10, 5, 0 };
     static const int defv[] = { 4100, 3850, 3780, 3730, 3650, 3300 }, defp[] = { 100, 50, 30, 20, 5, 0 };
     switch (pid) {
         case 0x0A66: return Interpolate(mv, g533v, g533p, 6);
         case 0x0AC4: return Interpolate(mv, g535v, g535p, 6);
-        case 0x0A5C: case 0x0A89: case 0x0A5B: case 0x0A87: case 0x0AB5: case 0x0AFE: return Interpolate(mv, g633v, g633p, 8);
+        case 0x0A5C: case 0x0A89: case 0x0A5B: case 0x0A87: case 0x0AFE: return Interpolate(mv, g633v, g633p, 8);
+        case 0x0AB5: return Interpolate(mv, g733v, g733p, 21);
         case 0x0AAA: case 0x0ABA: return Interpolate(mv, proxv, proxp, 21);
         case 0x0AA7: case 0x0AFB: return Interpolate(mv, gprov, gprop, 6);
         default: return Interpolate(mv, defv, defp, 6);
@@ -5854,7 +7543,11 @@ bool PollLogitechDevice(PollContext& ctx, USHORT pid, const std::vector<const Hi
         s.graceSec = idx == 0xFF ? 0 : 1800;  // receiver devices drop off the link while sleeping
         s.kind = passthrough ? DeviceKind::Mouse : GuessKind(s.name);
 
-        int r = h.Request(idx, 0x00, 0x10 | kSwId, { 0, 0, 0x5A }, p, err, false, 400);
+        // Logi Bolt (BLE-based) keyboards/mice can take ~600-800 ms to wake from BLE peripheral
+        // latency on the initial ping when idle, whereas empty or offline receiver slots immediately
+        // return a 0x8F error from the receiver in ~20 ms.
+        int pingTimeoutMs = (idx == 0xFF) ? 400 : 1000;
+        int r = h.Request(idx, 0x00, 0x10 | kSwId, { 0, 0, 0x5A }, p, err, false, pingTimeoutMs);
         bool found = false;
         if (r == 1 && p.size() >= 3 && p[0] >= 2) {
             ReadNameAndType20(h, idx, s);
@@ -5922,6 +7615,317 @@ void PollLogitech(PollContext& ctx) {
 void PollLogitech(PollContext& ctx) { wb_driver_logitech::PollLogitech(ctx); }
 
 
+namespace wb_driver_logitech_centurion {
+// Logitech G PRO X 2 LIGHTSPEED (046D:0AF7), G522 LIGHTSPEED (046D:0B18) and ASTRO A20 X (046D:0B35)
+// headsets over their 2.4 GHz receivers.
+//
+// Not HID++ on FF43: Logitech's "Centurion" transport on the vendor collection FFA0:0001, 64-byte
+// output / input report 51 (G522 and A20 X: prefix 50 23). Protocol as documented by HeadsetControl
+// (GPL-3.0, lib/devices/logitech_gpro_x2_lightspeed.hpp, logitech_g522_lightspeed.hpp,
+// logitech_astro_a20x.hpp and protocols/logitech_centurion_protocol.hpp), Solaar (its PRO X 2 device dump),
+// HaloBattery (MIT, providers/logitech_centurion.py, confirmed on hardware in its issue #103).
+//
+//   frame   <prefix> LL 00 <payload>                 LL = payload length + 1
+//   direct  payload <feature index> <function | 01> <params>; the reply echoes the index, data at 2
+//   bridge  payload <bridge> 11 <size hi> <size lo> 00 <headset feature index> <function | 01> <params>
+//           the receiver acknowledges (<bridge> 11), the headset answers
+//           <bridge> 10 .. .. 00 <index> <function> <data>   (<index> FF = rejected)
+//   event   <bridge> 00 00 00                        headset disconnected
+//
+// Root (index 0) function 0 with feature 0003 gives the receiver's bridge index; through the bridge,
+// Root function 0 with 0104 gives the headset's battery feature index; its function 0 answers
+// [level %] [..] [state], state 1 / 2 = charging, 3 = charged. PRO X 2 firmware without 0104 gets
+// HeadsetControl's fixed request 51 08 00 03 1A 00 03 00 04 0A instead (never sent to the G522 / A20 X).
+// Only these reads are sent; no setting is changed. Untested here.
+namespace {
+
+constexpr USHORT kVid = 0x046D;
+constexpr int kWaitMs = 1500;
+
+struct Model {
+    USHORT pid;
+    std::vector<BYTE> prefix;
+    const wchar_t* name;
+    bool legacy;  // the PRO X 2's fixed battery request as a fallback
+};
+
+const Model kModels[] = {
+    { 0x0AF7, { 0x51 }, L"Logitech G PRO X 2 LIGHTSPEED", true },
+    { 0x0B18, { 0x50, 0x23 }, L"Logitech G522 LIGHTSPEED", false },
+    { 0x0B35, { 0x50, 0x23 }, L"Logitech ASTRO A20 X", false },
+};
+
+std::vector<BYTE> Frame(const std::vector<BYTE>& pre, const std::vector<BYTE>& payload) {
+    std::vector<BYTE> f(64, 0);
+    size_t h = pre.size();
+    std::copy(pre.begin(), pre.end(), f.begin());
+    f[h] = (BYTE)(payload.size() + 1);
+    size_t n = std::min(payload.size(), 62 - h);
+    std::copy(payload.begin(), payload.begin() + n, f.begin() + h + 2);
+    return f;
+}
+
+// The payload of a received frame, or false.
+bool Payload(const std::vector<BYTE>& pre, const std::vector<BYTE>& r, std::vector<BYTE>& p) {
+    size_t h = pre.size();
+    if (r.size() < h + 3 || !std::equal(pre.begin(), pre.end(), r.begin())) return false;
+    size_t len = r[h];
+    if (len <= 1 || len + h >= r.size()) return false;
+    p.assign(r.begin() + h + 2, r.begin() + h + 1 + len);
+    return true;
+}
+
+enum class Err { None, Offline, NotSupported, Failed };
+
+Err AskDirect(HidDev& d, const std::vector<BYTE>& pre, BYTE index, std::vector<BYTE> params, std::vector<BYTE>& data) {
+    std::vector<BYTE> p = { index, 0x01 };
+    p.insert(p.end(), params.begin(), params.end());
+    bool ok = AskHid(d, Frame(pre, p), kWaitMs, [&](const std::vector<BYTE>& r) {
+        std::vector<BYTE> pl;
+        if (!Payload(pre, r, pl) || pl.size() < 2 || pl[0] != index) return false;
+        data.assign(pl.begin() + 2, pl.end());
+        return true;
+    });
+    return ok ? Err::None : Err::Failed;
+}
+
+Err AskBridged(HidDev& d, const std::vector<BYTE>& pre, BYTE bridge, BYTE index, std::vector<BYTE> params, std::vector<BYTE>& data) {
+    size_t size = 3 + params.size();
+    std::vector<BYTE> p = { bridge, 0x11, (BYTE)((size >> 8) & 0x0F), (BYTE)size, 0x00, index, 0x01 };
+    p.insert(p.end(), params.begin(), params.end());
+    bool acked = false;
+    Err result = Err::Failed;
+    AskHid(d, Frame(pre, p), kWaitMs, [&](const std::vector<BYTE>& r) {
+        std::vector<BYTE> pl;
+        if (!Payload(pre, r, pl)) return false;
+        if (pl.size() >= 4 && pl[0] == 0xFF && pl[1] == bridge && pl[2] == 0x11) { result = Err::Offline; return true; }
+        if (pl.size() < 2 || pl[0] != bridge) return false;
+        if (pl[1] == 0x00) {
+            if (pl.size() >= 4 && pl[3] == 0x00) { result = Err::Offline; return true; }
+            return false;
+        }
+        if ((pl[1] >> 4) != 0x1) return false;
+        if ((pl[1] & 0x0F) == 0x01) { acked = true; return false; }
+        if ((pl[1] & 0x0F) != 0x00 || pl.size() < 7 || pl[4] != 0x00) return false;
+        if (pl[5] == index) {
+            data.assign(pl.begin() + 7, pl.end());
+            result = Err::None;
+            return true;
+        }
+        if (pl[5] == 0xFF && pl[6] == index) { result = Err::Offline; return true; }
+        return false;
+    });
+    // Acknowledged by the receiver but never answered by the headset: off or out of range.
+    if (result == Err::Failed && acked) result = Err::Offline;
+    return result;
+}
+
+Err AskLegacy(HidDev& d, int& level, bool& charging) {
+    int skips = 0;
+    Err result = Err::Failed;
+    AskHid(d, { 0x51, 0x08, 0x00, 0x03, 0x1A, 0x00, 0x03, 0x00, 0x04, 0x0A }, kWaitMs, [&](const std::vector<BYTE>& r) {
+        if (r.size() < 2 || r[0] != 0x51) return false;
+        if (r[1] == 0x05 && r.size() >= 7 && r[6] == 0x00) { result = Err::Offline; return true; }
+        if (r[1] == 0x03 || r[1] == 0x05) return ++skips >= 4;
+        if (r[1] == 0x0B && r.size() >= 13 && r[8] == 0x04 && r[10] <= 100) {
+            level = r[10];
+            charging = r[12] == 0x02;
+            result = Err::None;
+            return true;
+        }
+        return false;
+    });
+    return result;
+}
+
+// Bridge and battery feature index per collection path, kept while they keep working (0 = look it up).
+std::map<std::wstring, std::pair<BYTE, BYTE>> g_indexes;
+
+Err Read(const HidColl& c, const Model& m, DeviceStatus& s) {
+    HidDev d;
+    if (!d.Open(c)) return Err::Failed;
+    auto& idx = g_indexes[c.path];
+    std::vector<BYTE> data;
+    if (!idx.first) {
+        if (AskDirect(d, m.prefix, 0x00, { 0x00, 0x03 }, data) != Err::None || data.empty() || !data[0]) return Err::Failed;
+        idx.first = data[0];
+    }
+    if (!idx.second) {
+        Err e = AskBridged(d, m.prefix, idx.first, 0x00, { 0x01, 0x04 }, data);
+        if (e == Err::None) e = (!data.empty() && data[0]) ? Err::None : Err::NotSupported;
+        if (e == Err::NotSupported && m.legacy) {
+            int level = -1;
+            bool charging = false;
+            e = AskLegacy(d, level, charging);
+            if (e == Err::None) { s.percent = level; s.charging = charging; }
+            return e;
+        }
+        if (e != Err::None) return e;
+        idx.second = data[0];
+    }
+    Err e = AskBridged(d, m.prefix, idx.first, idx.second, {}, data);
+    if (e != Err::None) {
+        idx.second = 0;  // look the feature up again next time
+        return e;
+    }
+    if (data.empty() || data[0] > 100) return Err::Failed;
+    BYTE state = data.size() > 2 ? data[2] : 0;
+    s.percent = data[0];
+    s.charging = state == 1 || state == 2;
+    return Err::None;
+}
+
+}  // namespace
+
+void PollLogitechCenturion(PollContext& ctx) {
+    for (const Model& m : kModels) {
+        if (ctx.IsClaimed(kVid, m.pid)) continue;
+        auto colls = ctx.Find(kVid, m.pid, [](const HidColl& c) {
+            return c.page() == 0xFFA0 && c.usage() == 0x0001 && c.inLen() >= 64 && c.outLen() >= 64;
+        });
+        if (colls.empty()) continue;
+        DeviceStatus s;
+        s.key = L"logi-centurion:" + Hex4(m.pid);
+        s.name = m.name;
+        s.kind = DeviceKind::Headset;
+        s.via = L"2.4 GHz receiver";
+        s.graceSec = 60;
+        bool read = false;
+        for (const HidColl* c : colls)
+            if (Read(*c, m, s) == Err::None) { read = true; break; }
+        if (!read) { s.connected = false; s.percent = -1; }
+        ctx.Add(s, kVid, m.pid);
+    }
+}
+
+// Logitech G321 LIGHTSPEED headset (046D:0B39) over its 2.4 GHz receiver. The receiver has no HID++
+// collections; the battery is asked on the vendor collection FF00:0212 of interface 3 (numbered reports,
+// 67-byte feature / 61-byte input), which relays the request to the headset:
+//   request  feature report 24 2B 00 ..
+//   reply    input report   27 2B 00 0B <peer address x6> <version x4> <percent 0..100>
+// No reply: headset off or out of range. The reply has no charging flag. Protocol from G321 Studio
+// (MIT, github.com/gleyssonsc/g321-studio, LightspeedConnection.cs); tested on hardware
+// (on battery, charging, off).
+void PollLogitechG321(PollContext& ctx) {
+    constexpr USHORT kPid = 0x0B39;
+    if (ctx.IsClaimed(kVid, kPid)) return;
+    auto colls = ctx.Find(kVid, kPid, [](const HidColl& c) {
+        return c.iface == 3 && c.page() == 0xFF00 && c.usage() == 0x0212 && c.featLen() >= 3 && c.inLen() > 14;
+    });
+    if (colls.empty()) return;
+    DeviceStatus s;
+    s.key = L"logi-g321:" + Hex4(kPid);
+    s.name = L"Logitech G321 LIGHTSPEED";
+    s.kind = DeviceKind::Headset;
+    s.via = L"2.4 GHz receiver";
+    s.graceSec = 60;
+    s.connected = false;
+    for (const HidColl* c : colls) {
+        HidDev d;
+        if (!d.Open(*c)) continue;
+        d.Flush();
+        if (!d.SetFeature({ 0x24, 0x2B, 0x00 })) continue;
+        std::vector<BYTE> r;
+        ULONGLONG end = GetTickCount64() + 800;
+        for (;;) {
+            int left = (int)((LONGLONG)end - (LONGLONG)GetTickCount64());
+            if (left <= 0 || d.Read(r, left) < 0) break;
+            if (r.size() > 14 && r[0] == 0x27 && r[1] == 0x2B && r[2] == 0x00 && r[3] == 0x0B && r[14] <= 100) {
+                s.percent = r[14];
+                s.connected = true;
+                break;
+            }
+        }
+        if (s.connected) break;
+    }
+    ctx.Add(s, kVid, kPid);
+}
+
+}
+
+void PollLogitechCenturion(PollContext& ctx) { wb_driver_logitech_centurion::PollLogitechCenturion(ctx); }
+void PollLogitechG321(PollContext& ctx) { wb_driver_logitech_centurion::PollLogitechG321(ctx); }
+namespace wb_driver_logitech_g735 {
+// Logitech G735 headset on its LIGHTSPEED dongle (046D:0AD8). The dongle has no classic HID++
+// collections (no 7/20-byte FF00/FF43 reports); the headset is reached through the vendor collection
+// FF03:0001, report F2 (271 bytes in and out), which wraps Centurion-style HID++ 2.0 messages:
+//   request  F2 01 05 1E FA 82 40 CE 00 00 00 20 00 00 00 00 | idx  fn<<4|sw  params...
+//   reply    F2 00 00 0C 1E 82 40 00 00 F2 00 len 00 00 00 00 | idx  fn<<4|sw  data...
+//   error    ...                                              | FF   idx       fn<<4|sw  code
+// Root (index 0) getFeature(0x0104 CenturionBatterySoc) gives the battery feature index (2 on the
+// tested unit, version 3); its function 0 returns [level %][next level %][charging state], charging
+// state 1 or 2 = charging (same layout as HeadsetControl's Centurion parser). Error 5 = no such feature.
+// Source: USB-level capture of G HUB 2026.11 talking to the headset (G HUB showed 40 %, the reply
+// said 41), then reproduced with these two read-only requests only. Our software id 0xB keeps
+// replies apart from G HUB (0xD) and other apps (0xF). Both requests share one deadline.
+namespace {
+
+constexpr USHORT kVid = 0x046D;
+constexpr USHORT kPid = 0x0AD8;
+constexpr BYTE kReport = 0xF2;
+constexpr BYTE kSwId = 0x0B;
+constexpr size_t kPayload = 16;  // offset of the HID++ message inside the report
+constexpr int kDeadlineMs = 1000;
+const BYTE kHeader[kPayload] = { 0xF2, 0x01, 0x05, 0x1E, 0xFA, 0x82, 0x40, 0xCE, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00 };
+
+// 1 = reply (data after idx and fn|sw in `data`), 0 = HID++ error, -1 = no answer before `end`.
+int Call(HidDev& d, ULONGLONG end, BYTE idx, BYTE fn, std::initializer_list<BYTE> params, std::vector<BYTE>& data) {
+    std::vector<BYTE> req(kHeader, kHeader + kPayload);
+    const BYTE fnsw = (BYTE)((fn << 4) | kSwId);
+    req.push_back(idx);
+    req.push_back(fnsw);
+    req.insert(req.end(), params.begin(), params.end());
+    d.Flush();
+    if (!d.Write(req, 250)) return -1;
+    std::vector<BYTE> r;
+    for (;;) {
+        int left = (int)((LONGLONG)end - (LONGLONG)GetTickCount64());
+        if (left <= 0) return -1;
+        int n = d.Read(r, left);
+        if (n < 0) return -1;
+        if (n < (int)kPayload + 4 || r[0] != kReport || r[1] != 0x00) continue;
+        const BYTE* m = r.data() + kPayload;
+        if (m[0] == idx && m[1] == fnsw) {
+            data.assign(r.begin() + kPayload + 2, r.begin() + n);
+            return 1;
+        }
+        if (m[0] == 0xFF && m[1] == idx && m[2] == fnsw) return 0;
+    }
+}
+
+}  // namespace
+
+void PollLogitechG735(PollContext& ctx) {
+    if (ctx.IsClaimed(kVid, kPid)) return;
+    auto colls = ctx.Find(kVid, kPid, [](const HidColl& c) {
+        return c.page() == 0xFF03 && c.usage() == 0x0001 && c.inLen() == 271 && c.outLen() == 271;
+    });
+    if (colls.empty()) return;
+    HidDev d;
+    if (!d.Open(*colls[0])) return;
+
+    DeviceStatus s;
+    s.key = L"g735:" + Hex4(kPid);
+    s.name = L"Logitech G735";
+    s.kind = DeviceKind::Headset;
+    s.via = L"2.4 GHz receiver";
+
+    const ULONGLONG end = GetTickCount64() + kDeadlineMs;
+    std::vector<BYTE> p;
+    // Root getFeature(0x0104); the dongle answers for an absent headset with an error or not at all.
+    BYTE idx = (Call(d, end, 0x00, 0, { 0x01, 0x04 }, p) == 1 && !p.empty()) ? p[0] : 0;
+    if (idx && Call(d, end, idx, 0, {}, p) == 1 && !p.empty() && p[0] <= 100) {
+        s.percent = p[0];
+        s.charging = p.size() >= 3 && (p[2] == 1 || p[2] == 2);
+    } else {
+        s.connected = false;  // headset off or out of range
+    }
+    ctx.Add(s, kVid, kPid);
+}
+
+}
+
+void PollLogitechG735(PollContext& ctx) { wb_driver_logitech_g735::PollLogitechG735(ctx); }
 namespace wb_driver_machenike {
 // Machenike L7 Arctic / L7 Mix. Read-state protocol from the official L7 Mix
 // app 1.0.0.8 (DeviceDriver.exe), verified on an L7 Arctic over receiver and cable.
@@ -5957,11 +7961,12 @@ bool QueryStatus(HidDev& d, bool cable, DeviceStatus& s) {
     if (!d.SetFeature(request)) return false;
     // Allow the reply to replace the receiver's previous feature response. An open vendor app
     // can leave unrelated replies here, so accept only this command's validated status frame.
-    do {
+    // At least 12 reads even when the timer tick or a busy CPU stretches each Sleep past 10 ms.
+    for (int attempt = 0; attempt < 12 || GetTickCount64() < deadline; ++attempt) {
         Sleep(10);
         std::vector<BYTE> r;
         if (d.GetFeature(0x51, r) && DecodeStatus(r, cable, s)) return true;
-    } while (GetTickCount64() < deadline);
+    }
     return false;
 }
 }  // namespace
@@ -6335,23 +8340,33 @@ namespace wb_driver_mchose_keyboard {
 // never observed on this receiver, so the value is polled instead.
 // Like the ATK keyboard, the receiver is asked at most every 10 minutes rather than every poll:
 // the keyboard decides on its own when to sleep, and the app should not keep it awake.
+// The MCHOSE Mix 87-III (3837:300D, Discord request, hardware untested) lists the same id-less
+// 64-byte 0001:0000 collection on interface 1, so it is asked with the same read-only GLW frame;
+// a keyboard that never answers it stays hidden.
 
 namespace {
 
 constexpr USHORT kVid = 0x3837;
-constexpr USHORT kPid = 0x3033;
+struct Target {
+    USHORT pid;
+    const wchar_t* fallbackName;
+};
+const Target kTargets[] = {
+    { 0x3033, L"MCHOSE keyboard" },
+    { 0x300D, L"MCHOSE Mix 87-III" },  // hardware untested
+};
 constexpr BYTE kFlag = 0x55;          // request flag; replies use 0xAA
 constexpr BYTE kCmdFuncConfig = 0x05;
 constexpr size_t kPayload = 8;        // payload starts at byte 8 of the reply
 constexpr size_t kBattery = 32;       // battery byte inside the func-config payload
 constexpr ULONGLONG kAskIntervalMs = 10 * 60 * 1000;
 
-std::wstring DisplayName(const HidColl& c) {
+std::wstring DisplayName(const HidColl& c, const wchar_t* fallback) {
     std::wstring name = HidProduct(c);
     const wchar_t* suffix = L" 2.4G";  // "MCHOSE G75 V2 2.4G" -> "MCHOSE G75 V2"
     const size_t n = wcslen(suffix);
     if (name.size() > n && name.compare(name.size() - n, n, suffix) == 0) name.resize(name.size() - n);
-    return name.empty() ? std::wstring(L"MCHOSE keyboard") : name;
+    return name.empty() ? std::wstring(fallback) : name;
 }
 
 bool ParseFuncConfig(const std::vector<BYTE>& r, int& percent, bool& charging) {
@@ -6386,44 +8401,47 @@ bool QueryBattery(const HidColl& c, int& percent, bool& charging) {
     return false;
 }
 
-}  // namespace
+struct State {
+    ULONGLONG lastAsk = 0;
+    int lastPercent = -1;
+    bool lastCharging = false;
+};
 
-void PollMchoseKeyboard(PollContext& ctx) {
-    if (ctx.IsClaimed(kVid, kPid)) return;
-    static ULONGLONG lastAsk = 0;
-    static int lastPercent = -1;
-    static bool lastCharging = false;
-
-    std::vector<const HidColl*> cs = ctx.Find(kVid, kPid, [](const HidColl& c) {
+void PollTarget(PollContext& ctx, const Target& t, State& st) {
+    if (ctx.IsClaimed(kVid, t.pid)) return;
+    std::vector<const HidColl*> cs = ctx.Find(kVid, t.pid, [](const HidColl& c) {
         return c.inLen() == 65 && c.outLen() == 65 &&
                ((c.page() == 0x0001 && c.usage() == 0x0000) ||  // M HUB's filter for this receiver
                 (c.page() == 0xFF31 && c.usage() == 0x0074));   // answers the same frames
     });
-    if (cs.empty()) return;  // receiver not present
+    if (cs.empty()) {
+        st = State();  // unplugged: ask at once when it comes back
+        return;
+    }
 
     const ULONGLONG now = GetTickCount64();
-    const bool ask = !lastAsk || now - lastAsk >= kAskIntervalMs;
+    const bool ask = !st.lastAsk || now - st.lastAsk >= kAskIntervalMs;
     int percent = -1;
     bool charging = false;
     if (ask) {
-        lastAsk = now;
+        st.lastAsk = now;
         for (const HidColl* c : cs) {
             if (QueryBattery(*c, percent, charging)) break;
         }
     }
     if (percent < 0 && !ask) {  // between asks: keep showing the previous reading
-        percent = lastPercent;
-        charging = lastCharging;
+        percent = st.lastPercent;
+        charging = st.lastCharging;
     }
-    if (percent < 0 && lastPercent < 0) return;  // never answered: QHW receiver (K87S) or dead link
+    if (percent < 0 && st.lastPercent < 0) return;  // never answered: QHW receiver (K87S) or dead link
     if (percent >= 0) {
-        lastPercent = percent;
-        lastCharging = charging;
+        st.lastPercent = percent;
+        st.lastCharging = charging;
     }
 
     DeviceStatus s;
-    s.key = L"mchose:3837:3033";
-    s.name = DisplayName(*cs.front());
+    s.key = L"mchose:3837:" + Hex4(t.pid);
+    s.name = DisplayName(*cs.front(), t.fallbackName);
     s.kind = DeviceKind::Keyboard;
     s.via = L"2.4 GHz receiver";
     s.graceSec = 1800;
@@ -6433,7 +8451,14 @@ void PollMchoseKeyboard(PollContext& ctx) {
     } else {
         s.asleep = true;  // asked but no reply: keyboard off, asleep or busy; keep the last value
     }
-    ctx.Add(s, kVid, kPid);
+    ctx.Add(s, kVid, t.pid);
+}
+
+}  // namespace
+
+void PollMchoseKeyboard(PollContext& ctx) {
+    static State states[std::size(kTargets)];
+    for (size_t i = 0; i < std::size(kTargets); i++) PollTarget(ctx, kTargets[i], states[i]);
 }
 
 }
@@ -6607,6 +8632,105 @@ void PollMchoseModern(PollContext& ctx) {
 }
 
 void PollMchoseModern(PollContext& ctx) { wb_driver_mchose_modern::PollMchoseModern(ctx); }
+namespace wb_driver_mchose_v9pro {
+// MCHOSE first-generation wireless headsets (V9 / V9 PRO / S9 PRO / G9 PRO / X9) on their 2.4 GHz
+// dongle, VID 291D PID 385D (Sonix/CMedia "BLK" protocol; the dongle enumerates as a USB audio card
+// with a vendor HID interface). The V9 PRO dongle answers on the FF90:0001 collection (65-byte
+// reports, report id 0x55):
+//   request (64 bytes with the report id): [55][65][01][00 x61]  (read-only battery query)
+//   reply:   [55][65][level][state] with state 2 = discharging, 3 = charging, 4 = full,
+//            26 (0x1A) = headset off/asleep; the headset also pushes the same frame shape
+//            (report id 0x55, byte 1 = 0x65) as an unsolicited battery notification.
+// Protocol from MCHOSE's own M HUB web driver (cdn.mchose.com.cn customPage/prod/assets
+// main-DIt5vAcV.js: AUDIO_PROTOCOL_PROFILE.BLK, BLK_BATTERY_REPORT_ID = 85,
+// BLK_BATTERY_COMMAND_ID = 101, audio.blk.readBattery, parseBatteryResponse), registered there for
+// "MCHOSE V9 PRO--10525--14429" (10525 = 0x291D, 14429 = 0x385D). Confirmed on a real MCHOSE V9 PRO
+// dongle: the FF90 collection answered 55 65 28 02 = 40%, discharging.
+// The dongle sometimes lets a query go unanswered, and with the headset off it sends 55 0A instead (as the
+// X9 / V9 Turbo+ dongles do, see wb_driver_hub_5565_headsets). Either way the dongle is still there: the
+// entry is kept as asleep with its last value, so the 2.4 GHz connection stays listed after the grace
+// period while the headset is idle or on its cable. One query is resent before giving up.
+namespace {
+
+constexpr USHORT kVid = 0x291D;
+constexpr USHORT kPid = 0x385D;
+constexpr BYTE kReportId = 0x55;
+constexpr BYTE kReadBattery = 0x65;
+constexpr BYTE kStateDischarge = 2;
+constexpr BYTE kStateCharging = 3;
+constexpr BYTE kStateFull = 4;
+constexpr BYTE kStateSleep = 26;
+constexpr BYTE kHeadsetOff = 0x0A;  // 55 0A: headset off
+
+enum class Reply { None, Off, Level };
+
+// One input report (r[0] = report ID) carrying the BLK battery frame, queried or pushed.
+Reply ParseBattery(const std::vector<BYTE>& r, int& percent, bool& charging) {
+    if (r.size() >= 2 && r[0] == kReportId && r[1] == kHeadsetOff) return Reply::Off;
+    if (r.size() < 4 || r[0] != kReportId || r[1] != kReadBattery) return Reply::None;
+    const BYTE state = r[3];
+    if (state == kStateSleep) return Reply::Off;
+    // Only the four documented states are BLK.
+    if (state != kStateDischarge && state != kStateCharging && state != kStateFull) return Reply::None;
+    if (r[2] > 100) return Reply::None;
+    percent = r[2];
+    charging = state == kStateCharging;
+    return Reply::Level;
+}
+
+// Reply::None with `opened` set means the dongle is there but did not answer.
+Reply QueryBattery(const HidColl& c, int& percent, bool& charging, bool& opened) {
+    HidDev d;
+    opened = d.Open(c);
+    if (!opened) return Reply::None;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        d.Flush();
+        if (!d.Write({kReportId, kReadBattery, 0x01})) return Reply::None;  // zero-padded to 64 bytes
+        std::vector<BYTE> r;
+        ULONGLONG end = GetTickCount64() + 1000;
+        while ((LONGLONG)end - (LONGLONG)GetTickCount64() > 0) {
+            int left = (int)((LONGLONG)end - (LONGLONG)GetTickCount64());
+            if (d.Read(r, left) < 0) break;
+            Reply got = ParseBattery(r, percent, charging);
+            if (got != Reply::None) return got;
+        }
+    }
+    return Reply::None;
+}
+
+}  // namespace
+
+void PollMchoseV9Pro(PollContext& ctx) {
+    if (ctx.IsClaimed(kVid, kPid)) return;
+    for (const HidColl* c : ctx.Find(kVid, kPid, [](const HidColl& c) {
+             return c.page() == 0xFF90 && c.usage() == 0x0001 && c.outLen() >= 64 && c.inLen() >= 64;
+         })) {
+        int pct = -1;
+        bool chg = false, opened = false;
+        Reply got = QueryBattery(*c, pct, chg, opened);
+        if (!opened) continue;
+
+        DeviceStatus s;
+        s.key = L"mchose:v9pro1";
+        s.name = HidProduct(*c);
+        if (s.name.empty()) s.name = L"MCHOSE V9 PRO";
+        s.kind = DeviceKind::Headset;
+        s.via = L"2.4 GHz receiver";
+        if (got != Reply::Level) {
+            s.asleep = true;  // headset off, asleep or not answering this time: keep the last value
+        } else {
+            s.percent = pct;
+            s.charging = chg;
+        }
+        s.graceSec = 1800;
+        ctx.Add(s, kVid, kPid);
+        break;
+    }
+}
+
+}
+
+void PollMchoseV9Pro(PollContext& ctx) { wb_driver_mchose_v9pro::PollMchoseV9Pro(ctx); }
 namespace wb_driver_misc_mice {
 // Smaller mouse brands, each with a community-documented battery protocol:
 //  * Motospeed X6 (Realtek VID 0BDA, receivers FFE0 / FFF2, interface 4): output report B5 [06],
@@ -6683,10 +8807,18 @@ const XentaModel kXentaModels[] = {
     { 0x30, L"Delux M900 Pro", false },
     { 0x50, L"Delux M900 Pro", false },
     { 0x55, L"Attack Shark X11", false },
+    // X11 SE / Pro and the X8 family: model codes from BatteryTray's Xenta table (src/providers/xenta.rs).
+    { 0x07, L"Attack Shark X11 SE", false },
+    { 0xBE, L"Attack Shark X11 Pro", false },
+    { 0x02, L"Attack Shark X8 SE", false },
+    { 0x06, L"Attack Shark X8 Plus", false },
+    { 0x08, L"Attack Shark X8 Pro", false },
     { 0x4E, L"Attack Shark X3 Max", false },
     { 0xE5, L"Attack Shark V3 Pro", false },
     { 0x24, L"Attack Shark V6", false },
     { 0x10, L"Attack Shark X6 / R1", true },  // level reported in tens (0-10)
+    // IO Nova SE: 03 47 40 01 64 on its dongle, the same frames on its own cable 1D57:2015 (USB captures).
+    { 0x47, L"IO Nova SE", false },
 };
 
 bool IsXentaFrame(const std::vector<BYTE>& r) {
@@ -6701,7 +8833,8 @@ struct XentaListener {
 std::map<std::wstring, XentaListener> g_xenta;  // by collection path
 
 void PollXenta(PollContext& ctx) {
-    const USHORT pids[] = { 0xFA60, 0xFA61, 0xFA65, 0xFA55, 0x2155 };
+    // 2015: the IO Nova SE on its USB cable, which sends the receiver's frames itself (interface 2, 000A).
+    const USHORT pids[] = { 0xFA60, 0xFA61, 0xFA65, 0xFA55, 0x2155, 0x2015 };
     std::set<std::wstring> present;
     for (USHORT pid : pids) {
         if (ctx.IsClaimed(0x1D57, pid)) continue;
@@ -6734,7 +8867,7 @@ void PollXenta(PollContext& ctx) {
                 got++;
             }
             if (l.last.empty() || GetTickCount64() - l.lastFrameAt > 15000) continue;  // mouse off: no frames
-            bool cable = pid == 0xFA55 || pid == 0x2155;
+            bool cable = pid == 0xFA55 || pid == 0x2155 || pid == 0x2015;
             BYTE code = l.last[1], st = l.last[3], level = l.last[4];
             const XentaModel* model = nullptr;
             for (const auto& m : kXentaModels)
@@ -6756,6 +8889,7 @@ void PollXenta(PollContext& ctx) {
             } else if (cable || st == 0x02 || st == 0x03) {
                 s.charging = true;  // the level is frozen on external power
                 if (st == 0x02 && !cable) s.percent = 100;
+                if (pid == 0x2015 && level >= 1 && level <= 100) s.percent = level;  // sent by the mouse itself
             } else if (agreed) {
                 if (model && model->tens) {
                     if (level >= 1 && level <= 10) s.percent = level * 10;
@@ -7097,7 +9231,9 @@ namespace wb_driver_nzxt {
 // NZXT Lift Elite Wireless on its dongle (1E71:2101) or USB cable (1E71:2129), without NZXT CAM.
 // Ported from HaloBattery (github.com/HeyOkay/HaloBattery, providers/nzxt.py, MIT; confirmed there on the
 // reporter's mouse), which decoded it from USB captures of NZXT CAM 4.76.5.
-// 64-byte reports on the vendor collection FFCA:0001:
+// 64-byte reports on the vendor collection FFCA:0001. 4E is the report id, so the request is 64 bytes in
+// all (HaloBattery writes exactly these 64); a 65-byte [00][4E ...] buffer is cut to 64 bytes with report id
+// 00, which the mouse rejects (as in HaloBattery issue #148). Only an unnumbered 65-byte collection gets 00.
 //   request: 4E 02 81 00 B0 00 ...   (02 = the mouse, 81 = read a property, B0 = telemetry)
 //   reply:   4E 02 97 ...; bytes 17-18 = percent (little endian), bytes 8-9 = cell mV (big endian),
 //            byte 22 bit 0 = on the charging cable. The dongle first acks with 4E E5, which is skipped.
@@ -7110,11 +9246,9 @@ bool ReadTelemetry(const HidColl& c, int& percent, int& mv, bool& charging) {
     HidDev d;
     if (!d.Open(c)) return false;
     d.Flush();
-    std::vector<BYTE> req(65, 0);  // report id 0, then the 64-byte packet
-    req[1] = 0x4E;
-    req[2] = 0x02;
-    req[3] = 0x81;
-    req[5] = 0xB0;
+    std::vector<BYTE> req = { 0x4E, 0x02, 0x81, 0x00, 0xB0 };  // report 4E, zero-padded to the report length
+    if (c.outLen() == 65) req.insert(req.begin(), 0x00);       // unnumbered collection: report id 0 first
+    req.resize(c.outLen() == 65 ? 65 : 64, 0);
     if (!d.Write(req)) return false;
     std::vector<BYTE> r;
     for (int i = 0; i < 10; i++) {
@@ -7497,14 +9631,143 @@ void PollPhoneLink(PollContext& ctx) {
 }
 
 void PollPhoneLink(PollContext& ctx) { wb_driver_phonelink::PollPhoneLink(ctx); }
+namespace wb_driver_piao {
+// IPI PIAO / PIAO-2.4G wireless mouse (and its wired siblings) on vendor 372E.
+//  * 372E:1014  PIAO-2.4G wireless receiver (product "IPI_PIAO", wireless)
+//  * 372E:1056  IPI PIAO wired          (4117 is 0x1015, 4136 is 0x1028, 4182 is 0x1056)
+// The protocol is the same feature-report family as EWEADN's "beiying" SDK, confirmed both by
+// capture on real hardware and by IPI's official web driver at
+// https://shan.ipigame.cn/devices (app-Cn5AWPhI.js device table):
+//   product_name "IPI_PIAO", vendor_id 14126 (0x372E), product_id 4116 (0x1014),
+//   report_id_tx 3, send_payload_length 63, type_protocol "ms_pix_v1", type_channel
+//   "feature_report", type_connection "wireless".
+// Requests are 64-byte feature reports, report id 3, usage page FF00 / usage 1:
+//   request  [03][sum][50][00][00][cmd][sub][00...]   sum = (sum of bytes 1..63) & 0xFF
+//   reply    [03][50][status][len][00][cmd_echo][sub_echo][data...]
+//             status 0 = OK, 2 = mouse asleep/link idle. Unlike EWEADN (where byte 5 is
+//             the sub), PIAO echoes the command at byte 5 and the sub at byte 6, so the
+//             battery value starts at byte 7.
+//  * 47 00 (checkWirelessOnline): data[0] != 0 means the receiver link is alive.
+//  * 4F 81 (getBasics): data[0] bit 7 = charging, bits 0-6 = battery percent; raw 0xE4 (228)
+//             is 100% + charging, as the official driver shows it. While the mouse sleeps
+//             this answers status=2 with no data.
+// Only these read commands are sent; nothing is written to the mouse configuration.
+namespace {
+constexpr USHORT kVid = 0x372E;
+constexpr BYTE kReportId = 0x03;
+constexpr int kLen = 64;
+
+// true when pid is one of the PIAO ids; wireless flag set for the 1014 receiver.
+bool IsPiao(USHORT pid, bool& wireless) {
+    switch (pid) {
+    case 0x1014: wireless = true;  return true;   // PIAO-2.4G receiver
+    case 0x1015: wireless = false; return true;   // wired
+    case 0x1028: wireless = false; return true;   // wired
+    case 0x1056: wireless = false; return true;   // wired
+    default: return false;
+    }
+}
+
+bool Query(HidDev& d, BYTE cmd, BYTE sub, std::vector<BYTE>& data) {
+    std::vector<BYTE> req(kLen, 0);
+    req[0] = kReportId;
+    req[2] = 0x50;  // CMD_TYPE
+    req[5] = cmd;
+    req[6] = sub;
+    unsigned sum = 0;
+    for (size_t i = 1; i < req.size(); ++i) sum += req[i];
+    req[1] = static_cast<BYTE>(sum & 0xFF);
+    if (!d.SetFeature(req)) return false;
+    // PIAO's radio wakes on any feature query; a sleeping mouse needs a few frames before
+    // it answers getBasics. Retry a bit longer and poke the link command in between.
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        if (attempt == 3 && cmd == 0x4F) {
+            std::vector<BYTE> wake(64, 0);
+            wake[0] = kReportId; wake[2] = 0x50; wake[5] = 0x47; wake[6] = 0x00;
+            unsigned s2 = 0; for (size_t i = 1; i < wake.size(); ++i) s2 += wake[i];
+            wake[1] = static_cast<BYTE>(s2 & 0xFF);
+            (void)d.SetFeature(wake);  // poke the link to wake the mouse
+        }
+        Sleep(120);
+        std::vector<BYTE> reply;
+        if (!d.GetFeature(kReportId, reply) || reply.size() < 8) continue;
+        if (reply[0] != kReportId) continue;
+        if (reply[2] != 0 || reply[4] != 0) continue;
+        // PIAO uses two reply layouts, both seen on real hardware / in IPI's web driver:
+        //   link/status frame (47 00): [03][50][00][len][00][cmd][sub][data...]
+        //   value frame   (4F 81):     [03][50][00][len][00][sub_lo][data...]
+        // EWEADN echoes the full sub at byte 5. Accept whichever lines up.
+        size_t offset = 0;
+        // The 47 00 link frame echoes only the command at byte 5 (byte 6 is a counter),
+        // so accept byte 5 == cmd on its own; data follows at byte 7.
+        if (reply[5] == cmd) offset = 7;
+        else if (reply[5] == sub || reply[5] == static_cast<BYTE>(sub & 0x0F) ||
+                 reply[5] == static_cast<BYTE>(sub & 0x7F)) offset = 6; // sub echoed (possibly low byte)
+        if (!offset) continue;
+        size_t len = reply[3];
+        if (len == 0 || offset + len > reply.size()) continue;
+        data.assign(reply.begin() + offset, reply.begin() + offset + len);
+        return true;
+    }
+    return false;
+}
+}  // namespace
+
+void PollPiao(PollContext& ctx) {
+    for (auto [vid, pid] : ctx.Products(kVid)) {
+        bool wireless = false;
+        if (!IsPiao(pid, wireless)) continue;  // other 372E products (EWEADN, AULA) speak other protocols
+        for (const HidColl* c : ctx.Find(vid, pid, [](const HidColl& c) {
+                 return c.page() == 0xFF00 && c.usage() == 1 && c.featLen() == kLen;
+             })) {
+            HidDev d;
+            if (!d.OpenFeatureOnly(*c)) continue;
+            DeviceStatus s;
+            s.key = L"piao:" + Hex4(vid) + L":" + Hex4(pid);
+            s.name = L"IPI PIAO wireless mouse";
+            s.kind = DeviceKind::Mouse;
+            s.via = wireless ? L"2.4 GHz receiver" : L"USB cable";
+            s.graceSec = 600;
+            std::vector<BYTE> data;
+            if (wireless) {
+                if (!Query(d, 0x47, 0x00, data)) continue;
+                if (data.empty() || data[0] == 0) {  // mouse off or asleep
+                    s.connected = false;
+                    ctx.Add(s, vid, pid);
+                    break;
+                }
+            }
+            if (!Query(d, 0x4F, 0x81, data) || data.empty()) {
+                // Receiver is linked but the mouse is asleep (getBasics answers status=2).
+                // Keep the device visible as asleep so it is recognised and its last level can be retained.
+                s.percent = -1;
+                s.asleep = true;
+                ctx.Add(s, vid, pid);
+                break;
+            }
+            const int level = data[0] & 0x7F;
+            if (level > 100) continue;
+            s.percent = level;
+            s.charging = (data[0] & 0x80) != 0;
+            ctx.Add(s, vid, pid);
+            break;
+        }
+    }
+}
+
+}
+
+void PollPiao(PollContext& ctx) { wb_driver_piao::PollPiao(ctx); }
 namespace wb_driver_playstation {
 // Sony DualShock 4 / DualSense / DualSense Edge (VID 054C), USB or Bluetooth.
 // The battery is part of the regular input report:
 //   DualShock 4: USB report 01 byte 30, Bluetooth report 11 byte 32: bits 0-3 level, bit 4 cable
 //   DualSense:   USB report 01 byte 53, Bluetooth report 31 byte 54: bits 0-3 level (0-10), bits 4-7 state
-// Over Bluetooth the battery is only in the full report, which another app (e.g. Steam) has to enable:
-// enabling it here would break DirectInput for apps that don't use SDL until the controller is power
-// cycled (SDL_HINT_JOYSTICK_ENHANCED_REPORTS).
+// Over Bluetooth both controllers send a reduced report (01, no battery) until a feature report such as
+// the calibration report (05) is read. That read switches the pad to full reports for every program, and
+// games, joy.cpl and browsers that expect the reduced report stop seeing input (only Steam copes), so it
+// is never sent here. If something else (Steam, a game) has switched the pad, the full report is read as
+// is. Nothing is ever written to the controller.
 // Layout reference: Linux drivers/hid/hid-playstation.c.
 namespace {
 
@@ -7518,7 +9781,7 @@ void PollPlayStation(PollContext& ctx) {
         if (c.vid != 0x054C || !(IsDs4(c.pid) || IsDualSense(c.pid))) continue;
         if (c.page() != 0x01 || c.usage() != 0x05) continue;  // the gamepad collection
         HidDev d;
-        if (!d.Open(c)) continue;
+        if (!d.OpenReadOnly(c)) continue;
         bool bt = c.inLen() > 64;
         std::vector<BYTE> r;
         int pct = -1;
@@ -7536,6 +9799,10 @@ void PollPlayStation(PollContext& ctx) {
                 if (c.pid == 0x0BA0 && r[at] == 0) break;  // wireless adapter without a controller
                 pct = cable ? (level >= 11 ? 100 : Clamp100(level * 10)) : Clamp100(level * 10 + 5);
                 charging = cable && level < 11;
+                // A real DS4 on USB is powered by that cable, so its cable bit is always set. Pads that only
+                // emulate a DS4 over their own 2.4 GHz dongle (GameSir Cyclone 2 in DS4 mode) leave the whole
+                // byte at 0, which read as a constant 5%: their level is unknown.
+                if (!bt && c.pid != 0x0BA0 && !cable) { pct = -1; charging = false; }
                 found = true;
             } else {
                 size_t at = r[0] == 0x01 ? 53 : r[0] == 0x31 ? 54 : 0;
@@ -7566,6 +9833,70 @@ void PollPlayStation(PollContext& ctx) {
 
 void PollPlayStation(PollContext& ctx) { wb_driver_playstation::PollPlayStation(ctx); }
 
+namespace wb_driver_playstation_link {
+// PlayStation PULSE Explore earbuds on the PlayStation Link USB adapter (054C:0ECC).
+// Read-only: the same feature reports the PlayStation Link PC app polls, on the vendor collection
+// with usage page FF01, usage 0020 (64-byte feature reports, interface 3):
+//   82: link state, byte 1 = 01 while a device is connected, 00 otherwise
+//   A0: name of the connected device, ASCII from byte 1 ("PULSE Explore")
+//   B0: device status; fails while nothing is connected. Byte 55 holds the earbud levels as two
+//       nibbles on a 0-15 scale: low nibble = left, high nibble = right.
+// Decoded from USB captures of the PlayStation Link app (version on Windows, November 2026) and
+// checked on one pair of PULSE Explore earbuds: AE = L 93% R 67%, FF = L 100% R 100%, matching
+// what the app showed. Charging state, the case level and buds-in-case readings are not decoded.
+// The PULSE Elite headset uses the same adapter, but its status layout is unverified, so other
+// device names are left alone.
+
+namespace {
+
+constexpr USHORT kVid = 0x054C, kPid = 0x0ECC;
+constexpr size_t kLevelsByte = 55;
+
+int NibbleToPercent(int n) { return (n * 100 + 7) / 15; }  // rounded: 14 -> 93, 10 -> 67
+
+std::wstring AsciiName(const std::vector<BYTE>& r) {
+    std::wstring s;
+    for (size_t i = 1; i < r.size() && r[i] >= 0x20 && r[i] < 0x7F; i++) s += (wchar_t)r[i];
+    return s;
+}
+
+}  // namespace
+
+void PollPlayStationLink(PollContext& ctx) {
+    if (ctx.IsClaimed(kVid, kPid)) return;
+    auto filter = [](const HidColl& c) { return c.page() == 0xFF01 && c.usage() == 0x0020 && c.featLen() >= 64; };
+    for (const HidColl* c : ctx.Find(kVid, kPid, filter)) {
+        HidDev d;
+        if (!d.OpenFeatureOnly(*c)) continue;
+        DeviceStatus s;
+        s.key = L"pslink:" + Hex4(kPid);
+        s.name = L"PULSE Explore";
+        s.kind = DeviceKind::Headset;
+        s.via = L"PlayStation Link adapter";
+
+        std::vector<BYTE> link, name, status;
+        if (!d.GetFeature(0x82, link) || link.size() < 2) continue;
+        if (link[1] == 0x00 || !d.GetFeature(0xA0, name) || !d.GetFeature(0xB0, status) ||
+            status.size() <= kLevelsByte || status[0] != 0xB0) {
+            s.connected = false;  // adapter present, earbuds off or in the case: hidden
+            ctx.Add(s, kVid, kPid);
+            return;
+        }
+        if (AsciiName(name) != L"PULSE Explore") return;  // another PlayStation Link device: layout unknown
+
+        BYTE levels = status[kLevelsByte];
+        int left = NibbleToPercent(levels & 0x0F);
+        int right = NibbleToPercent(levels >> 4);
+        s.percent = std::min(left, right);
+        s.detailText = L"L " + std::to_wstring(left) + L"%, R " + std::to_wstring(right) + L"%";
+        ctx.Add(s, kVid, kPid);
+        return;
+    }
+}
+
+}
+
+void PollPlayStationLink(PollContext& ctx) { wb_driver_playstation_link::PollPlayStationLink(ctx); }
 namespace wb_driver_pulsar {
 // Pulsar X2 V3 / X2 V3 eS and other Sonix-based Pulsar mice on vendor id 3710:
 //   X2 V3:    USB cable 3402 ("X2 v3"), 1K dongle 5402 (confirmed by a user, BatteryHub issue #54)
@@ -7583,8 +9914,32 @@ namespace wb_driver_pulsar {
 //   "mouse off" if it is still the last answer when we give up.
 //   The vendor collection (FFFF:0001) is on interfaces 2 and 3; interface 2 rejects SET_FEATURE, so
 //   higher interfaces are tried first.
-//   No reliable charging register: on the cable the mouse is charging; 0% from a dongle means the
-//   mouse is off or out of range.
+//   On the cable the mouse is charging; 0% from a dongle means the mouse is off or out of range.
+//   On the 1K dongle 5402 two more reads come from BatteryHub PR #164 (Pulsar Fusion2 captures in
+//   pulsar-mouse-linux): 08 83 01 -> packet byte 6 = 1 while the mouse is on its charging cable, and
+//   01 84 04 -> bytes 6..9 = VID / PID (LE) of the paired mouse, used to name it (3710:3401 Xlite v4,
+//   3710:3409 X3).
+//   The 1K dongle has its own exchange (PollOneK below), checked on an Xlite v4, Windows 11:
+//   - 05 is final there: the mouse is asleep and the request is never answered. It is shown as asleep
+//     (last value dimmed) rather than as switched off.
+//   - A request sent while another is pending on 02 is dropped, and resending them can leave every read
+//     relayed to the mouse stuck on 02. So nothing is sent while the dongle shows 02, a pending request
+//     is never re-sent, and one 1 s deadline covers all reads of a poll.
+//   - The dongle is claimed whether or not it answers, so no other driver probes it: Kysona's 17-byte
+//     report 08 probe leaves every read on 02 until the dongle is replugged and the mouse power-cycled.
+// Feinmann FO1 8K (`3710:5404`, BatteryHub issue #3753) uses the same Sonix feature-report
+// battery query `08 81 01` on interface 3 (FFFF:0001, 65/65/65 bytes).
+// Captured and verified on real hardware in
+// github.com/packerlschupfer/pulsar-mouse-linux (drivers/feinmann8k.py).
+// The similarly named Feinmann F01 Noctua Edition uses a DIFFERENT Nordic protocol.
+// Pulsar PRO Dongle (3710:5405) uses a B4 status request/reply on its 65-byte Generic Desktop
+// collection. USBPcap captures provided in BatteryHub issue #911 show a zeroed B4 output report followed
+// by a B4 input report with 84 40 at bytes 4..5, byte 1 matching the web utility's 100% reading and
+// byte 6 changing from 0 to 1 on USB power: https://github.com/krisgfx9/Wireless-Device-Battery-Monitor/issues/911.
+// Captures show byte 4 varies (including 73, 81, 82, 84, and 85; the wired mouse also showed 86).
+// It is not a fixed discriminator; validate the B4 report using byte 5 and the battery fields.
+// The output report only requests status; it does not change device settings.
+// The same B4 exchange is visible on the wired ZYWOO mouse (3710:7401).
 namespace {
 
 const USHORT kVid = 0x3710;
@@ -7595,7 +9950,51 @@ const Product kProducts[] = {
     { 0x3406, true, L"Pulsar X2 V3 eS" },
     { 0x5402, false, nullptr },  // 1K dongle
     { 0x5403, false, nullptr },  // 8K dongle
+    { 0x5404, false, L"Pulsar Feinmann FO1" },  // dedicated Feinmann 8K dongle (#3753)
+    { 0x7401, true, nullptr },   // ZYWOO The Chosen X mouse over USB
+    { 0x5405, false, nullptr },  // PRO Dongle
 };
+
+std::map<std::wstring, std::unique_ptr<HidDev>> g_b4Devices;
+std::set<USHORT> g_knownB4Products;
+
+// Decodes a B4 input report from the PRO Dongle (3710:5405) or wired ZYWOO mouse (3710:7401).
+bool DecodeB4Battery(const std::vector<BYTE>& r, int& pct, bool& charging) {
+    if (r.size() < 7 || r[0] != 0xB4 || r[1] > 100 || r[5] != 0x40 || r[6] > 1)
+        return false;
+    pct = r[1];
+    charging = r[6] != 0;
+    return true;
+}
+
+// Sends a B4 request to the PRO Dongle (3710:5405) or wired ZYWOO mouse (3710:7401) and waits for
+// a reply. Returns false on timeout or I/O error. On success, `pct` and `charging` hold its status.
+bool QueryB4Battery(HidDev& d, const HidColl& c, int& pct, bool& charging) {
+    if (!d.ok() && !d.Open(c)) return false;
+
+    const ULONGLONG deadline = GetTickCount64() + 1000;
+    std::vector<BYTE> request(65, 0);
+    request[1] = 0xB4;
+    std::vector<BYTE> r;
+    int n = d.Write(request, 1000) ? d.Read(r, (int)(deadline - std::min(deadline, GetTickCount64()))) : -1;
+    if (n < 0) {
+        d.Close();
+        return false;
+    }
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        if (DecodeB4Battery(r, pct, charging)) return true;
+        const ULONGLONG now = GetTickCount64();
+        if (now >= deadline) break;
+        const int timeoutMs = (int)std::min<ULONGLONG>(50, deadline - now);
+        n = d.Read(r, timeoutMs);
+        if (n < 0) {
+            d.Close();
+            return false;
+        }
+    }
+    d.Close();
+    return false;
+}
 
 enum class Reply { Battery, Offline, None };
 
@@ -7630,12 +10029,207 @@ Reply ReadBattery(HidDev& d, int& pct) {
     return sawOffline ? Reply::Offline : Reply::None;
 }
 
+// Cabled PIDs the 1K dongle has been seen reporting for the mouse it carries (PR #164, pulsar-mouse-linux).
+const wchar_t* PairedMouseName(USHORT vid, USHORT pid) {
+    if (vid != kVid) return nullptr;
+    switch (pid) {
+        case 0x3401: return L"Pulsar Xlite v4";
+        case 0x3409: return L"Pulsar X3";
+        default: return nullptr;
+    }
+}
+
+// --- 1K dongle 5402 ---
+
+constexpr USHORT kOneKPid = 0x5402;
+constexpr int kOneKDeadlineMs = 1000;
+constexpr int kOneKPollMs = 10;
+constexpr int kOneKStalePolls = 5;      // polls showing an older answer before the request counts as lost
+constexpr int kOneKStaleResends = 2;    // resends allowed per request
+constexpr int kOneKResendRoomMs = 350;  // no resend this close to the deadline: it would be left pending
+
+enum class Link { Ok, NoLink, NoReply, IoError };
+
+bool Echoes(const std::vector<BYTE>& r, const std::vector<BYTE>& req) {
+    return r.size() >= 5 && req.size() >= 5 && r[2] == req[2] && r[3] == req[3] && r[4] == req[4];
+}
+
+class OneKDongle {
+public:
+    OneKDongle(HidDev& d, ULONGLONG deadline) : d_(d), deadline_(deadline) {}
+
+    // On Link::Ok `w` holds the 64-byte reply packet (without the report id).
+    Link Read(BYTE cat, BYTE reg, BYTE sub, std::vector<BYTE>& w) {
+        std::vector<BYTE> req(65, 0);
+        BYTE* p = req.data() + 1;
+        p[1] = cat;
+        p[2] = reg;
+        p[3] = sub;
+        unsigned sum = 0;
+        for (int i = 0; i < 62; i++) sum += p[i];
+        p[62] = (BYTE)(sum & 0xFF);
+        p[63] = (BYTE)(sum >> 8);
+        std::vector<BYTE> prev = prev_;
+        prev_ = req;
+        std::vector<BYTE> r;
+        // The reply buffer is the dongle's: a request of an earlier poll (or of another program) may still
+        // be pending there. Wait for it rather than send on top of it.
+        if (!idle_) {
+            for (;;) {
+                if (!d_.GetFeature(0x00, r) || r.size() < 65) return Link::IoError;
+                if (r[1] != 0x02) break;
+                if (GetTickCount64() >= deadline_) return Link::NoReply;
+                Sleep(kOneKPollMs);
+            }
+        }
+        idle_ = false;
+        if (!d_.SetFeature(req)) return Link::IoError;
+        int sends = 1, stale = 0;
+        bool shown = false;
+        for (;;) {
+            if (!d_.GetFeature(0x00, r) || r.size() < 65) return Link::IoError;
+            if (Echoes(r, req)) {
+                stale = 0;
+                if (r[1] == 0x01) {
+                    idle_ = true;
+                    w.assign(r.begin() + 1, r.end());
+                    return Link::Ok;
+                }
+                if (r[1] == 0x05) {
+                    idle_ = true;
+                    return Link::NoLink;
+                }
+                shown = true;  // pending: wait, never re-send
+            } else if (r[1] == 0x01 && (shown || Echoes(r, prev))) {
+                // The buffer went back to an older answer: the dongle lost the request.
+                if (++stale >= kOneKStalePolls && sends <= kOneKStaleResends &&
+                    GetTickCount64() + kOneKResendRoomMs < deadline_) {
+                    if (!d_.SetFeature(req)) return Link::IoError;
+                    sends++;
+                    stale = 0;
+                }
+            } else {
+                stale = 0;
+            }
+            if (GetTickCount64() >= deadline_) return Link::NoReply;
+            Sleep(kOneKPollMs);
+        }
+    }
+
+private:
+    HidDev& d_;
+    ULONGLONG deadline_;
+    std::vector<BYTE> prev_;
+    bool idle_ = false;  // the last read ended on a final status, so nothing of ours is pending
+};
+
+void PollOneK(PollContext& ctx) {
+    bool present = false;
+    for (const HidColl& c : ctx.colls) present |= c.vid == kVid && c.pid == kOneKPid;
+    if (!present) return;
+    ctx.Claim(kVid, kOneKPid);  // even when it does not answer: no other driver's probe may reach it
+    for (const HidColl* c : ctx.Find(kVid, kOneKPid, [](const HidColl& c) {
+             return c.iface == 3 && c.page() == 0xFFFF && c.usage() == 0x0001 && c.featLen() == 65;
+         })) {
+        HidDev d;
+        if (!d.OpenFeatureOnly(*c)) continue;
+        OneKDongle dongle(d, GetTickCount64() + kOneKDeadlineMs);
+        std::vector<BYTE> w;
+        Link bat = dongle.Read(0x08, 0x81, 0x01, w);
+        if (bat == Link::IoError) continue;
+        DeviceStatus s;
+        s.key = L"pulsar:" + Hex4(kOneKPid);
+        s.name = L"Pulsar wireless mouse";
+        s.kind = DeviceKind::Mouse;
+        s.via = L"2.4 GHz receiver";
+        s.graceSec = 1800;
+        if (bat == Link::Ok && w[6] >= 1 && w[6] <= 100) {
+            s.percent = w[6];
+            if (dongle.Read(0x08, 0x83, 0x01, w) == Link::Ok) s.charging = w[6] == 1;
+        } else if (bat == Link::Ok) {
+            s.connected = false;  // 0 or FF: no mouse paired or in range
+        } else {
+            s.asleep = true;  // 05 (asleep) or no answer in time: keep the last value
+        }
+        // Answered by the dongle itself, so it names the mouse while it sleeps too.
+        if (bat != Link::NoReply && dongle.Read(0x01, 0x84, 0x04, w) == Link::Ok)
+            if (const wchar_t* m = PairedMouseName((USHORT)(w[6] | (w[7] << 8)), (USHORT)(w[8] | (w[9] << 8))))
+                s.name = m;
+        ctx.Add(s, kVid, kOneKPid);
+        break;
+    }
+}
+
 }  // namespace
 
 void PollPulsar(PollContext& ctx) {
+    std::set<std::wstring> presentB4Devices;
+    std::set<USHORT> enumeratedB4Products;
+    for (const HidColl& c : ctx.colls)
+        if (c.vid == kVid && (c.pid == 0x5405 || c.pid == 0x7401)) enumeratedB4Products.insert(c.pid);
+
     for (const Product& prod : kProducts) {
         if (ctx.IsClaimed(kVid, prod.pid)) continue;
-        auto colls = ctx.Find(kVid, prod.pid, [](const HidColl& c) { return c.featLen() >= 65; });
+        if (prod.pid == kOneKPid) {
+            PollOneK(ctx);
+            continue;
+        }
+        if (prod.pid == 0x5405 || prod.pid == 0x7401) {
+            const bool directMouse = prod.pid == 0x7401;  // B4: 7401 is wired ZYWOO; 5405 is the PRO Dongle.
+            bool matchingCollection = false;
+            bool reported = false;
+            for (const HidColl* c : ctx.Find(kVid, prod.pid, [](const HidColl& c) {
+                     return c.page() == 0x0001 && c.usage() == 0x0000 && c.inLen() == 65 && c.outLen() == 65;
+                 })) {
+                matchingCollection = true;
+                presentB4Devices.insert(c->path);
+                auto& slot = g_b4Devices[c->path];
+                const bool fresh = !slot;
+                if (fresh) {
+                    slot = std::make_unique<HidDev>();
+                    if (!slot->Open(*c)) {
+                        g_b4Devices.erase(c->path);
+                        continue;
+                    }
+                }
+                int pct = -1;
+                bool charging = false;
+                if (!QueryB4Battery(*slot, *c, pct, charging)) continue;
+                g_knownB4Products.insert(prod.pid);
+                DeviceStatus s;
+                s.key = L"pulsar:" + Hex4(prod.pid);
+                const std::wstring productName = directMouse ? HidProduct(*c) : L"";
+                s.name = productName.empty() ? L"Pulsar wireless mouse" : productName;
+                s.kind = DeviceKind::Mouse;
+                s.via = directMouse ? L"USB cable" : L"2.4 GHz receiver";
+                s.percent = pct;
+                s.charging = charging;
+                s.graceSec = 1800;
+                ctx.Add(s, kVid, prod.pid);
+                reported = true;
+                break;
+            }
+            if (matchingCollection && !reported && !directMouse && g_knownB4Products.count(prod.pid)) {
+                // The receiver is present but a previously detected wireless mouse did not answer.
+                DeviceStatus s;
+                s.key = L"pulsar:" + Hex4(prod.pid);
+                s.name = L"Pulsar wireless mouse";
+                s.kind = DeviceKind::Mouse;
+                s.via = L"2.4 GHz receiver";
+                s.asleep = true;
+                s.graceSec = 1800;
+                ctx.Add(s, kVid, prod.pid);
+            }
+            continue;
+        }
+        auto colls = ctx.Find(kVid, prod.pid, [&prod](const HidColl& c) {
+            if (c.featLen() < 65) return false;
+            if (prod.pid != 0x5404) return true;
+            // The FO1 dongle exposes two FFFF collections; only interface 3 is the
+            // documented 64-byte feature-report control channel.
+            return c.iface == 3 && c.page() == 0xFFFF && c.usage() == 0x0001 &&
+                   c.inLen() == 65 && c.outLen() == 65;
+        });
         std::sort(colls.begin(), colls.end(), [](const HidColl* a, const HidColl* b) { return a->iface > b->iface; });
         for (const HidColl* c : colls) {
             HidDev d;
@@ -7654,7 +10248,8 @@ void PollPulsar(PollContext& ctx) {
                 std::wstring n = HidProduct(*c);
                 bool generic = n.empty() || n.find(L"Dongle") != std::wstring::npos ||
                                n.find(L"Receiver") != std::wstring::npos;
-                s.name = generic ? L"Pulsar wireless mouse" : n;  // the dongles are shared by several models
+                // 5404 is specific to Feinmann FO1; 5402/5403 are shared receivers.
+                s.name = prod.name ? prod.name : (generic ? L"Pulsar wireless mouse" : n);
                 s.via = L"2.4 GHz receiver";
                 s.connected = rep == Reply::Battery && pct > 0;
             }
@@ -7662,6 +10257,19 @@ void PollPulsar(PollContext& ctx) {
             ctx.Add(s, kVid, prod.pid);
             break;
         }
+    }
+    for (auto it = g_b4Devices.begin(); it != g_b4Devices.end();)
+        it = presentB4Devices.count(it->first) ? std::next(it) : g_b4Devices.erase(it);
+
+    for (USHORT pid : g_knownB4Products) {
+        if (enumeratedB4Products.count(pid)) continue;
+        DeviceStatus s;
+        s.key = L"pulsar:" + Hex4(pid);
+        s.name = pid == 0x7401 ? L"Pulsar ZYWOO The Chosen X" : L"Pulsar wireless mouse";
+        s.kind = DeviceKind::Mouse;
+        s.via = pid == 0x7401 ? L"USB cable" : L"2.4 GHz receiver";
+        s.connected = false;
+        ctx.Add(s, kVid, pid);
     }
 }
 
@@ -7687,6 +10295,9 @@ namespace wb_driver_rapoo {
 //    FF00:0002 collection. Rapoo Hub's VT_nrf54L decoder reads report 07 at any length and only
 //    takes the optional fields when present, so state/percent at bytes 7/8 still fit; the mouse
 //    PID at 13..14 does not, so identity falls back to the receiver PID (same rapoo:4617 key).
+//  * Rapoo Gaming Device 24AE:1214 (Discord report) lists the same layout as that 1417 revision:
+//    FF00:000E and FF00:0002, no firmware collection (plus FF0B:0104), so its 13-byte FF00:0002 is
+//    read the same way. The frames must still pass every check of the Nordic decoder; untested.
 
 namespace {
 
@@ -7711,6 +10322,9 @@ const Model kModels[] = {
     { 0x4618, 0x1418, L"Rapoo VT9 Max" },
     { 0x4415, 0x1215, L"Rapoo VT3 Pro" },
     { 0x4433, 0x1233, L"Rapoo VT1 Pro Max" },
+    // Receivers without a known cable id: the receiver is the identity.
+    { 0x185A, 0x185A, L"Rapoo VT9 PRO" },
+    { 0x1200, 0x1200, L"Rapoo VT9 Air" },
 };
 
 const Model* FindModel(USHORT pid) {
@@ -7723,7 +10337,11 @@ const Model* FindModel(USHORT pid) {
 bool IsLegacyVT3Pro(USHORT pid) {
     return pid == 0x1215 || pid == 0x4415 ||  // VT3 Pro
            pid == 0x1233 || pid == 0x4433 ||  // VT1 Pro Max (issue #136 captures)
-           pid == 0x1244;                      // VT3 Pro Max receiver (issue #2258)
+           pid == 0x1244 ||                    // VT3 Pro Max receiver (issue #2258)
+           // VT9 PRO on its older 1K receiver: BB B0 42 40 06 01 LL every ~3 s (level matched Rapoo's software at
+           // 21 % and 37 % on a user's mouse); the VT9 Air's 1200 sends the same frame (mouse_tool,
+           // github.com/wjyugutou/mouse_tool, native/src/devices/vt9_air.rs).
+           pid == 0x185A || pid == 0x1200;
 }
 
 // Keep open handles between polls (like PollXenta) so Windows buffers passive status reports
@@ -7774,7 +10392,7 @@ void PollRapoo(PollContext& ctx) {
         for (const HidColl* c : ctx.Find(vid, pid, [pid](const HidColl& c) {
                  // The other vendor collections are for configuration/firmware, not battery.
                  return c.page() == 0xFF00 && c.usage() == 0x0002 &&
-                        (c.inLen() == 16 || c.inLen() == 19 || (c.inLen() == 13 && pid == 0x1417) ||
+                        (c.inLen() == 16 || c.inLen() == 19 || (c.inLen() == 13 && (pid == 0x1417 || pid == 0x1214)) ||
                          (c.inLen() == 7 && IsLegacyVT3Pro(pid)));
              })) {
             present.insert(c->path);
@@ -7801,7 +10419,8 @@ void PollRapoo(PollContext& ctx) {
             if (s.name.empty() || s.name == L"Rapoo Gaming Device") s.name = L"Rapoo wireless mouse";
             s.kind = DeviceKind::Mouse;
             if (battery.connection == Rapoo::Connection::Cable ||
-                (battery.connection == Rapoo::Connection::Unknown && model && pid == model->cable))
+                (battery.connection == Rapoo::Connection::Unknown && model && pid == model->cable &&
+                 model->cable != model->receiver))
                 s.via = L"USB cable";
             else if (battery.connection == Rapoo::Connection::Bluetooth)
                 s.via = L"Bluetooth";
@@ -7833,6 +10452,45 @@ void PollRapoo(PollContext& ctx) {
     }
     for (auto it = g_rapoo.begin(); it != g_rapoo.end();)
         it = present.count(it->first) ? std::next(it) : g_rapoo.erase(it);
+
+    // VT3SE on its 2.4 GHz dongle (24AE:189F, "Rapoo Gaming Device") is asked instead of pushing:
+    //   SetFeature  00 | 80 01 00 00 00 00 00 7E   (interface 2, FF02:0001; 7E = FF - (80 + 01))
+    //   Input       06 56 PP 00 00 00 00 00        (interface 1, FF01:0001; PP = level 0..100 %)
+    // From a USB capture of Rapoo's software and live readings on a VT3SE. Only this read is sent; no reply = asleep or off.
+    constexpr USHORT kVt3se = 0x189F;
+    if (!ctx.IsClaimed(0x24AE, kVt3se)) {
+        auto inputs = ctx.Find(0x24AE, kVt3se, [](const HidColl& c) { return c.page() == 0xFF01 && c.usage() == 0x0001 && c.inLen() >= 8; });
+        auto triggers = ctx.Find(0x24AE, kVt3se, [](const HidColl& c) { return c.page() == 0xFF02 && c.usage() == 0x0001 && c.featLen() == 9; });
+        int percent = -1;
+        for (const HidColl* in : inputs) {
+            for (const HidColl* tr : triggers) {
+                HidDev rx, tx;
+                if (!rx.OpenReadOnly(*in) && !rx.Open(*in)) continue;
+                if (!tx.OpenFeatureOnly(*tr) && !tx.Open(*tr)) continue;
+                rx.Flush();
+                if (!tx.SetFeature({ 0x00, 0x80, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x7E })) continue;
+                ULONGLONG end = GetTickCount64() + 2000;
+                std::vector<BYTE> r;
+                for (;;) {
+                    int left = (int)((LONGLONG)end - (LONGLONG)GetTickCount64());
+                    if (left <= 0 || rx.Read(r, left) < 0) break;
+                    if (r.size() >= 3 && r[0] == 0x06 && r[1] == 0x56 && r[2] <= 100) { percent = r[2]; break; }
+                }
+                if (percent >= 0) break;
+            }
+            if (percent >= 0) break;
+        }
+        if (percent >= 0) {
+            DeviceStatus s;
+            s.key = L"rapoo:vt3se";
+            s.name = L"Rapoo VT3SE";
+            s.kind = DeviceKind::Mouse;
+            s.via = L"2.4 GHz receiver";
+            s.percent = percent;
+            s.graceSec = 1800;
+            ctx.Add(s, 0x24AE, kVt3se);
+        }
+    }
 }
 
 }
@@ -7864,23 +10522,25 @@ BYTE KeyboardBatteryTid(USHORT pid) {
 
 enum class Rz { Ok, Offline, Unsupported, NoReply };
 
-Rz Command(HidDev& d, BYTE tid, BYTE cls, BYTE id, BYTE size, std::vector<BYTE>& args) {
+Rz Command(HidDev& d, BYTE tid, BYTE cls, BYTE id, BYTE size, std::vector<BYTE>& args, BYTE firstArg = 0) {
     std::vector<BYTE> rep(91, 0);  // [0] = report id 0, then the 90-byte report
     BYTE* r = rep.data() + 1;
     r[1] = tid;
     r[5] = size;
     r[6] = cls;
     r[7] = id;
+    r[8] = firstArg;
     BYTE crc = 0;
     for (int i = 2; i < 88; i++) crc ^= r[i];
     r[88] = crc;
     std::vector<BYTE> resp;
     bool send = true;
     Rz res = Rz::NoReply;
-    for (int attempt = 0; attempt < 8; attempt++) {
+    const bool slotQuery = cls == 0x00 && id == 0xBF;
+    for (int attempt = 0; attempt < (slotQuery ? 4 : 8); attempt++) {
         if (send && !d.SetFeature(rep)) return Rz::NoReply;
-        // Wireless keyboards need about 5 ms (OpenRazer); a long wait lets Synapse replace the reply.
-        Sleep(KeyboardBatteryTid(d.coll().pid) ? 5 : (attempt == 0 ? 15 : 40));
+        // The slot list is local to the receiver. A long wait lets Synapse replace the reply.
+        Sleep(slotQuery || KeyboardBatteryTid(d.coll().pid) ? 5 : (attempt == 0 ? 15 : 40));
         send = true;
         res = Rz::NoReply;
         if (!d.GetFeature(0, resp) || resp.size() < 91) continue;
@@ -7951,17 +10611,113 @@ DeviceKind Kind(const std::vector<HidColl>& colls, USHORT vid, USHORT pid) {
     return KindFromCollections(colls, vid, pid);
 }
 
+struct ReceiverSlot {
+    USHORT pid;
+    BYTE tid;
+    bool active;
+};
+
+bool ReadReceiverSlots(HidDev& d, std::array<ReceiverSlot, 2>& slots) {
+    // HyperSpeed Multi-Device slot list (capture in OpenRazer issue #1892).
+    // Each entry is [active, PID high, PID low]. The mouse uses 1F and the keyboard uses 9F.
+    std::vector<BYTE> args;
+    if (Command(d, 0x1F, 0x00, 0xBF, 0x31, args, 0x10) != Rz::Ok || args[0] != slots.size())
+        return false;
+    if (args[1] > 1 || args[4] > 1) return false;
+    slots = {{
+        { static_cast<USHORT>((args[2] << 8) | args[3]), 0x1F, args[1] == 1 },
+        { static_cast<USHORT>((args[5] << 8) | args[6]), 0x9F, args[4] == 1 },
+    }};
+    // A vacant slot falls back to the normal single-device path.
+    return slots[0].pid && slots[0].pid != 0xFFFF && slots[1].pid && slots[1].pid != 0xFFFF &&
+           slots[0].pid != slots[1].pid;
+}
+
+std::wstring SlotName(const PollContext& ctx, USHORT pid, DeviceKind kind) {
+    for (const auto& c : ctx.colls) {
+        if (c.vid != 0x1532 || c.pid != pid) continue;
+        std::wstring name = HidProduct(c);
+        if (!name.empty()) return CleanName(name);
+    }
+    // A child on the shared receiver has no USB product string of its own.
+    switch (pid) {
+        case 0x00A8: return L"Razer Naga V2 Pro";
+        case 0x00DF: return L"Razer Viper V3 Pro SE";
+        case 0x0296: return L"Razer DeathStalker V2 Pro Tenkeyless";
+        case 0x02D5: return L"Razer BlackWidow V4 Tenkeyless HyperSpeed";
+    }
+    return std::wstring(kind == DeviceKind::Mouse ? L"Razer Mouse (" : L"Razer Keyboard (") + Hex4(pid) + L")";
+}
+
+void SetBatteryReading(DeviceStatus& s, HidDev& d, BYTE tid, Rz res, const std::vector<BYTE>& args) {
+    s.connected = res == Rz::Ok;
+    if (!s.connected) return;
+    s.percent = Clamp100((args[1] * 100 + 127) / 255);
+    std::vector<BYTE> ch;
+    if (Command(d, tid, 0x07, 0x84, 0x02, ch) == Rz::Ok) s.charging = ch[1] == 1;
+}
+
 }  // namespace
 
 void PollRazer(PollContext& ctx) {
+    struct LastReading { std::wstring path; DeviceStatus status; };
+    static std::map<USHORT, LastReading> lastGood;
+    for (auto it = lastGood.begin(); it != lastGood.end();) {
+        bool present = false;
+        for (const auto& c : ctx.colls)
+            if (c.path == it->second.path) { present = true; break; }
+        if (present) { ++it; continue; }
+        // A removed receiver is different from a mouse sleeping behind it.
+        DeviceStatus gone = it->second.status;
+        gone.connected = false;
+        gone.percent = -1;
+        gone.charging = false;
+        ctx.out.push_back(gone);
+        it = lastGood.erase(it);
+    }
     const auto firstRazer = ctx.out.size();
+    auto addReading = [&](const DeviceStatus& s, USHORT vid, USHORT pid) {
+        // The same device can answer through its cable, its receiver or a shared receiver.
+        auto existing = std::find_if(ctx.out.begin() + firstRazer, ctx.out.end(),
+                                     [&](const DeviceStatus& o) { return o.key == s.key || o.name == s.name; });
+        if (existing == ctx.out.end()) {
+            ctx.Add(s, vid, pid);
+        } else {
+            ctx.Claim(vid, pid);
+            if (s.percent >= 0 && existing->percent < 0) {  // a live reading wins over an asleep one
+                existing->connected = true;
+                existing->percent = s.percent;
+                existing->asleep = false;
+            }
+            existing->charging |= s.charging;
+        }
+    };
     for (auto [vid, pid] : ctx.Products(0x1532)) {
+        DeviceKind kind = Kind(ctx.colls, vid, pid);
         for (const HidColl* c : ctx.Find(vid, pid, [](const HidColl& c) { return c.featLen() == 91; })) {
             HidDev d;
             if (!d.OpenFeatureOnly(*c)) continue;
+            std::vector<BYTE> args;
+            std::array<ReceiverSlot, 2> slots;
+            if ((kind == DeviceKind::Mouse || kind == DeviceKind::Keyboard) && ReadReceiverSlots(d, slots)) {
+                for (const auto& slot : slots) {
+                    auto res = slot.active ? Command(d, slot.tid, 0x07, 0x80, 0x02, args) : Rz::Offline;
+                    if (res != Rz::Ok && res != Rz::Offline) continue;
+                    DeviceStatus s;
+                    s.key = L"razer:" + Hex4(slot.pid);
+                    s.kind = slot.tid == 0x1F ? DeviceKind::Mouse : DeviceKind::Keyboard;
+                    s.name = SlotName(ctx, slot.pid, s.kind);
+                    s.via = L"Razer receiver";
+                    s.graceSec = 120;
+                    SetBatteryReading(s, d, slot.tid, res, args);
+                    addReading(s, vid, pid);
+                }
+                ctx.Claim(vid, pid);
+                break;
+            }
+
             Rz res = Rz::NoReply;
             BYTE tid = 0;
-            std::vector<BYTE> args;
             bool sawOffline = false;
             BYTE keyboardTid = KeyboardBatteryTid(pid);
             std::vector<BYTE> tids = keyboardTid ? std::vector<BYTE>{ keyboardTid } :
@@ -7977,30 +10733,26 @@ void PollRazer(PollContext& ctx) {
             DeviceStatus s;
             s.key = L"razer:" + Hex4(pid);
             s.name = CleanName(HidProduct(*c));
-            s.kind = Kind(ctx.colls, vid, pid);
+            s.kind = kind;
             if (s.kind == DeviceKind::Other) s.kind = GuessKind(s.name);
             s.via = L"Razer receiver";
+            // The Viper V2 Pro changes PID between its cable (00A5) and its receiver (00A6, BatteryHub PR #1422):
+            // one key, so its entry survives a cable change.
+            if (pid == 0x00A5 || pid == 0x00A6) {
+                s.key = L"razer:00A6";
+                if (pid == 0x00A5) s.via = L"USB cable";
+            }
             s.graceSec = 120;  // retain the last reading briefly when Synapse prevents a valid reply
+            SetBatteryReading(s, d, tid, res, args);
             if (res == Rz::Offline) {
-                s.connected = false;
-            } else {
-                s.percent = Clamp100((args[1] * 100 + 127) / 255);
-                std::vector<BYTE> ch;
-                if (Command(d, tid, 0x07, 0x84, 0x02, ch) == Rz::Ok) s.charging = ch[1] == 1;
+                // Receiver timeouts cannot distinguish sleep from the power switch (BatteryHub PR #3787).
+                // Keep a previously seen mouse dimmed while its receiver remains plugged in.
+                s.asleep = s.kind == DeviceKind::Mouse && lastGood.count(pid) != 0;
+                s.connected = s.asleep;
+            } else if (s.kind == DeviceKind::Mouse) {
+                lastGood[pid] = { c->path, s };
             }
-            // Cable + receiver can report the same device; keep a live reading over an offline receiver.
-            auto existing = std::find_if(ctx.out.begin() + firstRazer, ctx.out.end(),
-                                         [&](const DeviceStatus& o) { return o.name == s.name; });
-            if (existing == ctx.out.end()) {
-                ctx.Add(s, vid, pid);
-            } else {
-                ctx.Claim(vid, pid);
-                if (!existing->connected && s.connected) {
-                    existing->connected = true;
-                    existing->percent = s.percent;
-                }
-                existing->charging |= s.charging;
-            }
+            addReading(s, vid, pid);
             break;
         }
     }
@@ -8021,6 +10773,12 @@ namespace wb_driver_razer_headset {
 // The headset drops its 2.4 GHz link if the battery is queried every few seconds, so it is asked at
 // most once every 5 minutes and the last reading is reused in between.
 // Protocol from OpenRazer PR #2794 (docs/v3_pro_protocol.md) and github.com/ReedME/omarchy-blackshark-v3.
+//
+// BlackShark V2 Pro (2020), receiver 1532:0528, and Barracuda X (2021), receiver 1532:0536, use the
+// Avnera battery query via 64-byte feature report FF on interface 3, FF00:0001.
+// The Barracuda X reply header, voltage and percentage were confirmed on its 2.4 GHz receiver.
+// Request from https://github.com/openrazer/openrazer/issues/1280#issuecomment-1094116217.
+// Reply and power states documented in https://github.com/HeyOkay/HaloBattery/blob/main/providers/blackshark2020.py.
 namespace {
 
 constexpr ULONGLONG kMinIntervalMs = 5 * 60 * 1000;
@@ -8058,6 +10816,124 @@ const wchar_t* Name(USHORT pid) {
 }
 // The lower id of each pair is the USB cable, the higher one the wireless receiver (0579 cable / 057A receiver).
 bool Cable(USHORT pid) { return pid == 0x0576 || pid == 0x0579 || pid == 0x0A4E; }
+
+// ---- Barracuda X Chroma: MediaTek vendor HID of the BlackShark V2 HyperSpeed -------------------------
+// Based on justik13/razer-blackshark-v2-hyperspeed-webhid (MIT).
+// HID report: [02][00][60|seq][00 00 00][04][00][00][80][cmd][00][00]...[xor][00].
+// Only GET 0x21 (battery) and GET 0x2A (charging) are issued; no settings are modified.
+
+std::vector<BYTE> HsQueryFrame(BYTE cmd, BYTE seq) {
+    std::vector<BYTE> b(64, 0);
+    b[0] = 0x02; // report ID, excluded from WebHID payload, included in Win32 Write
+    b[2] = seq;
+    b[6] = 0x04; // GET request length
+    b[9] = 0x80; // route from RF dongle to headset
+    b[10] = cmd;
+    BYTE checksum = 0;
+    for (int i = 0; i < 62; ++i) checksum ^= b[i];
+    b[62] = checksum;
+    return b;
+}
+
+// The Win32 HID layer returns the report ID in r[0] for numbered reports.
+// WebHID's payload offsets are therefore shifted by one here.
+bool ParseHsReply(const std::vector<BYTE>& r, BYTE cmd, BYTE seq, int& value) {
+    if (r.size() < 64 || r[0] != 0x02 || r[2] != seq || r[10] != cmd || r[12] < 1) return false;
+    BYTE checksum = 0;
+    for (int i = 1; i < 62; ++i) checksum ^= r[i];
+    if (checksum != r[62]) return false;
+    // Chroma uses the fixed 0x60 transaction ID. Check the whole reply header to
+    // reject stale events, receiver replies and error status (no headset online).
+    if (r[1] != 0x02 || r[3] != 0 || r[4] != 0 || r[5] != 0 ||
+        r[6] != 0x05 || r[7] != 0 || r[8] != 0x80 || r[9] != 0x80 ||
+        r[11] != 0x01 || r[12] != 0x01) return false;
+    value = r[13];
+    return true;
+}
+
+int HsQuery(HidDev& d, BYTE cmd) {
+    const BYTE seq = 0x60;
+    d.Flush();
+    if (!d.Write(HsQueryFrame(cmd, seq))) return -1;
+    const ULONGLONG end = GetTickCount64() + 650;
+    std::vector<BYTE> r;
+    while (GetTickCount64() < end) {
+        int remaining = static_cast<int>(end - GetTickCount64());
+        if (d.Read(r, remaining) < 0) break;
+        int value = -1;
+        if (ParseHsReply(r, cmd, seq, value)) return value;
+    }
+    return -1;
+}
+
+// Barracuda X Chroma (1532:0574): verified 0x60 / GET 21, 2A protocol.
+// Device captures: tochtlani/synapseless PROTOCOL.md and itayavra/batterywatch#55.
+// The receiver exposes FF14:0001 on interface 3. The headset does not answer when off.
+void PollBarracudaXChroma(PollContext& ctx) {
+    constexpr USHORT vid = 0x1532, pid = 0x0574;
+    if (ctx.IsClaimed(vid, pid)) return;
+    auto colls = ctx.Find(vid, pid, [](const HidColl& c) {
+        return c.iface == 3 && c.page() == 0xFF14 && c.usage() == 0x0001 &&
+               c.outLen() >= 64 && c.inLen() >= 64;
+    });
+    for (const HidColl* c : colls) {
+        HidDev d;
+        if (!d.Open(*c)) continue;
+        const int level = HsQuery(d, 0x21);
+        if (level < 0 || level > 100) continue;
+        const int charge = HsQuery(d, 0x2A);
+        DeviceStatus s;
+        s.key = L"barracuda:" + Hex4(pid);
+        s.name = L"Razer Barracuda X Chroma";
+        s.kind = DeviceKind::Headset;
+        s.via = L"2.4 GHz receiver";
+        s.percent = level;
+        s.charging = charge == 1;
+        ctx.Add(s, vid, pid);
+        return;
+    }
+}
+
+void PollRazerAvneraHeadset(PollContext& ctx, USHORT pid, const wchar_t* name, const wchar_t* key, int iface = 3) {
+    constexpr USHORT vid = 0x1532;
+    constexpr int reportLen = 64, maxReads = 5;
+    constexpr BYTE reply[] = { 0xFF, 0x0F, 0x05, 0xFE, 0x12, 0x04, 0x1F, 0x08, 0x05 };
+    constexpr BYTE stale[] = { 0xFF, 0x01, 0x00, 0xFE, 0x12, 0x04, 0x1F, 0x08, 0x05 };
+    if (ctx.IsClaimed(vid, pid)) return;
+    auto colls = ctx.Find(vid, pid, [iface](const HidColl& c) {
+        return c.iface == iface && c.page() == 0xFF00 && c.usage() == 0x0001 && c.featLen() == reportLen;
+    });
+    for (const HidColl* c : colls) {
+        HidDev d;
+        if (!d.OpenFeatureOnly(*c)) continue;
+        if (!d.SetFeature({ 0xFF, 0x0A, 0x00, 0xFD, 0x04, 0x12, 0xF1, 0x02, 0x05 })) continue;
+
+        std::vector<BYTE> r;
+        for (int read = 0; read < maxReads; ++read) {
+            Sleep(100);  // Synapse waits about 100 ms for the receiver to fetch headset status.
+            if (!d.GetFeature(0xFF, r) || r.size() != reportLen) continue;
+            const bool fresh = std::equal(std::begin(reply), std::end(reply), r.begin());
+            // Give an in-flight request time to replace the old payload before reporting offline.
+            const bool offline = read == maxReads - 1 && std::equal(std::begin(stale), std::end(stale), r.begin());
+            if (!fresh && !offline) continue;
+
+            DeviceStatus s;
+            s.key = key;
+            s.name = name;
+            s.kind = DeviceKind::Headset;
+            s.via = L"2.4 GHz receiver";
+            s.millivolts = fresh ? (r[12] << 8) | r[13] : 0;
+            s.connected = s.millivolts != 0;
+            if (s.connected) {
+                s.charging = r[11] == 0x09;
+                // A BlackShark receiver can jump to 80% as soon as charging starts, even from 10%.
+                if (!s.charging && r[14] <= 100) s.percent = r[14];
+            }
+            ctx.Add(s, vid, pid);
+            return;
+        }
+    }
+}
 
 // BlackShark V3 X (1532:057D HyperSpeed dongle, 057C cable): a different protocol on interface 0.
 // 64-byte feature report 07: [07][status][txid][00 00 00][argc][class][cmd][args].. [62] = XOR of 3..60.
@@ -8121,6 +10997,13 @@ void PollBlackSharkV3X(PollContext& ctx) {
 }  // namespace
 
 void PollRazerHeadsets(PollContext& ctx) {
+    PollBarracudaXChroma(ctx);
+    PollRazerAvneraHeadset(ctx, 0x0528, L"Razer BlackShark V2 Pro (2020)", L"blackshark:0528");
+    PollRazerAvneraHeadset(ctx, 0x0536, L"Razer Barracuda X (2021)", L"barracuda:0536");
+    // Razer Nari (051C): the same status request on interface 5, from the Synapse capture in
+    // Modzeleczek/RazerNariBatteryLevel and BrimDeck (Apache-2.0, RazerHeadsets.cs);
+    // the level comes in coarse steps (100 / 80 / 50 / 30 / 10). Untested here.
+    PollRazerAvneraHeadset(ctx, 0x051C, L"Razer Nari", L"razer:nari:051c", 5);
     PollBlackSharkV3X(ctx);
     for (USHORT pid : { (USHORT)0x0576, (USHORT)0x0577, (USHORT)0x0579, (USHORT)0x057A, (USHORT)0x0A4E,
                         (USHORT)0x0A55 }) {
@@ -8163,6 +11046,306 @@ void PollRazerHeadsets(PollContext& ctx) {
 
 void PollRazerHeadsets(PollContext& ctx) { wb_driver_razer_headset::PollRazerHeadsets(ctx); }
 
+namespace wb_driver_razer_kraken_v3pro {
+// Razer Kraken V3 Pro headset over its HyperSpeed dongle (1532:052C).
+//
+// Not the Razer HID protocol: the dongle's HID interface has media keys only; its settings channel is the
+// USB CDC serial port (interface 4, "USB Serial Device (COMn)"). Protocol as documented by
+// razer-peripherals-protocol (github.com/immortalbob/razer-peripherals-protocol, razer-kraken-v3-pro.md,
+// from USB captures of Synapse, observed on Windows with the inbox usbser driver) and OmaKraken (MIT,
+// github.com/Dankestrick/OmaKraken). HCI-style frames at 9600 8N1:
+//
+//   request  01 F3 FF 18 02 20 24 00 ... 00            28 bytes: vendor command FFF3, read (20), command 24
+//   reply    04 0E 1C 01 F3 FF 00 02 20 24 V0 V1 V2 V3  31 bytes; V0 bit 2 = charging, V3 = level % (10 % steps)
+//   events   04 FF 01 E8 / E9                          headset link up / down
+//
+// A headset that is off gives no reply at all. Only this read is sent. The port can have one owner only,
+// so nothing is opened while Razer Synapse runs (it would lose the headset otherwise). Untested here.
+namespace {
+
+constexpr USHORT kVid = 0x1532, kPid = 0x052C;
+
+std::vector<std::wstring> FindPorts() {
+    std::vector<std::wstring> out;
+    HDEVINFO di = SetupDiGetClassDevsW(&GUID_DEVCLASS_PORTS, nullptr, nullptr, DIGCF_PRESENT);
+    if (di == INVALID_HANDLE_VALUE) return out;
+    SP_DEVINFO_DATA dd{ sizeof(dd) };
+    for (DWORD i = 0; SetupDiEnumDeviceInfo(di, i, &dd); i++) {
+        wchar_t inst[512];
+        if (!SetupDiGetDeviceInstanceIdW(di, &dd, inst, 512, nullptr)) continue;
+        std::wstring id = inst;
+        for (auto& ch : id) ch = towupper(ch);
+        if (id.find(L"VID_1532&PID_052C") == std::wstring::npos) continue;
+        HKEY k = SetupDiOpenDevRegKey(di, &dd, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ);
+        if (k == INVALID_HANDLE_VALUE) continue;
+        wchar_t name[32] = {};
+        DWORD sz = sizeof(name) - sizeof(wchar_t), type = 0;
+        if (RegQueryValueExW(k, L"PortName", nullptr, &type, (BYTE*)name, &sz) == ERROR_SUCCESS && type == REG_SZ) out.push_back(name);
+        RegCloseKey(k);
+    }
+    SetupDiDestroyDeviceInfoList(di);
+    return out;
+}
+
+bool SynapseRunning() {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return true;
+    PROCESSENTRY32W e{ sizeof(e) };
+    bool found = false;
+    for (BOOL more = Process32FirstW(snap, &e); more && !found; more = Process32NextW(snap, &e)) {
+        std::wstring n = e.szExeFile;
+        for (auto& ch : n) ch = towlower(ch);
+        found = n.rfind(L"razer synapse", 0) == 0;
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+// Finds the status reply in the byte stream; true with (level, charging).
+bool FindStatus(const std::vector<BYTE>& buf, int& level, bool& charging) {
+    size_t i = 0;
+    while (i < buf.size()) {
+        if (buf[i] != 0x04) { i++; continue; }
+        if (i + 2 >= buf.size()) return false;
+        size_t end = i + 3 + buf[i + 2];
+        if (end > buf.size()) return false;
+        const BYTE* p = buf.data() + i;
+        if (end - i >= 14 && p[1] == 0x0E && p[2] == 0x1C && p[3] == 0x01 && p[4] == 0xF3 && p[5] == 0xFF && p[7] == 0x02 &&
+            p[8] == 0x20 && p[9] == 0x24 && p[13] <= 100) {
+            level = p[13];
+            charging = (p[10] & 0x04) != 0;
+            return true;
+        }
+        i = end;
+    }
+    return false;
+}
+
+}  // namespace
+
+void PollRazerKrakenV3Pro(PollContext& ctx) {
+    // The dongle's HID interface shows it is plugged in; only then are serial ports looked up.
+    if (ctx.IsClaimed(kVid, kPid) || ctx.Find(kVid, kPid, [](const HidColl&) { return true; }).empty() || SynapseRunning()) return;
+    for (const std::wstring& port : FindPorts()) {
+        HANDLE h = CreateFileW((L"\\\\.\\" + port).c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        DCB dcb{ sizeof(dcb) };
+        GetCommState(h, &dcb);
+        dcb.BaudRate = CBR_9600;
+        dcb.ByteSize = 8;
+        dcb.Parity = NOPARITY;
+        dcb.StopBits = ONESTOPBIT;
+        dcb.fBinary = TRUE;
+        dcb.fOutxCtsFlow = dcb.fOutxDsrFlow = FALSE;
+        dcb.fOutX = dcb.fInX = FALSE;
+        COMMTIMEOUTS to{};
+        to.ReadIntervalTimeout = 50;
+        to.ReadTotalTimeoutConstant = 200;
+        to.WriteTotalTimeoutConstant = 300;
+        BYTE req[28] = { 0x01, 0xF3, 0xFF, 0x18, 0x02, 0x20, 0x24 };
+        DWORD n = 0;
+        bool ok = SetCommState(h, &dcb) && SetCommTimeouts(h, &to);
+        if (ok) PurgeComm(h, PURGE_RXCLEAR | PURGE_TXCLEAR);
+        if (!ok || !WriteFile(h, req, sizeof(req), &n, nullptr) || n != sizeof(req)) {
+            CloseHandle(h);
+            continue;
+        }
+        std::vector<BYTE> buf;
+        int level = -1;
+        bool charging = false, found = false;
+        ULONGLONG end = GetTickCount64() + 700;
+        while (!found && (LONGLONG)end - (LONGLONG)GetTickCount64() > 0 && buf.size() < 4096) {
+            BYTE chunk[128];
+            if (!ReadFile(h, chunk, sizeof(chunk), &n, nullptr)) break;
+            buf.insert(buf.end(), chunk, chunk + n);
+            found = FindStatus(buf, level, charging);
+        }
+        CloseHandle(h);
+        DeviceStatus s;
+        s.key = L"razer:kraken-v3-pro";
+        s.name = L"Razer Kraken V3 Pro";
+        s.kind = DeviceKind::Headset;
+        s.via = L"2.4 GHz receiver";
+        s.graceSec = 300;
+        if (found) {
+            s.percent = level;
+            s.charging = charging;
+        } else {
+            s.connected = false;  // no reply: the headset is off
+        }
+        ctx.Add(s, kVid, kPid);
+        return;
+    }
+}
+
+}
+
+void PollRazerKrakenV3Pro(PollContext& ctx) { wb_driver_razer_kraken_v3pro::PollRazerKrakenV3Pro(ctx); }
+namespace wb_driver_roccat {
+// ROCCAT Syn Max Air headset (1E7D:3A3F) on its 2.4 GHz receiver, a Turtle Beach "Stellar Wireless" platform
+// sold under the ROCCAT brand (the Stealth 600 / 700 Gen 2 family uses the same receiver layout).
+// Protocol captured with USBPcap from ROCCAT Swarm (firmware 1.08).
+//   The receiver's vendor collection FF00:0001 (interface 0) has 64-byte unnumbered input and output reports and
+//   relays one request to the headset, the same request Swarm sends every 6 s:
+//     request  8A 07 06 01
+//     reply    8A 83 06 02 LL 00 V1 V1 V2 V2 CC
+//              LL     coarse level 0..5 (what Swarm displays; 6 while charging)
+//              V1 V1  cell voltage in mV, little-endian, 20 mV resolution (50 0F = 3920 mV)
+//              V2 V2  second (filtered) voltage
+//              CC     01 while charging / on the dock
+//   Byte 0 is a tag the headset echoes, so the reply can be told from the unsolicited E0..E6 event reports
+//   (mic arm, wheels) the headset pushes on the same collection. No reply within 1.5 s: headset switched off or
+//   asleep while the receiver stays enumerated.
+// Percent comes from a voltage curve measured on one unit over a full discharge under typical load (audio and
+// RGB on): 14.5 h from 4080 mV to 3660 mV, about 16 h in total, which matches the manufacturer's rating. While
+// charging the terminal voltage jumps by 200-300 mV within minutes and says little about the state of charge, so
+// only the device's own level is shown then. Nothing on the headset is changed; the request is read-only.
+
+namespace {
+
+constexpr USHORT kVid = 0x1E7D;
+constexpr USHORT kSynMaxAir = 0x3A3F;
+
+// Discharging under load: voltage (mV) -> percent, measured on hardware.
+struct Point { int mv, pct; };
+const Point kDischarge[] = { { 4080, 100 }, { 4040, 97 }, { 4000, 92 }, { 3960, 86 }, { 3920, 78 }, { 3900, 74 },
+                             { 3880, 70 },  { 3840, 66 }, { 3820, 63 }, { 3800, 60 }, { 3780, 53 }, { 3760, 45 },
+                             { 3740, 34 },  { 3720, 26 }, { 3700, 20 }, { 3680, 15 }, { 3660, 11 }, { 3640, 7 },
+                             { 3600, 3 },   { 3500, 0 } };
+
+}  // namespace
+
+int RoccatSynPercentFromMillivolts(int mv) {
+    const size_t n = sizeof(kDischarge) / sizeof(kDischarge[0]);
+    if (mv >= kDischarge[0].mv) return kDischarge[0].pct;
+    if (mv <= kDischarge[n - 1].mv) return kDischarge[n - 1].pct;
+    for (size_t i = 0; i + 1 < n; i++) {
+        const Point& a = kDischarge[i];
+        const Point& b = kDischarge[i + 1];
+        if (mv <= a.mv && mv >= b.mv) return b.pct + (mv - b.mv) * (a.pct - b.pct) / (a.mv - b.mv);
+    }
+    return 0;
+}
+
+// Decodes the 8A 83 06 02 ... status reply (hidapi-style buffer, r[0] == 0x8A). False when it is not one.
+bool RoccatSynDecode(const std::vector<BYTE>& r, DeviceStatus& s) {
+    if (r.size() < 10 || r[0] != 0x8A || r[1] != 0x83 || r[2] != 0x06) return false;
+    const int level = r[4];
+    const int mv = r[6] | (r[7] << 8);
+    const bool charging = r.size() > 10 && r[10] == 0x01;
+    s.kind = DeviceKind::Headset;
+    s.millivolts = mv;
+    s.charging = charging;
+    s.connected = true;
+    if (charging) {
+        // Terminal voltage says little while charging: show the device's own coarse level.
+        s.percent = -1;
+        s.levelText = mv >= 4180 ? L"Full" : L"Charging";
+        s.detailText = std::to_wstring(mv) + L" mV, level " + std::to_wstring(level < 5 ? level : 5) + L"/5";
+    } else {
+        s.percent = RoccatSynPercentFromMillivolts(mv);
+        s.detailText = std::to_wstring(mv) + L" mV, level " + std::to_wstring(level < 5 ? level : 5) + L"/5";
+    }
+    return true;
+}
+
+namespace {
+
+// Sends the status request and waits for the reply with our tag, skipping the headset's event reports.
+bool Query(HidDev& d, std::vector<BYTE>& reply) {
+    d.Flush();
+    if (!d.Write({ 0x00, 0x8A, 0x07, 0x06, 0x01 })) return false;
+    const ULONGLONG deadline = GetTickCount64() + 1500;
+    for (;;) {
+        ULONGLONG now = GetTickCount64();
+        if (now >= deadline) return false;
+        std::vector<BYTE> r;
+        if (d.Read(r, (int)(deadline - now)) <= 0) return false;
+        if (!r.empty() && r[0] == 0x8A) {
+            reply = r;
+            return true;
+        }
+    }
+}
+
+// ROCCAT Kone Pro Air: its 2.4 GHz dongle (2C8E, vendor page FF00) and the mouse on its cable (2C92, FF13 on
+// interface 1), 64-byte unnumbered frames. Request 90 0A; answer 90 0A 04 00 00 LL (level %), 90 0A 03 .. =
+// asleep. Request from eruption (roccat_kone_pro_air.rs) and OpenMouse mouse-protocol
+// (docs/roccat-kone-pro-air-testing.md, whose capture matched byte 5 with Swarm's battery log). Not confirmed on hardware.
+void PollKoneProAir(PollContext& ctx) {
+    struct Link { USHORT pid, page; int iface; bool cable; };
+    for (const Link& l : { Link{ 0x2C8E, 0xFF00, -1, false }, Link{ 0x2C92, 0xFF13, 1, true } }) {
+        if (ctx.IsClaimed(0x1E7D, l.pid)) continue;
+        auto colls = ctx.Find(0x1E7D, l.pid, [&l](const HidColl& c) {
+            return c.page() == l.page && (l.iface < 0 || c.iface == l.iface) && c.inLen() == 65 && c.outLen() == 65;
+        });
+        if (colls.empty()) continue;
+        HidDev d;
+        if (!d.Open(*colls[0])) continue;
+        DeviceStatus s;
+        s.key = L"roccat:kone-pro-air";
+        s.name = L"ROCCAT Kone Pro Air";
+        s.kind = DeviceKind::Mouse;
+        s.via = l.cable ? L"USB cable" : L"2.4 GHz receiver";
+        s.graceSec = 1800;
+        s.connected = false;
+        d.Flush();
+        if (d.Write({ 0x00, 0x90, 0x0A })) {
+            std::vector<BYTE> r;
+            ULONGLONG end = GetTickCount64() + 600;
+            for (;;) {
+                int left = (int)((LONGLONG)end - (LONGLONG)GetTickCount64());
+                if (left <= 0 || d.Read(r, left) < 0) break;
+                if (r.size() >= 6 && r[0] == 0x90 && r[1] == 0x0A && r[2] == 0x04 && r[5] >= 1 && r[5] <= 100) {
+                    s.percent = r[5];
+                    s.connected = true;
+                    s.charging = l.cable;
+                    break;
+                }
+            }
+        }
+        if (!s.connected && l.cable) continue;
+        // The mouse on its cable beside its dongle is one entry, shown as charging.
+        bool merged = false;
+        for (auto& o : ctx.out)
+            if (o.key == s.key) {
+                if (s.connected) o = s;
+                merged = true;
+            }
+        if (merged) ctx.Claim(0x1E7D, l.pid);
+        else ctx.Add(s, 0x1E7D, l.pid);
+    }
+}
+
+}  // namespace
+
+void PollRoccat(PollContext& ctx) {
+    PollKoneProAir(ctx);
+    if (ctx.IsClaimed(kVid, kSynMaxAir)) return;
+    auto colls = ctx.Find(kVid, kSynMaxAir, [](const HidColl& c) {
+        return c.page() == 0xFF00 && c.usage() == 0x0001 && c.inLen() >= 64 && c.outLen() >= 64;
+    });
+    if (colls.empty()) return;
+    DeviceStatus s;
+    s.key = L"roccat:" + Hex4(kSynMaxAir);
+    s.name = L"ROCCAT Syn Max Air";
+    s.kind = DeviceKind::Headset;
+    s.via = L"2.4 GHz receiver";
+    s.graceSec = 60;
+    HidDev d;
+    std::vector<BYTE> reply;
+    if (d.Open(*colls[0]) && Query(d, reply) && RoccatSynDecode(reply, s)) {
+        ctx.Add(s, kVid, kSynMaxAir);
+        return;
+    }
+    // Receiver present, headset switched off or asleep (or Swarm holding the collection): hidden until it answers.
+    s.connected = false;
+    ctx.Add(s, kVid, kSynMaxAir);
+}
+
+}
+
+void PollRoccat(PollContext& ctx) { wb_driver_roccat::PollRoccat(ctx); }
 namespace wb_driver_rog {
 // ASUS ROG wireless keyboards, mice, the ROG Pelta / Delta II headsets and Cetra Open earbuds (VID 0B05),
 // including the ROG Omni Receiver (0B05:1ACE).
@@ -8195,6 +11378,7 @@ const Model kModels[] = {
     { 0x1A85, L"ROG Azoth", KB, 2, 2, L"col02", 6, 1 },
     { 0x1A85, L"ROG Azoth", KB, 0, 1, nullptr, 6, 1 },
     { 0x1A83, L"ROG Azoth", KB, 0, 1, nullptr, 6, 1 },
+    { 0x1C10, L"ROG Azoth 96 HE", KB, 0, 1, nullptr, 6, 1 },
     { 0x1B42, L"ROG Azoth Extreme", KB, 2, 2, L"col02", 6, 1 },
     { 0x1B3F, L"ROG Azoth Extreme", KB, 0, 1, nullptr, 6, 1 },
     { 0x1CF1, L"ROG Azoth Extreme SE", KB, 2, 2, L"col02", 6, 1 },
@@ -8256,6 +11440,14 @@ const Model kModels[] = {
     { 0x1949, L"ROG Strix Impact II Wireless", MS, 0, 0, nullptr, 5, 25 },
     { 0x1947, L"ROG Strix Impact II Wireless", MS, 0, 0, nullptr, 5, 25 },
     { 0x1AD7, L"ROG Strix Impact III Wireless", MS, 3, 2, L"col03", 5, 1 },
+    // TUF / TX mice from G-Helper's model files (GPL-3.0, app/Peripherals/Mouse/Models):
+    // the same 00 12 07 read on interface 0, level in percent. Untested here.
+    { 0x19F4, L"TUF Gaming M4 Wireless", MS, 0, 0, nullptr, 5, 1 },
+    { 0x1A8D, L"TX Gaming Mouse", MS, 0, 0, nullptr, 5, 1 },
+    { 0x1AF5, L"TX Gaming Mouse Mini", MS, 0, 0, nullptr, 5, 1 },
+    { 0x1AF3, L"TX Gaming Mouse Mini", MS, 0, 0, nullptr, 5, 1 },
+    { 0x1C57, L"TUF Gaming Mini Miku Edition", MS, 0, 0, nullptr, 5, 1 },
+    { 0x1C56, L"TUF Gaming Mini Miku Edition", MS, 0, 0, nullptr, 5, 1 },
 };
 
 bool PathHas(const std::wstring& path, const wchar_t* tag) {
@@ -8337,19 +11529,65 @@ void PollOmni(PollContext& ctx, std::vector<std::wstring>& seen) {
     }
 }
 
+// ROG Azoth 96 HE (0B05:1C10) on the SpeedNova 8K receiver (0B05:1AD0). The receiver's own pid is
+// the Harpe II Ace mouse channel, so the keyboard is read here without claiming that pid. Keyboard
+// query [02][12][01] on the col02 collection: [6] battery %, [9] == 1 charging. An FF AA answer means
+// the keyboard is asleep, but the receiver gives the same answer when nothing is paired, so asleep is
+// only shown once the keyboard has answered awake in this session (same rule as the receiver's mice).
+void PollAzothDongle(PollContext& ctx, std::vector<std::wstring>& seen) {
+    static bool awake = false;
+    auto colls = ctx.Find(0x0B05, 0x1AD0, [](const HidColl& c) {
+        return c.iface == 2 && c.outLen() >= 12 && PathHas(c.path, L"col02");
+    });
+    // Several col02 instances exist; one of them can answer asleep while another answers with the
+    // battery, so a real answer wins over any asleep answer.
+    bool sawAsleep = false;
+    for (const HidColl* c : colls) {
+        HidDev d;
+        std::vector<BYTE> r;
+        if (!d.Open(*c)) continue;
+        Reply res = Query(d, 0x02, 0x12, 0x01, r);
+        if (res == Reply::Asleep) sawAsleep = true;
+        if (res != Reply::Ok) continue;
+        awake = true;
+        DeviceStatus s;
+        s.key = L"rog:1C10:kb";
+        s.name = L"ROG Azoth 96 HE";
+        s.kind = DeviceKind::Keyboard;
+        s.via = L"2.4 GHz receiver";
+        if (r[6] <= 100) s.percent = r[6];
+        s.charging = r[9] == 1;
+        AddOnce(ctx, seen, s);
+        return;
+    }
+    if (sawAsleep && awake) {
+        DeviceStatus s;
+        s.key = L"rog:1C10:kb";
+        s.name = L"ROG Azoth 96 HE";
+        s.kind = DeviceKind::Keyboard;
+        s.via = L"2.4 GHz receiver";
+        s.asleep = true;
+        AddOnce(ctx, seen, s);
+    }
+}
+
 // ROG Pelta (0B05:1B84) and ROG Delta II (0B05:1AFA) headsets. Vendor collection FF00:0001 on
 // interface 3, report id CC, 64 bytes each way.
 //   CC 12 07 -> CC 12 07 00 00 [5] sleep min [6] battery % (FE = unknown) [7] low-battery alert %
 //   CC 12 08 -> CC 12 08 00 00 [5] 1 = charging
 // A sleeping or switched-off headset answers with FF AA in [5..6] or [1..2].
+// The Pelta's USB cable (1B82) speaks the same protocol (pelta-control): it is listed first and shares the dongle's entry, so a headset charging on the cable shows once.
 struct HeadsetModel {
     USHORT pid;
     const wchar_t* name;
+    USHORT keyPid;  // entry the reading is shown under
+    bool cable;
 };
 
 const HeadsetModel kHeadsets[] = {
-    { 0x1B84, L"ROG Pelta" },
-    { 0x1AFA, L"ROG Delta II" },
+    { 0x1B82, L"ROG Pelta", 0x1B84, true },
+    { 0x1B84, L"ROG Pelta", 0x1B84, false },
+    { 0x1AFA, L"ROG Delta II", 0x1AFA, false },
 };
 
 Reply PeltaQuery(HidDev& d, BYTE cmd, std::vector<BYTE>& reply) {
@@ -8378,6 +11616,9 @@ Reply PeltaQuery(HidDev& d, BYTE cmd, std::vector<BYTE>& reply) {
 void PollPelta(PollContext& ctx) {
     for (const HeadsetModel& hs : kHeadsets) {
         if (ctx.IsClaimed(0x0B05, hs.pid)) continue;
+        bool listed = false;
+        for (const auto& o : ctx.out) listed |= o.key == L"rog:" + Hex4(hs.keyPid) + L":hs";
+        if (listed) { ctx.Claim(0x0B05, hs.pid); continue; }  // already read over the cable
         auto colls = ctx.Find(0x0B05, hs.pid, [](const HidColl& c) {
             return c.iface == 3 && c.page() == 0xFF00 && c.usage() == 0x0001 && c.inLen() >= 8 && c.outLen() >= 8;
         });
@@ -8388,10 +11629,10 @@ void PollPelta(PollContext& ctx) {
             Reply res = PeltaQuery(d, 0x07, r);
             if (res == Reply::None) continue;
             DeviceStatus s;
-            s.key = L"rog:" + Hex4(hs.pid) + L":hs";
+            s.key = L"rog:" + Hex4(hs.keyPid) + L":hs";
             s.name = hs.name;
             s.kind = DeviceKind::Headset;
-            s.via = L"2.4 GHz receiver";
+            s.via = hs.cable ? L"USB cable" : L"2.4 GHz receiver";
             if (res == Reply::Asleep) {
                 s.asleep = true;
             } else {
@@ -8399,6 +11640,7 @@ void PollPelta(PollContext& ctx) {
                 else s.asleep = true;  // FE = level not known yet
                 std::vector<BYTE> ch;
                 if (PeltaQuery(d, 0x08, ch) == Reply::Ok) s.charging = ch[5] == 1;
+                if (hs.cable) s.charging = true;  // on the cable it is on power
             }
             ctx.out.push_back(s);
             ctx.Claim(0x0B05, hs.pid);
@@ -8461,6 +11703,7 @@ void PollRog(PollContext& ctx) {
     PollPelta(ctx);
     PollCetraOpen(ctx);
     PollOmni(ctx, seen);
+    PollAzothDongle(ctx, seen);
     for (const Model& m : kModels) {
         if (ctx.IsClaimed(0x0B05, m.pid)) continue;
         auto colls = ctx.Find(0x0B05, m.pid, [&](const HidColl& c) {
@@ -8519,7 +11762,8 @@ bool IsReceiver(USHORT vid, USHORT pid) {
     return std::find(std::begin(kReceivers), std::end(kReceivers), key) != std::end(kReceivers);
 }
 
-// Product string without link words: "AJAZZ 2.4G 8K" -> "AJAZZ", "2.4G Wireless Receiver" -> "".
+// Product string without link or device-type words: "AJAZZ 2.4G 8K" -> "AJAZZ", "2.4G Wireless Receiver" -> "",
+// "Akko 2.4G Wireless Keyboard" -> "Akko" (the caller appends " wireless keyboard" / " wireless mouse").
 std::wstring Brand(const std::wstring& product) {
     std::wistringstream in(product);
     std::wstring word, out;
@@ -8527,7 +11771,7 @@ std::wstring Brand(const std::wstring& product) {
         std::wstring u = word;
         for (auto& ch : u) ch = (wchar_t)std::towupper(ch);
         if (u == L"2.4G" || u == L"2.4GHZ" || u == L"8K" || u == L"4K" || u == L"2K" || u == L"1K" || u == L"RECEIVER" ||
-            u == L"WIRELESS" || u == L"DONGLE" || u == L"USB")
+            u == L"WIRELESS" || u == L"DONGLE" || u == L"USB" || u == L"KEYBOARD" || u == L"MOUSE")
             continue;
         out += (out.empty() ? L"" : L" ") + word;
     }
@@ -8584,8 +11828,16 @@ void PollRongyuan(PollContext& ctx) {
                 s.kind = keyboard ? DeviceKind::Keyboard : DeviceKind::Mouse;
                 s.via = L"2.4 GHz receiver";
 
-                // Retain the last battery reading while this keyboard is sleeping.
-                if (vid == 0x3151 && pid == 0x5038 && keyboard) {
+                // Retain the last battery reading while this keyboard is sleeping: the receiver then sets the
+                // keyboard offline flag ([4]), so without a grace period the keyboard would vanish a few minutes
+                // after the last key press. Hardware-tested: MonsGeek 3151:5038, Akko 5075B Plus V2 3151:4011.
+                if (vid == 0x3151 && (pid == 0x5038 || pid == 0x4011) && keyboard) {
+                    s.graceSec = 1800;
+                }
+                // Same for the mouse on 3151:402D (Attack Shark R3, AJAZZ AJ179 PRO, ...): it sleeps after ~20 s idle
+                // and the receiver then sets the mouse offline flag ([5] = 01) while still reporting the battery level,
+                // so the mouse would drop out of the list on most polls. Observed on an AJAZZ AJ179 PRO.
+                if (vid == 0x3151 && pid == 0x402D && !keyboard) {
                     s.graceSec = 1800;
                 }
 
@@ -8605,39 +11857,127 @@ void PollRongyuan(PollContext& ctx) {
 void PollRongyuan(PollContext& ctx) { wb_driver_rongyuan::PollRongyuan(ctx); }
 
 namespace wb_driver_sony_inzone {
-// Sony INZONE H9 II (054C:0FA8) and H5 (054C:0EBF) headsets and the INZONE Buds dongle (054C:0EC2):
-// a Sony command layer tunnelled through HID (report 02, 64 bytes) on the vendor collection with
-// usage page FF04.
-//   command: [02][len][01][00 FC][8+n][96 C3][addr][event][type][tid lo][tid hi][payload][sum]
-//   event:   [02][len][04][FF][..][00][96 C3][addr][event][type][tid lo][tid hi][payload][sum]
-// Battery = event 04, type 01 (GET) to the headset (addr 0x41). Both directions carry a checksum
-// and a transaction id.
+// Sony INZONE headsets, all speaking the Sony HCI command layer (see SonyHci below):
+//   H9 II (054C:0FA8), H5 (054C:0EBF) and the INZONE Buds dongle (054C:0EC2): over HID, report 02
+//   (64 bytes) on the vendor collection with usage page FF04.
+//   H9 / H7, first generation (054C:0E53): over the dongle's USB serial port, 460800 8N1. INZONE
+//   Hub keeps that port open while it runs, so the headset is only read while INZONE Hub is closed;
+//   in between the last level stays on screen, dimmed, for up to an hour.
+// Battery = event 04, type 01 (GET) to the headset (addr 0x41).
 //   Headsets: reply payload [charging][percent], percent FF = headset off.
 //   Buds:     reply payload [status][percent] for the left bud, right bud, then case; percent FF =
 //             bud is in the case. With both buds in the case the dongle does not respond. No
 //             charging flag.
-// Protocol from github.com/Sapd/HeadsetControl (sony_inzone_protocol.hpp, sony_inzone_buds.hpp).
+// Protocol from github.com/Sapd/HeadsetControl (sony_inzone_protocol.hpp, sony_inzone_buds.hpp)
+// and INZONE Hub 1.0.20 (serial transport of the first-generation dongle).
 // Buds reply layout and left-first order from github.com/kinako19/inzone-buds-battery-tray and
 // github.com/takamachi66/inzone-buds-battery-tray (docs/protocol*.md).
 
+// Sony INZONE "HCI" packets: a Sony command layer shared by every INZONE headset dongle. Kept
+// independent of Win32 so captured packets can be checked without the headset.
+//
+//   command: [01][00 FC][len = 8+n][96 C3][addr][event][type][tid lo][tid hi][payload n][sum]
+//            sum = byte sum from 96 (offset 4) to the last payload byte
+//   event:   [04][FF][len = 8+n][00][96 C3][addr][event][type][tid lo][tid hi][payload n][sum]
+//            sum = byte sum from 00 (offset 3) to the last payload byte
+//   addr:    high nibble = destination, low nibble = source (1 = PC, 2 = dongle, 4 = headset)
+//   type:    01 GET, 02 SET, 10 RET (reply), 20 / A0 notification
+//
+// The transport differs per dongle:
+//   H9 II, H5, Buds: HID report 02 on usage page FF04, [02][packet length][packet], 64 bytes.
+//   H9 / H7 (first generation, 054C:0E53): the dongle's USB serial port, 460800 8N1, bare packets.
+//
+// Battery = event 04, GET to the headset (addr 0x41); the reply payload is [charging][percent] on
+// headsets, percent FF = headset off.
+// Packet layout from INZONE Hub 1.0.20 (HciPacket, HciCommandPacket, HciEventPacket,
+// SerialPortWrapper, HeadsetParam.BatteryInfo) and github.com/Sapd/HeadsetControl
+// (sony_inzone_protocol.hpp). Serial transport checked on an INZONE H9 (first generation).
+namespace SonyHci {
+
+constexpr std::uint8_t kBatteryInfo = 0x04;
+constexpr std::uint8_t kGet = 0x01;
+constexpr std::uint8_t kRet = 0x10;
+constexpr std::uint8_t kNotifyActive = 0xA0;
+
+struct Event {
+    std::uint8_t id = 0, type = 0;
+    std::uint16_t tid = 0;
+    std::vector<std::uint8_t> payload;
+};
+
+// The 12-byte battery GET command (no payload) from the PC to the headset.
+inline std::vector<std::uint8_t> BatteryGet(std::uint16_t tid) {
+    std::vector<std::uint8_t> p = { 0x01, 0x00, 0xFC, 8, 0x96, 0xC3, 0x41, kBatteryInfo, kGet,
+                                    (std::uint8_t)tid, (std::uint8_t)(tid >> 8), 0 };
+    unsigned sum = 0;
+    for (std::size_t i = 4; i < p.size() - 1; i++) sum += p[i];
+    p.back() = (std::uint8_t)sum;
+    return p;
+}
+
+// One event packet of n bytes starting at its packet type (04). Only packets addressed to the PC
+// with a valid checksum are accepted.
+inline bool ParseEvent(const std::uint8_t* f, std::size_t n, Event& e) {
+    if (n < 12) return false;
+    if (f[0] != 0x04 || f[1] != 0xFF || f[3] != 0x00 || f[4] != 0x96 || f[5] != 0xC3) return false;
+    if ((f[6] >> 4) != 0x1) return false;  // must be addressed to the PC
+    unsigned sum = 0;
+    for (std::size_t i = 3; i < n - 1; i++) sum += f[i];
+    if ((std::uint8_t)sum != f[n - 1]) return false;
+    e.id = f[7];
+    e.type = f[8];
+    e.tid = (std::uint16_t)(f[9] | (f[10] << 8));
+    e.payload.assign(f + 11, f + n - 1);
+    return true;
+}
+
+// Takes the next valid event packet off the front of a serial byte stream. Returns false when the
+// buffer holds no complete event yet; command packets (the dongle's own traffic), corrupt events
+// and stray bytes are dropped on the way.
+inline bool NextSerialEvent(std::vector<std::uint8_t>& buf, Event& e) {
+    while (!buf.empty()) {
+        std::size_t total;
+        if (buf[0] == 0x04) {
+            if (buf.size() < 3) return false;
+            total = 3 + (std::size_t)buf[2];
+        } else if (buf[0] == 0x01) {
+            if (buf.size() < 4) return false;
+            total = 4 + (std::size_t)buf[3];
+        } else {
+            buf.erase(buf.begin());
+            continue;
+        }
+        if (buf.size() < total) return false;
+        bool ok = buf[0] == 0x04 && ParseEvent(buf.data(), total, e);
+        buf.erase(buf.begin(), buf.begin() + total);
+        if (ok) return true;
+    }
+    return false;
+}
+
+}  // namespace SonyHci
+
 namespace {
 
-struct Event { BYTE id, type; USHORT tid; std::vector<BYTE> payload; };
+using SonyHci::Event;
 
+// HID input report: [02][packet length][packet].
 bool ParseEvent(const std::vector<BYTE>& b, Event& e) {
     if (b.size() < 15 || b[0] != 0x02) return false;
     int len = b[1];
     if (len < 12 || len > 62 || (int)b.size() < len + 2) return false;
-    if (b[2] != 0x04 || b[3] != 0xFF || b[5] != 0x00 || b[6] != 0x96 || b[7] != 0xC3) return false;
-    if ((b[8] >> 4) != 0x1) return false;  // must be addressed to the PC
-    unsigned sum = 0;
-    for (int i = 5; i <= len; i++) sum += b[i];
-    if ((BYTE)sum != b[len + 1]) return false;
-    e.id = b[9];
-    e.type = b[10];
-    e.tid = (USHORT)(b[11] | (b[12] << 8));
-    e.payload.assign(b.begin() + 13, b.begin() + len + 1);
-    return true;
+    return SonyHci::ParseEvent(b.data() + 2, len, e);
+}
+
+USHORT NextTid() {
+    static USHORT tid = 1;
+    if (++tid <= 1) tid = 2;  // tid 1 is used by the dongle's own notifications
+    return tid;
+}
+
+bool IsBatteryReply(const Event& e, USHORT tid, size_t minPayload) {
+    if (e.id != SonyHci::kBatteryInfo || e.tid != tid || e.payload.size() < minPayload) return false;
+    return e.type == SonyHci::kRet || e.type == SonyHci::kNotifyActive;  // RET or active notification
 }
 
 enum class Reply { Ok, NoReply, Failed };
@@ -8645,25 +11985,12 @@ enum class Reply { Ok, NoReply, Failed };
 // NoReply/Failed are identical for headset
 // For buds, NoReply can imply both buds are in the case
 Reply GetBattery(HidDev& d, size_t minPayload, std::vector<BYTE>& payload) {
-    static USHORT tid = 1;
-    if (++tid <= 1) tid = 2;  // tid 1 is used by the dongle's own notifications
+    USHORT tid = NextTid();
     std::vector<BYTE> req(64, 0);
+    std::vector<BYTE> packet = SonyHci::BatteryGet(tid);
     req[0] = 0x02;
-    req[1] = 12;     // HCI byte count (no payload)
-    req[2] = 0x01;   // HCI command
-    req[3] = 0x00;
-    req[4] = 0xFC;   // vendor opcode 0xFC00
-    req[5] = 8;
-    req[6] = 0x96;
-    req[7] = 0xC3;
-    req[8] = 0x41;   // PC -> headset
-    req[9] = 0x04;   // battery info
-    req[10] = 0x01;  // GET
-    req[11] = (BYTE)tid;
-    req[12] = (BYTE)(tid >> 8);
-    unsigned sum = 0;
-    for (int i = 6; i <= 12; i++) sum += req[i];
-    req[13] = (BYTE)sum;
+    req[1] = (BYTE)packet.size();
+    std::copy(packet.begin(), packet.end(), req.begin() + 2);
     d.Flush();
     if (!d.Write(req)) return Reply::Failed;
     ULONGLONG end = GetTickCount64() + 1500;
@@ -8672,8 +11999,7 @@ Reply GetBattery(HidDev& d, size_t minPayload, std::vector<BYTE>& payload) {
         int left = (int)((LONGLONG)end - (LONGLONG)GetTickCount64());
         if (d.Read(r, left) < 15) return Reply::NoReply;
         Event e;
-        if (!ParseEvent(r, e) || e.id != 0x04 || e.tid != tid || e.payload.size() < minPayload) continue;
-        if (e.type != 0x10 && e.type != 0xA0) continue;  // RET or active notification
+        if (!ParseEvent(r, e) || !IsBatteryReply(e, tid, minPayload)) continue;
         payload = std::move(e.payload);
         return Reply::Ok;
     }
@@ -8683,6 +12009,90 @@ Reply GetBattery(HidDev& d, size_t minPayload, std::vector<BYTE>& payload) {
 int Level(BYTE value) { return value <= 100 ? value : -1; }
 
 std::wstring Pct(int value) { return value >= 0 ? std::to_wstring(value) + L"%" : L"-"; }
+
+// Headset battery reply [charging][percent] -> status; percent FF = headset off.
+void SetHeadsetBattery(DeviceStatus& s, const std::vector<BYTE>& p) {
+    bool offline = p[1] == 0xFF;
+    s.connected = !offline;
+    s.percent = offline ? -1 : (p[1] <= 100 ? p[1] : -1);
+    s.charging = p[0] != 0;
+}
+
+// COM port names of the first-generation H9 / H7 dongle (054C:0E53, interface 06).
+std::vector<std::wstring> FindSerialDongles() {
+    std::vector<std::wstring> out;
+    HDEVINFO di = SetupDiGetClassDevsW(&GUID_DEVCLASS_PORTS, nullptr, nullptr, DIGCF_PRESENT);
+    if (di == INVALID_HANDLE_VALUE) return out;
+    SP_DEVINFO_DATA dd{ sizeof(dd) };
+    for (DWORD i = 0; SetupDiEnumDeviceInfo(di, i, &dd); i++) {
+        wchar_t inst[512];
+        if (!SetupDiGetDeviceInstanceIdW(di, &dd, inst, 512, nullptr)) continue;
+        std::wstring id = inst;
+        for (auto& ch : id) ch = towupper(ch);
+        if (id.find(L"VID_054C&PID_0E53") == std::wstring::npos) continue;
+        HKEY k = SetupDiOpenDevRegKey(di, &dd, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ);
+        if (k == INVALID_HANDLE_VALUE) continue;
+        wchar_t name[32] = {};
+        DWORD sz = sizeof(name) - sizeof(wchar_t), type = 0;
+        if (RegQueryValueExW(k, L"PortName", nullptr, &type, (BYTE*)name, &sz) == ERROR_SUCCESS && type == REG_SZ)
+            out.push_back(name);
+        RegCloseKey(k);
+    }
+    SetupDiDestroyDeviceInfoList(di);
+    return out;
+}
+
+// Battery GET over the serial port. False when the port is in use (INZONE Hub open), or nothing
+// answered.
+bool GetSerialBattery(const std::wstring& port, std::vector<BYTE>& payload) {
+    HANDLE h = CreateFileW((L"\\\\.\\" + port).c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                           OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool ok = false;
+    DCB dcb{};
+    dcb.DCBlength = sizeof(dcb);
+    COMMTIMEOUTS to{};
+    to.ReadIntervalTimeout = MAXDWORD;  // with the multiplier below: return as soon as bytes arrive
+    to.ReadTotalTimeoutMultiplier = MAXDWORD;
+    to.ReadTotalTimeoutConstant = 300;
+    to.WriteTotalTimeoutConstant = 1000;
+    if (GetCommState(h, &dcb)) {
+        dcb.BaudRate = 460800;
+        dcb.ByteSize = 8;
+        dcb.Parity = NOPARITY;
+        dcb.StopBits = ONESTOPBIT;
+        dcb.fBinary = TRUE;
+        dcb.fOutxCtsFlow = dcb.fOutxDsrFlow = FALSE;
+        dcb.fDtrControl = DTR_CONTROL_ENABLE;
+        dcb.fRtsControl = RTS_CONTROL_ENABLE;
+        dcb.fOutX = dcb.fInX = FALSE;
+        ok = SetCommState(h, &dcb) && SetCommTimeouts(h, &to);
+    }
+    USHORT tid = NextTid();
+    if (ok) {
+        PurgeComm(h, PURGE_RXCLEAR | PURGE_TXCLEAR);
+        std::vector<BYTE> req = SonyHci::BatteryGet(tid);
+        DWORD n = 0;
+        ok = WriteFile(h, req.data(), (DWORD)req.size(), &n, nullptr) && n == req.size();
+    }
+    bool found = false;
+    std::vector<BYTE> buf;
+    ULONGLONG end = GetTickCount64() + 1500;
+    while (ok && !found && (LONGLONG)end - (LONGLONG)GetTickCount64() > 0) {
+        BYTE chunk[256];
+        DWORD n = 0;
+        if (!ReadFile(h, chunk, sizeof(chunk), &n, nullptr)) break;
+        buf.insert(buf.end(), chunk, chunk + n);
+        Event e;
+        while (!found && SonyHci::NextSerialEvent(buf, e)) {
+            if (!IsBatteryReply(e, tid, 2)) continue;  // other notifications from the dongle
+            payload = std::move(e.payload);
+            found = true;
+        }
+    }
+    CloseHandle(h);
+    return found;
+}
 
 }  // namespace
 
@@ -8723,10 +12133,7 @@ void PollSonyInzone(PollContext& ctx) {
                     if (caseLevel >= 0) s.detailText += L", case " + Pct(caseLevel);
                 }
             } else {
-                bool offline = p[1] == 0xFF;
-                s.connected = !offline;
-                s.percent = offline ? -1 : (p[1] <= 100 ? p[1] : -1);
-                s.charging = p[0] != 0;
+                SetHeadsetBattery(s, p);
             }
             ctx.Add(s, 0x054C, m.pid);
             added = true;
@@ -8740,12 +12147,174 @@ void PollSonyInzone(PollContext& ctx) {
             ctx.Add(s, 0x054C, m.pid);
         }
     }
+
+    // First-generation H9 / H7: same packets over the dongle's serial port. Both headsets share the
+    // dongle id and the windows device name ("INZONE H9 / INZONE H7"), so the name covers both.
+    if (!ctx.IsClaimed(0x054C, 0x0E53) && !ModConfig::IsIgnored(0x054C, 0x0E53)) {
+        for (const std::wstring& port : FindSerialDongles()) {
+            std::vector<BYTE> p;
+            if (!GetSerialBattery(port, p)) continue;  // INZONE Hub has the port, or no answer
+            DeviceStatus s;
+            s.key = L"inzone:0E53";
+            s.name = L"Sony INZONE H9 / H7";
+            s.kind = DeviceKind::Headset;
+            s.via = L"2.4 GHz receiver";
+            SetHeadsetBattery(s, p);
+            // While INZONE Hub holds the port nothing is reported; keep the last level (dimmed) meanwhile.
+            s.graceSec = 3600;
+            ctx.Add(s, 0x054C, 0x0E53);
+            break;
+        }
+    }
 }
 
 }
 
 void PollSonyInzone(PollContext& ctx) { wb_driver_sony_inzone::PollSonyInzone(ctx); }
 
+namespace wb_driver_sony_pulse3d {
+// Sony PlayStation wireless headsets whose 2.4 GHz dongle pushes the same 8-byte B0 status report on the
+// vendor collection FF01:0020: PULSE 3D (CFI-ZWH1) on 054C:0D5E, Gold wireless headset (CUHYA-0080) on
+// 12BA:0035 and Platinum wireless headset on 12BA:0050.
+//
+// Protocol from HeadsetControl (lib/devices/sony_pulse_3d.hpp) for the PULSE 3D and from
+// hid-playstation-headset (counter185, GPL-2.0, README) for the Gold / Platinum receivers (the Gold's collection
+// and reports were checked on a CUHYA-0080). The dongle never answers a query; it pushes B0 only
+// when something changes (power, a button, volume, the charger, a battery step about hourly):
+//
+//   B0 VV CC LL FF .. 11 00   LL = 0..100, or 0x80 while charging; FF bit 0x08 = headset connected
+//
+// Windows drops input reports that arrive while no handle is open, so one small thread per dongle keeps
+// the collection open read-only and records each status; polls only read what it recorded. The thread
+// ends when the dongle is gone or no poll has seen it for two minutes. Nothing is ever sent; at start the
+// current input report B0 is asked for once over the control pipe (a read).
+
+namespace {
+
+struct Model {
+    USHORT vid, pid;
+    const wchar_t* key;
+    const wchar_t* name;
+};
+
+const Model kModels[] = {
+    { 0x054C, 0x0D5E, L"sony:pulse3d", L"Sony PULSE 3D" },
+    { 0x12BA, 0x0035, L"sony:gold-wireless", L"Sony Gold Wireless" },
+    { 0x12BA, 0x0050, L"sony:platinum-wireless", L"Sony Platinum Wireless" },
+};
+constexpr size_t kCount = sizeof(kModels) / sizeof(kModels[0]);
+
+struct Slot {
+    bool haveStatus = false;
+    int level = -1;
+    bool charging = false, connected = true;
+    std::wstring path;  // collection the listener holds; empty: none
+    unsigned generation = 0;
+    ULONGLONG seen = 0;
+};
+
+std::mutex g_mutex;
+Slot g_slots[kCount];
+
+void Remember(size_t i, const std::vector<BYTE>& r) {
+    if (r.size() < 8 || r[0] != 0xB0) return;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    Slot& s = g_slots[i];
+    s.haveStatus = true;
+    s.connected = (r[4] & 0x08) != 0;
+    s.charging = r[3] == 0x80;
+    if (r[3] <= 100) s.level = r[3];  // a charging report carries no level: keep the last one
+}
+
+bool Wanted(size_t i, unsigned generation) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const Slot& s = g_slots[i];
+    return s.generation == generation && !s.path.empty() && GetTickCount64() - s.seen < 120000;
+}
+
+void Listen(size_t i, unsigned generation, HidColl c) {
+    {
+        HidDev d;
+        if (d.OpenReadOnly(c)) {
+            std::vector<BYTE> r;
+            if (d.GetInputReport(0xB0, r)) Remember(i, r);
+            int fails = 0;
+            while (fails < 10 && Wanted(i, generation)) {
+                ULONGLONG started = GetTickCount64();
+                if (d.Read(r, 2000) >= 0) {
+                    fails = 0;
+                    Remember(i, r);
+                } else if (GetTickCount64() - started < 1000) {  // failed at once: the handle is dead
+                    fails++;
+                    Sleep(500);
+                } else {
+                    fails = 0;
+                }
+            }
+        }
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_slots[i].generation == generation) g_slots[i].path.clear();
+}
+
+void EnsureListener(size_t i, const HidColl& c) {
+    unsigned generation;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        Slot& s = g_slots[i];
+        s.seen = GetTickCount64();
+        if (s.path == c.path) return;
+        generation = ++s.generation;
+        s.path = c.path;
+    }
+    try {
+        std::thread(Listen, i, generation, c).detach();
+    } catch (...) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_slots[i].generation == generation) g_slots[i].path.clear();
+    }
+}
+
+void StopListener(size_t i, bool forget) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_slots[i].path.clear();
+    if (forget) g_slots[i] = Slot{ false, -1, false, true, L"", g_slots[i].generation, 0 };
+}
+
+}  // namespace
+
+void PollSonyPulse3d(PollContext& ctx) {
+    for (size_t i = 0; i < kCount; i++) {
+        const Model& m = kModels[i];
+        if (ctx.IsClaimed(m.vid, m.pid)) {
+            StopListener(i, false);
+            continue;
+        }
+        auto colls = ctx.Find(m.vid, m.pid, [](const HidColl& c) { return c.page() == 0xFF01 && c.usage() == 0x0020 && c.inLen() >= 8; });
+        if (colls.empty()) {
+            StopListener(i, true);
+            continue;
+        }
+        EnsureListener(i, *colls[0]);
+        DeviceStatus s;
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            s.connected = g_slots[i].connected;
+            s.percent = g_slots[i].level;
+            s.charging = g_slots[i].charging;
+        }
+        s.key = m.key;
+        s.name = m.name;
+        s.kind = DeviceKind::Headset;
+        s.via = L"Wireless adapter";
+        s.graceSec = 3600;  // the headset only sends a battery step about once an hour
+        ctx.Add(s, m.vid, m.pid);
+    }
+}
+
+}
+
+void PollSonyPulse3d(PollContext& ctx) { wb_driver_sony_pulse3d::PollSonyPulse3d(ctx); }
 namespace wb_driver_sprime {
 // Sprime PM1 wireless mouse (Nordic vendor id 1915), on its 2.4 GHz receiver or the USB cable.
 // Protocol from Sprime's web driver (sprime.pro): the same feature report 05, command 15 status
@@ -8900,8 +12469,9 @@ bool NovaFamily(HidDev& d, USHORT pid, DeviceStatus& s) {
         s.connected = r[1] != 0x02;
         s.percent = Clamp100(r[3]);
         s.charging = r[4] == 0x01;
-    } else if (pid == 0x230A) {  // Arctis GameBuds: lowest of the buds that are out of the case
-        s = Headset(pid, L"SteelSeries Arctis GameBuds");
+    } else if (pid == 0x230A || pid == 0x2317) {  // Arctis GameBuds (X): lowest of the buds that are out of the case
+        // GameBuds X (2317): the same 00 B0 reply, recorded with both buds out of the case.
+        s = Headset(pid, pid == 0x2317 ? L"SteelSeries Arctis GameBuds X" : L"SteelSeries Arctis GameBuds");
         int lvl = -1;
         if (r[3] == 0x03) lvl = r[5];
         if (r[4] == 0x03) lvl = lvl < 0 ? r[6] : std::min<int>(lvl, r[6]);
@@ -8977,10 +12547,16 @@ const AeroxModel kAerox[] = {
     { 0x1892, 0x1890, L"SteelSeries Aerox 3 Wireless Gen 2", true, true },
     { 0x1852, 0x1852, L"SteelSeries Aerox 5 Wireless", false, false },
     { 0x1854, 0x1852, L"SteelSeries Aerox 5 Wireless", true, false },
+    // Destiny 2 Lightfall Edition: same Aerox 5 protocol, different USB IDs.
+    { 0x185C, 0x185C, L"SteelSeries Aerox 5 Wireless Destiny 2 Lightfall Edition", false, false },
+    { 0x185E, 0x185C, L"SteelSeries Aerox 5 Wireless Destiny 2 Lightfall Edition", true, false },
     { 0x1858, 0x1858, L"SteelSeries Aerox 9 Wireless", false, false },
     { 0x185A, 0x1858, L"SteelSeries Aerox 9 Wireless", true, false },
     { 0x1840, 0x1840, L"SteelSeries Prime Wireless", false, false },
     { 0x1842, 0x1840, L"SteelSeries Prime Wireless", true, false },
+    // Prime Mini Wireless: same commands as the Prime Wireless (rivalcfg prime_wireless_*.py). Untested here.
+    { 0x1848, 0x1848, L"SteelSeries Prime Mini Wireless", false, false },
+    { 0x184A, 0x1848, L"SteelSeries Prime Mini Wireless", true, false },
     { 0x1860, 0x1860, L"SteelSeries Aerox 5 Wireless Diablo IV Edition", false, false },
 };
 
@@ -9062,8 +12638,9 @@ const Model kModels[] = {
     { { 0x1260, 0x12AD, 0x1252 }, PageFF43, Arctis7 },
     { { 0x12C2 }, Iface0, Arctis9 },
     { { 0x1290 }, Iface0, ArctisProWireless },
-    { { 0x12E0, 0x225D }, Iface4, NovaProWireless },
-    { { 0x220E, 0x2212, 0x2216, 0x2236, 0x2269, 0x226D, 0x2232, 0x2253, 0x230A, 0x2202, 0x22A1, 0x227E, 0x2206, 0x2258, 0x229E,
+    // 12E5: another Nova Pro Wireless base station id (listed with 12E0); untested.
+    { { 0x12E0, 0x12E5, 0x225D }, Iface4, NovaProWireless },
+    { { 0x220E, 0x2212, 0x2216, 0x2236, 0x2269, 0x226D, 0x2232, 0x2253, 0x230A, 0x2317, 0x2202, 0x22A1, 0x227E, 0x2206, 0x2258, 0x229E,
         0x22AD, 0x223A, 0x22A9, 0x227A, 0x22A4, 0x22A5, 0x220A, 0x22A7 },
       PageFFC0, NovaFamily },
     { AeroxPids(), Iface3, Aerox },
@@ -9175,9 +12752,47 @@ void PollSteelSeriesElite(PollContext& ctx) {
     ctx.Add(s, kVid, kPid);
 }
 
+// SteelSeries Arctis Nova Pro Omni (base station 1038:2290; 2270 is listed with it): the same 01 B0 status block on
+// the FFC0:0001 collection, read differently: [6] headset level (99 = full), [14] 08 = headset linked, [15] 01 = off,
+// 02 = charging. From Linux-Arctis-Manager. Untested here.
+void PollSteelSeriesOmni(PollContext& ctx) {
+    for (USHORT pid : { (USHORT)0x2290, (USHORT)0x2270 }) {
+        if (ctx.IsClaimed(kVid, pid)) continue;
+        for (const HidColl* c : ctx.Find(kVid, pid, [](const HidColl& c) { return c.page() == 0xFFC0 && c.usage() == 0x0001 && c.outLen() > 0; })) {
+            HidDev d;
+            if (!d.Open(*c)) continue;
+            d.Flush();
+            std::vector<BYTE> req(64, 0);
+            req[0] = 0x01;
+            req[1] = 0xB0;
+            if (!d.Write(req)) continue;
+            std::vector<BYTE> r;
+            bool got = false;
+            ULONGLONG end = GetTickCount64() + 1000;
+            for (;;) {
+                int left = (int)((LONGLONG)end - (LONGLONG)GetTickCount64());
+                if (left <= 0 || d.Read(r, left) < 0) break;
+                if (r.size() >= 17 && r[0] == 0x01 && r[1] == 0xB0) { got = true; break; }
+            }
+            if (!got) continue;
+            DeviceStatus s;
+            s.key = L"steelseries:" + Hex4(pid);
+            s.name = L"SteelSeries Arctis Nova Pro Omni";
+            s.kind = DeviceKind::Headset;
+            s.via = L"Base station";
+            s.connected = r[14] == 0x08 && r[15] != 0x01;
+            s.charging = r[15] == 0x02;
+            if (s.connected) s.percent = r[6] >= 99 ? 100 : r[6];
+            ctx.Add(s, kVid, pid);
+            break;
+        }
+    }
+}
+
 }
 
 void PollSteelSeriesElite(PollContext& ctx) { wb_driver_steelseries_elite::PollSteelSeriesElite(ctx); }
+void PollSteelSeriesOmni(PollContext& ctx) { wb_driver_steelseries_elite::PollSteelSeriesOmni(ctx); }
 namespace wb_driver_switch_pro {
 // Switch Pro-compatible controllers (057E:2009), including the GameSir Tarantula Pro
 // over its 2.4 GHz receiver in Switch mode.
@@ -9350,6 +12965,7 @@ const Model kModels[] = {
     { 0xA866, false, L"WLMouse mouse", 0 },
     { 0xA867, false, L"WLMouse mouse", 0 },
     { 0xA871, false, L"WLMouse Beast X Pro", 0xA870 },  // cable; tested on the charging Beast X Pro
+    { 0xA886, false, L"WLMouse Beast X Mini", 0xA885 },  // cable (seen on hardware)
     { 0xA856, true, L"WLMouse Beast X V2", 0 },  // 8K receiver; seen with a Beast X V2 Max
     { 0xA860, true, L"WLMouse Beast G", 0 },  // 8K receiver
     { 0xA868, true, L"WLMouse Beast X Mini Pro", 0 },
@@ -9430,9 +13046,20 @@ namespace {
 using namespace winrt::Windows::Gaming::Input;
 using winrt::Windows::System::Power::BatteryStatus;
 
-// Vendors whose controllers report a real battery through Windows.Gaming.Input:
-// Microsoft, and GameSir in Xbox (GIP) mode (e.g. G7 Pro on its receiver, 3537:105E).
-bool WgiVendor(UINT16 vid) { return vid == 0x045E || vid == 0x3537; }
+// Xbox 360 (XUSB) pads only know four battery levels. Many third-party pads in XInput mode (Flydigi Dune
+// Fox / Direwolf 3, 8BitDo, GameSir) present themselves as a wired Xbox 360 pad, 045E:028E, or come
+// through the Xbox 360 wireless receiver (045E:0719, 02A1). For these, Windows.Gaming.Input's battery
+// report holds no measurement (a Flydigi showed a constant 100%), so they are left to the XInput
+// fallback, which shows the level as text.
+bool IsXusbPad(UINT16 vid, UINT16 pid) {
+    return vid == 0x045E && (pid == 0x028E || pid == 0x0719 || pid == 0x02A1);
+}
+
+// Vendors whose controllers report a real battery through Windows.Gaming.Input: Microsoft's own
+// Xbox One / Series pads, and GameSir in Xbox (GIP) mode (e.g. G7 Pro on its receiver, 3537:105E).
+bool WgiHasRealBattery(UINT16 vid, UINT16 pid) {
+    return (vid == 0x045E || vid == 0x3537) && !IsXusbPad(vid, pid);
+}
 
 bool g_wgiListed = false;
 
@@ -9453,7 +13080,7 @@ int PollWgi(PollContext& ctx, int& thirdParty) {
             auto raw = list.GetAt(i);
             UINT16 vid = raw.HardwareVendorId(), pid = raw.HardwareProductId();
             if (claimed.count({ vid, pid })) continue;  // a vendor driver already reads this pad
-            if (!WgiVendor(vid)) continue;
+            if (!WgiHasRealBattery(vid, pid)) continue;
             auto report = raw.TryGetBatteryReport();
             if (!report) continue;
             auto rem = report.RemainingCapacityInMilliwattHours(), full = report.FullChargeCapacityInMilliwattHours();
@@ -9708,7 +13335,11 @@ std::vector<DeviceStatus> PollAllDevices(HANDLE stopEvent) {
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollAulaMouse(ctx);
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
+    PollAulaHeadset(ctx);
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollDareu(ctx);
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
+    PollPiao(ctx);
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollDarmoshark(ctx);
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
@@ -9716,15 +13347,21 @@ std::vector<DeviceStatus> PollAllDevices(HANDLE stopEvent) {
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollAtkSerial(ctx);  // before Kysona, which shares the ATK vendor id
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
+    PollAtkMercury(ctx);
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollAtkKeyboard(ctx);
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollPulsar(ctx);  // before Kysona, which also reads vendor 3710
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollAtkBitmouse(ctx);  // before Kysona, which shares the ATK vendor id
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
+    PollHub5565Headsets(ctx);
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollKysona(ctx);
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollCherry(ctx);
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
+    PollCrociris(ctx);
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollArbiter(ctx);  // before LAMZU, which shares the 373E vendor id
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
@@ -9746,7 +13383,21 @@ std::vector<DeviceStatus> PollAllDevices(HANDLE stopEvent) {
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollRongyuan(ctx);
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
+    PollVgnTurbo(ctx);
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
+    PollSonixFefc(ctx);
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
+    PollAjazzAj200p(ctx);
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
+    PollHecateG5(ctx);
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
+    PollFnatic(ctx);
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
+    PollEweadnX23(ctx);
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollSonyInzone(ctx);
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
+    PollPlayStationLink(ctx);
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollFractal(ctx);
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
@@ -9772,13 +13423,23 @@ std::vector<DeviceStatus> PollAllDevices(HANDLE stopEvent) {
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollMchoseHeadset(ctx);
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
+    PollMchoseV9Pro(ctx);
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollMchoseKeyboard(ctx);
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollMiscMice(ctx);
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollRazerHeadsets(ctx);  // before the generic Razer driver, which shares the vendor id
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
+    PollRazerKrakenV3Pro(ctx);  // likewise
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollHyperX(ctx);
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
+    PollLogitechG735(ctx);  // before Logitech, which shares the 046D vendor id
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
+    PollLogitechCenturion(ctx);  // likewise
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
+    PollLogitechG321(ctx);  // likewise
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollAstro(ctx);  // before Logitech, which shares the 046D vendor id
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
@@ -9788,11 +13449,15 @@ std::vector<DeviceStatus> PollAllDevices(HANDLE stopEvent) {
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollSteelSeriesElite(ctx);
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
+    PollSteelSeriesOmni(ctx);
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollSteelSeries(ctx);
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollAudeze(ctx);
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollEndorfy(ctx);
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
+    PollRoccat(ctx);
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollAkg(ctx);
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
@@ -9808,9 +13473,15 @@ std::vector<DeviceStatus> PollAllDevices(HANDLE stopEvent) {
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollGameSir(ctx);
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
+    PollMojhon(ctx);
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
+    PollSonyPulse3d(ctx);
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollPhoneLink(ctx);  // before the Bluetooth fallback, which can list the phone too
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollAlienware(ctx);
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
+    PollHidBatteryClass(ctx);
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollBluetooth(ctx);  // before the generic HID check: Windows' own level wins for the same device
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
@@ -9860,6 +13531,7 @@ struct TrayEntry {
     ULONGLONG lastSeen = 0;
     bool added = false;
     bool lowWarned = false;
+    int missStreak = 0;      // consecutive polls the device was missing from
     std::wstring iconSig;    // what the current icon shows, to avoid needless redraws
     HICON icon = nullptr;
     // Readings since the last gap or direction change, for the time remaining.
@@ -10318,7 +13990,40 @@ void UpdateWidget() {
     }
 }
 
+// Names that several devices share, e.g. "Wireless device" or "Logitech wireless device".
+bool IsGenericName(const std::wstring& name) {
+    std::wstring n = name;
+    for (auto& ch : n) ch = towlower(ch);
+    return n.empty() || n.find(L"wireless device") != std::wstring::npos;
+}
+
+// Last percentage read while NOT charging, per device name (the name, not the key: a device moved
+// from its receiver to a cable gets a new key). Some devices restart their charge estimate when a
+// cable goes in (a Logitech G502 X reports ~50% at first and only reaches its real 70-something
+// after a while), but a battery does not drop while charging, so until the reading catches up the
+// last value from before charging is shown. Coarse and estimated levels (levelText) are left alone.
+struct IdleReading { int pct; ULONGLONG at; };
+std::map<std::wstring, IdleReading> g_idlePct;
+constexpr ULONGLONG kIdlePctMaxAgeMs = 12ull * 60 * 60 * 1000;
+
+void SmoothCharging(DeviceStatus& s) {
+    if (s.percent < 0 || !s.levelText.empty() || IsGenericName(s.name)) return;
+    ULONGLONG now = GetTickCount64();
+    if (!s.charging) {
+        g_idlePct[s.name] = { s.percent, now };
+        return;
+    }
+    auto it = g_idlePct.find(s.name);
+    if (it == g_idlePct.end() || now - it->second.at > kIdlePctMaxAgeMs) return;
+    if (s.percent < it->second.pct) {
+        s.percent = it->second.pct;
+    } else {
+        g_idlePct.erase(it);  // caught up: the device's own reading is trusted again
+    }
+}
+
 void OnResults(std::vector<DeviceStatus>& results) {
+    for (auto& s : results) SmoothCharging(s);
     std::map<std::wstring, bool> seen;
     bool measured = false;
     for (auto& s : results) {
@@ -10327,18 +14032,32 @@ void OnResults(std::vector<DeviceStatus>& results) {
         e.st = s;
         if (s.percent >= 0) e.lastPct = s.percent;
         e.lastSeen = GetTickCount64();
+        e.missStreak = 0;
         measured |= TrackLevel(e, e.lastSeen);
         seen[s.key] = true;
         ApplyEntry(e);
     }
+    // Devices answering right now, by name: a device plugged in by cable (or on Bluetooth) also
+    // has an entry from its receiver, which stops answering then. Generic names are not matched.
+    std::set<std::wstring> liveNames;
+    for (auto& s : results)
+        if (s.connected && !s.asleep && s.percent >= 0 && !IsGenericName(s.name)) liveNames.insert(s.name);
     for (auto it = g_entries.begin(); it != g_entries.end();) {
         auto& e = it->second;
-        // Some receivers drop sleeping devices from the link; keep showing the last value for a while.
+        // Some receivers drop sleeping devices from the link; keep showing the last value for a while
+        // (at least two poll intervals), unless the same device is answering another way (then that one
+        // is the current value).
         bool inGrace = !seen.count(it->first) && e.st.graceSec > 0 && e.st.connected &&
-                       GetTickCount64() - e.lastSeen < (ULONGLONG)e.st.graceSec * 1000;
+                       GetTickCount64() - e.lastSeen <
+                           std::max<ULONGLONG>((ULONGLONG)e.st.graceSec * 1000, 2ULL * (ULONGLONG)ModConfig::pollMs.load()) &&
+                       !liveNames.count(e.st.name);
         if (inGrace) {
-            e.st.percent = -1;
-            e.st.asleep = true;
+            // One missed answer is usually a receiver busy with input reports, not a sleeping device:
+            // keep the value solid and only dim it from the second missed poll on.
+            if (++e.missStreak >= 2) {
+                e.st.percent = -1;
+                e.st.asleep = true;
+            }
             ApplyEntry(e);
         }
         if (!seen.count(it->first) && !inGrace) {
