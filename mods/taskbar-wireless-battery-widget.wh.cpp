@@ -14177,7 +14177,8 @@ DWORD WINAPI Worker(LPVOID) {
         DWORD reason = WaitForMultipleObjects(3, hs, FALSE, now < nextPoll ? (DWORD)(nextPoll - now) : 0);
         if (reason == WAIT_OBJECT_0 || reason == WAIT_FAILED) {
             StopAirPods();
-            winrt::clear_factory_cache();
+            // The cached WinRT factories are left to process exit: winrt::clear_factory_cache() crashes when
+            // built without -mcx16 (https://github.com/llvm/llvm-project/pull/181356).
             if (SUCCEEDED(ro)) RoUninitialize();
             return 0;
         }
