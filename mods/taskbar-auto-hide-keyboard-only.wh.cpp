@@ -837,6 +837,30 @@ using TrayUI_SlideWindow_t = void(WINAPI*)(void* pThis,
                                            bool show,
                                            bool flag);
 TrayUI_SlideWindow_t TrayUI_SlideWindow_Original;
+
+// Taskbars raised by RaiseTaskbarAboveFullscreenWindow, lowered again when
+// they hide.
+std::vector<HWND> g_raisedTaskbars;
+
+// While a fullscreen window is on its monitor, the taskbar is non-topmost and
+// at the bottom of the z-order, so unhiding it isn't enough to make it
+// visible. Bring it to the top without making it topmost, like Explorer does
+// when the Start menu opens.
+void RaiseTaskbarAboveFullscreenWindow(HWND hWnd) {
+    if (GetWindowLong(hWnd, GWL_EXSTYLE) & WS_EX_TOPMOST) {
+        return;
+    }
+
+    UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    SetWindowPos(hWnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+    SetWindowPos(hWnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+
+    if (std::find(g_raisedTaskbars.begin(), g_raisedTaskbars.end(), hWnd) ==
+        g_raisedTaskbars.end()) {
+        g_raisedTaskbars.push_back(hWnd);
+    }
+}
+
 void WINAPI TrayUI_SlideWindow_Hook(void* pThis,
                                     HWND hWnd,
                                     const RECT* rc,
@@ -853,6 +877,20 @@ void WINAPI TrayUI_SlideWindow_Hook(void* pThis,
     }
 
     TrayUI_SlideWindow_Original(pThis, hWnd, rc, monitor, show, flag);
+
+    if (!show) {
+        auto it = std::find(g_raisedTaskbars.begin(), g_raisedTaskbars.end(),
+                            hWnd);
+        if (it != g_raisedTaskbars.end()) {
+            g_raisedTaskbars.erase(it);
+            // Still non-topmost means the fullscreen window is still there.
+            if (!(GetWindowLong(hWnd, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
+                SetWindowPos(hWnd, HWND_BOTTOM, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
+                                 SWP_NOOWNERZORDER);
+            }
+        }
+    }
 
     if (!show && shouldCloak) {
         CloakWindow(hWnd, TRUE);
@@ -1174,6 +1212,7 @@ void ShowTaskbarTemporarily(bool mainTaskbar = false) {
         if ((HMONITOR)GetProp(hWnd, L"TaskbarMonitor") != monitor) {
             continue;
         }
+        RaiseTaskbarAboveFullscreenWindow(hWnd);
         void* pThisHost =
             QueryViaVtable(pThis, TrayUI_vftable_ITrayComponentHost);
         TrayUI_Unhide_Original(pThisHost, 0, 0);
@@ -1183,6 +1222,7 @@ void ShowTaskbarTemporarily(bool mainTaskbar = false) {
         if ((HMONITOR)GetProp(hWnd, L"TaskbarMonitor") != monitor) {
             continue;
         }
+        RaiseTaskbarAboveFullscreenWindow(hWnd);
         CSecondaryTray__Unhide_Original(pThis, 0, 0);
     }
 
@@ -1248,12 +1288,14 @@ void ToggleAlwaysShow() {
 
         // Old auto-hide path.
         for (auto& [hWnd, pThis] : g_hwndToWndProcPThis) {
+            RaiseTaskbarAboveFullscreenWindow(hWnd);
             void* pThisHost =
                 QueryViaVtable(pThis, TrayUI_vftable_ITrayComponentHost);
             TrayUI_Unhide_Original(pThisHost, 0, 0);
         }
 
         for (auto& [hWnd, pThis] : g_hwndToSecondaryPThis) {
+            RaiseTaskbarAboveFullscreenWindow(hWnd);
             CSecondaryTray__Unhide_Original(pThis, 0, 0);
         }
 
