@@ -18437,57 +18437,86 @@ void* ObjectIdentity(winrt::Windows::Foundation::IUnknown const& object) {
     return winrt::get_abi(object.as<winrt::Windows::Foundation::IUnknown>());
 }
 
-// Setting a property replaces the value which a visual state's animation holds,
-// which the state's storyboard applies again only when the state is entered
-// anew. Restarts the storyboards of the current states which animate any of
-// `elements`. A storyboard names its targets in the namescope of the element
-// which has the visual state groups, which is the element itself or one of its
-// ancestors, such as its template's root.
-void RestartStoryboardsAnimatingElements(
-    std::vector<FrameworkElement> const& elements) {
+// An element whose styles were removed, with the names of the properties which
+// were restored.
+struct RestoredElement {
+    FrameworkElement element;
+    std::unordered_set<std::wstring> propertyNames;
+};
+
+// The element which has a control's visual state groups: the root of its
+// template, or of a user control's content.
+FrameworkElement VisualStatesRoot(Controls::Control const& control) {
+    if (Media::VisualTreeHelper::GetChildrenCount(control) == 0) {
+        return nullptr;
+    }
+
+    return Media::VisualTreeHelper::GetChild(control, 0)
+        .try_as<FrameworkElement>();
+}
+
+// The storyboards of the current states which animate any of `restored`. A
+// storyboard names its targets in the namescope of the element which has the
+// visual state groups, which is the element itself or one of its ancestors,
+// such as its template's root. A restored control's own template is included as
+// a whole, since its elements take the control's values through
+// TemplateBindings.
+std::vector<Media::Animation::Storyboard> StoryboardsAnimatingElements(
+    std::vector<RestoredElement> const& restored) {
     std::unordered_set<void*> targets;
-    for (const auto& element : elements) {
+    for (const auto& [element, propertyNames] : restored) {
         targets.insert(ObjectIdentity(element));
     }
 
     std::vector<Media::Animation::Storyboard> storyboards;
+    auto addCurrentStoryboards = [&](FrameworkElement const& owner,
+                                     bool animatingTargetsOnly) {
+        for (const auto& group :
+             VisualStateManager::GetVisualStateGroups(owner)) {
+            auto currentState = group.CurrentState();
+            auto storyboard =
+                currentState ? currentState.Storyboard() : nullptr;
+            if (!storyboard) {
+                continue;
+            }
+
+            if (!animatingTargetsOnly) {
+                storyboards.push_back(storyboard);
+                continue;
+            }
+
+            for (const auto& timeline : storyboard.Children()) {
+                auto targetName =
+                    Media::Animation::Storyboard::GetTargetName(timeline);
+                if (targetName.empty()) {
+                    continue;
+                }
+
+                auto target = owner.FindName(targetName);
+                if (target && targets.contains(ObjectIdentity(target))) {
+                    storyboards.push_back(storyboard);
+                    break;
+                }
+            }
+        }
+    };
+
     std::unordered_set<void*> visited;
-    for (const auto& element : elements) {
+    for (const auto& [element, propertyNames] : restored) {
         try {
+            if (auto control = element.try_as<Controls::Control>()) {
+                if (auto root = VisualStatesRoot(control)) {
+                    addCurrentStoryboards(root, /*animatingTargetsOnly=*/false);
+                }
+            }
+
             // An element visited before had its ancestors visited along with
             // it.
             for (DependencyObject node = element;
                  node && visited.insert(ObjectIdentity(node)).second;
                  node = Media::VisualTreeHelper::GetParent(node)) {
-                auto owner = node.try_as<FrameworkElement>();
-                if (!owner) {
-                    continue;
-                }
-
-                for (const auto& group :
-                     VisualStateManager::GetVisualStateGroups(owner)) {
-                    auto currentState = group.CurrentState();
-                    auto storyboard =
-                        currentState ? currentState.Storyboard() : nullptr;
-                    if (!storyboard) {
-                        continue;
-                    }
-
-                    for (const auto& timeline : storyboard.Children()) {
-                        auto targetName =
-                            Media::Animation::Storyboard::GetTargetName(
-                                timeline);
-                        if (targetName.empty()) {
-                            continue;
-                        }
-
-                        auto target = owner.FindName(targetName);
-                        if (target &&
-                            targets.contains(ObjectIdentity(target))) {
-                            storyboards.push_back(storyboard);
-                            break;
-                        }
-                    }
+                if (auto owner = node.try_as<FrameworkElement>()) {
+                    addCurrentStoryboards(owner, /*animatingTargetsOnly=*/true);
                 }
             }
         } catch (winrt::hresult_error const& ex) {
@@ -18495,7 +18524,127 @@ void RestartStoryboardsAnimatingElements(
         }
     }
 
-    for (const auto& storyboard : storyboards) {
+    return storyboards;
+}
+
+// Whether one of the state's setters sets a property of one of `names`. A
+// setter's path names the property, possibly with its owner type, such as
+// "(Grid.Row)".
+bool StateSetsAnyOf(VisualState const& state,
+                    std::unordered_set<std::wstring> const& names) {
+    for (const auto& setterBase : state.Setters()) {
+        auto setter = setterBase.try_as<Setter>();
+        auto target = setter ? setter.Target() : nullptr;
+        auto path = target ? target.Path() : nullptr;
+        if (!path) {
+            continue;
+        }
+
+        std::wstring name(path.Path());
+        std::erase_if(name, [](wchar_t c) { return c == L'(' || c == L')'; });
+        name.erase(0, name.rfind(L'.') + 1);
+        if (names.contains(name)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+// Takes `control` through another state of each of its visual state groups
+// whose current state sets a property of one of `names`, and back. A state
+// which neither sets nor animates anything is preferred for the detour.
+void ReenterVisualStatesSettingAnyOf(
+    Controls::Control const& control,
+    std::unordered_set<std::wstring> const& names) {
+    auto root = VisualStatesRoot(control);
+    if (!root) {
+        return;
+    }
+
+    for (const auto& group : VisualStateManager::GetVisualStateGroups(root)) {
+        auto currentState = group.CurrentState();
+        if (!currentState || !StateSetsAnyOf(currentState, names)) {
+            continue;
+        }
+
+        VisualState otherState{nullptr};
+        for (const auto& state : group.States()) {
+            if (state == currentState) {
+                continue;
+            }
+
+            auto storyboard = state.Storyboard();
+            if (state.Setters().Size() == 0 &&
+                (!storyboard || storyboard.Children().Size() == 0)) {
+                otherState = state;
+                break;
+            }
+
+            if (!otherState) {
+                otherState = state;
+            }
+        }
+
+        if (!otherState) {
+            continue;
+        }
+
+        auto currentStateName = currentState.Name();
+        Wh_Log(L"Re-entering visual state %s", currentStateName.c_str());
+        if (VisualStateManager::GoToState(control, otherState.Name(), false)) {
+            VisualStateManager::GoToState(control, currentStateName, false);
+        }
+    }
+}
+
+// Setting a property replaces the value which a visual state's animation or
+// setter holds, which the state applies again only when it's entered anew.
+// Storyboards which animate a restored element are restarted. A setter's target
+// can't be read, so the setters are applied again by taking a control through
+// another state and back when its current state sets a property of a name
+// which was restored on the control or on an element of its template.
+void ReapplyVisualStates(std::vector<RestoredElement> const& restored) {
+    std::vector<std::pair<Controls::Control, std::unordered_set<std::wstring>>>
+        controls;
+    std::unordered_map<void*, size_t> controlIndexes;
+    auto addControl = [&](Controls::Control const& control,
+                          std::unordered_set<std::wstring> const& names) {
+        auto [it, inserted] = controlIndexes.try_emplace(
+            ObjectIdentity(control), controls.size());
+        if (inserted) {
+            controls.push_back({control, {}});
+        }
+        controls[it->second].second.insert(names.begin(), names.end());
+    };
+
+    for (const auto& [element, propertyNames] : restored) {
+        try {
+            if (auto control = element.try_as<Controls::Control>()) {
+                addControl(control, propertyNames);
+            }
+
+            for (auto parent = Media::VisualTreeHelper::GetParent(element);
+                 parent; parent = Media::VisualTreeHelper::GetParent(parent)) {
+                if (auto control = parent.try_as<Controls::Control>()) {
+                    addControl(control, propertyNames);
+                    break;
+                }
+            }
+        } catch (winrt::hresult_error const& ex) {
+            Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+        }
+    }
+
+    for (const auto& [control, names] : controls) {
+        try {
+            ReenterVisualStatesSettingAnyOf(control, names);
+        } catch (winrt::hresult_error const& ex) {
+            Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+        }
+    }
+
+    for (const auto& storyboard : StoryboardsAnimatingElements(restored)) {
         try {
             storyboard.Stop();
             storyboard.Begin();
@@ -21845,7 +21994,7 @@ void UninitializeSettingsAndTap() {
     auto elementsCustomizationState = std::move(*g_elementsCustomizationState);
     g_elementsCustomizationState.emplace();
 
-    std::vector<FrameworkElement> restoredElements;
+    std::vector<RestoredElement> restoredElements;
     restoredElements.reserve(elementsCustomizationState.size());
 
     for (const auto& [elementId, elementCustomizationState] :
@@ -21855,18 +22004,25 @@ void UninitializeSettingsAndTap() {
 
         RestoreCapturesForElement(element, elementCustomizationState);
 
+        RestoredElement restored{element};
         for (const auto& [visualStateGroup, stateIter] :
              elementCustomizationState.perVisualStateGroup) {
             RestoreCustomizationsForVisualStateGroup(
                 state, elementId, element, visualStateGroup, *stateIter);
+            for (const auto& [property, propertyCustomizationState] :
+                 stateIter->propertyCustomizationStates) {
+                if (auto name = GetPropertyName(property); !name.empty()) {
+                    restored.propertyNames.insert(std::move(name));
+                }
+            }
         }
 
         if (element) {
-            restoredElements.push_back(element);
+            restoredElements.push_back(std::move(restored));
         }
     }
 
-    RestartStoryboardsAnimatingElements(restoredElements);
+    ReapplyVisualStates(restoredElements);
 
     // Before g_elementTreeNodes, since the states hold the last strong refs to
     // the spine nodes.
