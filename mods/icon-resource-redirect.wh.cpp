@@ -2564,6 +2564,10 @@ bool IsIconThemeFolderValid(const std::filesystem::path& folderPath) {
            std::filesystem::is_regular_file(folderPath / L"theme.ini", ec);
 }
 
+std::wstring GetLastErrorTimeKey(std::wstring_view themeName) {
+    return L"lastErrorTime_" + std::wstring(themeName);
+}
+
 std::filesystem::path EnsureIconThemeAvailable(
     const std::filesystem::path& storagePath,
     std::wstring_view themeName,
@@ -2583,10 +2587,11 @@ std::filesystem::path EnsureIconThemeAvailable(
     }
 
     // Theme not available, need to find a usable folder and download.
-    WCHAR lastErrorThemeName[256];
-    Wh_GetStringValue(L"lastErrorThemeName", lastErrorThemeName,
-                      ARRAYSIZE(lastErrorThemeName));
-    if (lastErrorThemeName == themeName) {
+    auto lastErrorTimeKey = GetLastErrorTimeKey(themeName);
+    FILETIME filetimeLastError;
+    if (Wh_GetBinaryValue(lastErrorTimeKey.c_str(), &filetimeLastError,
+                          sizeof(filetimeLastError)) ==
+        sizeof(filetimeLastError)) {
         FILETIME filetimeNow;
         GetSystemTimeAsFileTime(&filetimeNow);
         ULARGE_INTEGER timeNow{
@@ -2595,8 +2600,8 @@ std::filesystem::path EnsureIconThemeAvailable(
         };
 
         ULARGE_INTEGER timeLastError{
-            .HighPart = (DWORD)Wh_GetIntValue(L"lastErrorTimeHigh", 0),
-            .LowPart = (DWORD)Wh_GetIntValue(L"lastErrorTimeLow", 0),
+            .HighPart = filetimeLastError.dwHighDateTime,
+            .LowPart = filetimeLastError.dwLowDateTime,
         };
 
         ULONGLONG elapsedSec =
@@ -2657,10 +2662,8 @@ std::filesystem::path EnsureIconThemeAvailable(
     if (!downloaded) {
         FILETIME filetimeNow;
         GetSystemTimeAsFileTime(&filetimeNow);
-        Wh_SetStringValue(L"lastErrorThemeName",
-                          std::wstring(themeName).c_str());
-        Wh_SetIntValue(L"lastErrorTimeHigh", (int)filetimeNow.dwHighDateTime);
-        Wh_SetIntValue(L"lastErrorTimeLow", (int)filetimeNow.dwLowDateTime);
+        Wh_SetBinaryValue(lastErrorTimeKey.c_str(), &filetimeNow,
+                          sizeof(filetimeNow));
         return std::filesystem::path();
     }
 
@@ -2703,7 +2706,7 @@ std::wstring GetIconThemePath(std::wstring_view iconTheme) {
     auto lockFilePath = storagePath / L"_lock";
 
     HANDLE lockFile = LockTempFileExclusive(lockFilePath.c_str(), 30000);
-    if (!lockFile) {
+    if (lockFile == INVALID_HANDLE_VALUE) {
         Wh_Log(L"LockTempFileExclusive failed");
         return std::wstring();
     }
@@ -3285,9 +3288,14 @@ BOOL Wh_ModSettingsChanged(BOOL* bReload) {
     // A settings change is an explicit user action, allow retrying a failed
     // download instead of waiting for the backoff to expire.
     if (DoesCurrentProcessOwnTaskbar()) {
-        Wh_DeleteValue(L"lastErrorThemeName");
-        Wh_DeleteValue(L"lastErrorTimeHigh");
-        Wh_DeleteValue(L"lastErrorTimeLow");
+        auto iconTheme = WindhawkUtils::StringSetting::make(L"iconTheme");
+        std::wstring_view iconThemeView = iconTheme.get();
+        auto iconThemeSepIt = iconThemeView.find(L"|");
+        if (iconThemeSepIt != iconThemeView.npos) {
+            Wh_DeleteValue(
+                GetLastErrorTimeKey(iconThemeView.substr(0, iconThemeSepIt))
+                    .c_str());
+        }
     }
 
     LoadSettings();
