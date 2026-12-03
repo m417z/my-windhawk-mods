@@ -9471,19 +9471,75 @@ void RestoreCustomizationsForVisualStateGroup(
     }
 }
 
+void* ObjectIdentity(winrt::Windows::Foundation::IUnknown const& object) {
+    return winrt::get_abi(object.as<winrt::Windows::Foundation::IUnknown>());
+}
+
 // Setting a property replaces the value which a visual state's animation holds,
 // which the state's storyboard applies again only when the state is entered
-// anew.
-void RestartCurrentStateStoryboard(VisualStateGroup const& visualStateGroup) {
-    try {
-        auto currentState = visualStateGroup.CurrentState();
-        auto storyboard = currentState ? currentState.Storyboard() : nullptr;
-        if (storyboard) {
+// anew. Restarts the storyboards of the current states which animate any of
+// `elements`. A storyboard names its targets in the namescope of the element
+// which has the visual state groups, which is the element itself or one of its
+// ancestors, such as its template's root.
+void RestartStoryboardsAnimatingElements(
+    std::vector<FrameworkElement> const& elements) {
+    std::unordered_set<void*> targets;
+    for (const auto& element : elements) {
+        targets.insert(ObjectIdentity(element));
+    }
+
+    std::vector<Media::Animation::Storyboard> storyboards;
+    std::unordered_set<void*> visited;
+    for (const auto& element : elements) {
+        try {
+            // An element visited before had its ancestors visited along with
+            // it.
+            for (DependencyObject node = element;
+                 node && visited.insert(ObjectIdentity(node)).second;
+                 node = Media::VisualTreeHelper::GetParent(node)) {
+                auto owner = node.try_as<FrameworkElement>();
+                if (!owner) {
+                    continue;
+                }
+
+                for (const auto& group :
+                     VisualStateManager::GetVisualStateGroups(owner)) {
+                    auto currentState = group.CurrentState();
+                    auto storyboard =
+                        currentState ? currentState.Storyboard() : nullptr;
+                    if (!storyboard) {
+                        continue;
+                    }
+
+                    for (const auto& timeline : storyboard.Children()) {
+                        auto targetName =
+                            Media::Animation::Storyboard::GetTargetName(
+                                timeline);
+                        if (targetName.empty()) {
+                            continue;
+                        }
+
+                        auto target = owner.FindName(targetName);
+                        if (target &&
+                            targets.contains(ObjectIdentity(target))) {
+                            storyboards.push_back(storyboard);
+                            break;
+                        }
+                    }
+                }
+            }
+        } catch (winrt::hresult_error const& ex) {
+            Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+        }
+    }
+
+    for (const auto& storyboard : storyboards) {
+        try {
             storyboard.Stop();
             storyboard.Begin();
+        } catch (winrt::hresult_error const& ex) {
+            Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
         }
-    } catch (winrt::hresult_error const& ex) {
-        Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
     }
 }
 
@@ -11344,7 +11400,8 @@ void UninitializeForCurrentThread() {
     auto elementsCustomizationState = std::move(g_elementsCustomizationState);
     g_elementsCustomizationState.clear();
 
-    std::unordered_set<VisualStateGroup> visualStateGroups;
+    std::vector<FrameworkElement> restoredElements;
+    restoredElements.reserve(elementsCustomizationState.size());
 
     for (const auto& [elementId, elementCustomizationState] :
          elementsCustomizationState) {
@@ -11357,15 +11414,14 @@ void UninitializeForCurrentThread() {
              elementCustomizationState.perVisualStateGroup) {
             RestoreCustomizationsForVisualStateGroup(
                 state, elementId, element, visualStateGroup, *stateIter);
-            if (visualStateGroup) {
-                visualStateGroups.insert(visualStateGroup);
-            }
+        }
+
+        if (element) {
+            restoredElements.push_back(element);
         }
     }
 
-    for (const auto& visualStateGroup : visualStateGroups) {
-        RestartCurrentStateStoryboard(visualStateGroup);
-    }
+    RestartStoryboardsAnimatingElements(restoredElements);
 
     // Before g_elementTreeNodes, since the states hold the last strong refs to
     // the spine nodes.
