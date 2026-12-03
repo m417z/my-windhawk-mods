@@ -11507,7 +11507,8 @@ struct ElementCustomizationRules {
 struct OriginalValue {
     winrt::Windows::Foundation::IInspectable value;
     Data::BindingBase binding{nullptr};
-    // A TemplateBinding, which reads back as nothing and can't be set again.
+    // A TemplateBinding to the templated parent's property of the same name,
+    // which reads back as nothing and can't be set again.
     bool templateBound = false;
 };
 
@@ -12251,6 +12252,11 @@ bool IsTranslationProperty(DependencyProperty const& property) {
     return property && winrt::get_abi(property) == g_translationProperty.load();
 }
 
+bool IsTemplateBoundToSameName(
+    FrameworkElement const& element,
+    DependencyProperty const& property,
+    winrt::Windows::Foundation::IInspectable const& value);
+
 OriginalValue ReadOriginalValue(DependencyObject elementDo,
                                 DependencyProperty property) {
     if (IsTranslationProperty(property)) {
@@ -12270,10 +12276,12 @@ OriginalValue ReadOriginalValue(DependencyObject elementDo,
     if (auto expression =
             element ? element.GetBindingExpression(property) : nullptr) {
         original.binding = expression.ParentBinding();
-    } else {
+    } else if (element) {
         // A null is taken to be an explicit one, which a binding mustn't
         // replace.
-        original.templateBound = original.value != nullptr;
+        original.templateBound =
+            original.value != nullptr &&
+            IsTemplateBoundToSameName(element, property, original.value);
     }
 
     return original;
@@ -17337,11 +17345,45 @@ bool IsTemplateBoundToOtherName(FrameworkElement const& element,
     return false;
 }
 
-// A TemplateBinding can't be set again, so a binding to the templated parent's
-// property of the same name stands in for one. It's kept only if it gives back
-// the value the property had, which also rules out most bindings to a property
-// of another name that IsTemplateBoundToOtherName doesn't know of.
-bool BindToTemplatedParent(
+// The binding IsTemplateBoundToSameName reads the templated parent's property
+// through is set on this stand-in, which leaves the element's own properties
+// alone. Registered on first use and never released, like the Translation
+// stand-in. Null if registering failed.
+DependencyProperty TemplatedParentValueProperty() {
+    static void* const abi = []() -> void* {
+        try {
+            return winrt::detach_abi(DependencyProperty::RegisterAttached(
+                L"WindhawkStylerTemplatedParentValue",
+                winrt::xaml_typename<
+                    winrt::Windows::Foundation::IInspectable>(),
+                winrt::xaml_typename<FrameworkElement>(),
+                PropertyMetadata(nullptr)));
+        } catch (winrt::hresult_error const& ex) {
+            Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+            return nullptr;
+        }
+    }();
+
+    DependencyProperty property{nullptr};
+    winrt::copy_from_abi(property, abi);
+    return property;
+}
+
+Data::Binding TemplatedParentBinding(std::wstring const& name) {
+    Data::RelativeSource relativeSource;
+    relativeSource.Mode(Data::RelativeSourceMode::TemplatedParent);
+    Data::Binding binding;
+    binding.RelativeSource(relativeSource);
+    binding.Path(PropertyPath(name));
+    return binding;
+}
+
+// Whether a TemplateBinding which gives the property `value` binds it to the
+// templated parent's property of the same name, which a binding can stand in
+// for when the property is restored. Checked while `value` is current, since
+// the templated parent's property can change before then, such as when the
+// templated parent's own style is restored first.
+bool IsTemplateBoundToSameName(
     FrameworkElement const& element,
     DependencyProperty const& property,
     winrt::Windows::Foundation::IInspectable const& value) {
@@ -17350,25 +17392,43 @@ bool BindToTemplatedParent(
         return false;
     }
 
+    auto templatedParentValueProperty = TemplatedParentValueProperty();
+    if (!templatedParentValueProperty) {
+        return false;
+    }
+
     try {
-        Data::RelativeSource relativeSource;
-        relativeSource.Mode(Data::RelativeSourceMode::TemplatedParent);
-        Data::Binding binding;
-        binding.RelativeSource(relativeSource);
-        binding.Path(PropertyPath(name));
-        element.SetBinding(property, binding);
-        if (SameLocalValue(element.GetAnimationBaseValue(property), value,
+        element.SetBinding(templatedParentValueProperty,
+                           TemplatedParentBinding(name));
+        auto templatedParentValue =
+            element.GetValue(templatedParentValueProperty);
+        element.ClearValue(templatedParentValueProperty);
+        if (SameLocalValue(templatedParentValue, value,
                            /*unknownBoxedValuesSame=*/false)) {
-            Wh_Log(L"Bound %s to the templated parent", name.c_str());
             return true;
         }
     } catch (winrt::hresult_error const& ex) {
         Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
     }
 
-    Wh_Log(L"Binding %s to the templated parent didn't give back its value",
+    Wh_Log(L"%s isn't bound to the templated parent's property of that name",
            name.c_str());
     return false;
+}
+
+// A TemplateBinding can't be set again, so a binding to the templated parent's
+// property of the same name stands in for one.
+bool BindToTemplatedParent(FrameworkElement const& element,
+                           DependencyProperty const& property) {
+    auto name = GetPropertyName(property);
+    try {
+        element.SetBinding(property, TemplatedParentBinding(name));
+        Wh_Log(L"Bound %s to the templated parent", name.c_str());
+        return true;
+    } catch (winrt::hresult_error const& ex) {
+        Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+        return false;
+    }
 }
 
 // Puts back the value the property had before the style. The target's image
@@ -17390,7 +17450,7 @@ void RestoreOriginalValue(DependencyObject elementDo,
     }
 
     if (element && originalValue.templateBound &&
-        BindToTemplatedParent(element, property, originalValue.value)) {
+        BindToTemplatedParent(element, property)) {
         return;
     }
 
@@ -18370,6 +18430,22 @@ void RestoreCustomizationsForVisualStateGroup(
         if (propState.originalValue) {
             RestoreOriginalValue(element, property, *propState.originalValue);
         }
+    }
+}
+
+// Setting a property replaces the value which a visual state's animation holds,
+// which the state's storyboard applies again only when the state is entered
+// anew.
+void RestartCurrentStateStoryboard(VisualStateGroup const& visualStateGroup) {
+    try {
+        auto currentState = visualStateGroup.CurrentState();
+        auto storyboard = currentState ? currentState.Storyboard() : nullptr;
+        if (storyboard) {
+            storyboard.Stop();
+            storyboard.Begin();
+        }
+    } catch (winrt::hresult_error const& ex) {
+        Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
     }
 }
 
@@ -21713,6 +21789,8 @@ void UninitializeSettingsAndTap() {
     auto elementsCustomizationState = std::move(*g_elementsCustomizationState);
     g_elementsCustomizationState.emplace();
 
+    std::unordered_set<VisualStateGroup> visualStateGroups;
+
     for (const auto& [elementId, elementCustomizationState] :
          elementsCustomizationState) {
         auto element = elementCustomizationState.element;
@@ -21724,7 +21802,14 @@ void UninitializeSettingsAndTap() {
              elementCustomizationState.perVisualStateGroup) {
             RestoreCustomizationsForVisualStateGroup(
                 state, elementId, element, visualStateGroup, *stateIter);
+            if (visualStateGroup) {
+                visualStateGroups.insert(visualStateGroup);
+            }
         }
+    }
+
+    for (const auto& visualStateGroup : visualStateGroups) {
+        RestartCurrentStateStoryboard(visualStateGroup);
     }
 
     // Before g_elementTreeNodes, since the states hold the last strong refs to
