@@ -4271,7 +4271,8 @@ void ForgetElementId(InstanceHandle handle);
 
 void ApplyCustomizations(ElementId elementId,
                          winrt::Windows::UI::Xaml::FrameworkElement element,
-                         PCWSTR fallbackClassName);
+                         PCWSTR fallbackClassName,
+                         bool waitForMeasure = true);
 void CleanupCustomizations(ElementId elementId);
 void QueueDiagnosticsRelease(InstanceHandle handle);
 
@@ -4854,6 +4855,7 @@ using namespace std::string_view_literals;
 #include <winrt/Windows.UI.Composition.h>
 #include <winrt/Windows.UI.Text.h>
 #include <winrt/Windows.UI.ViewManagement.h>
+#include <winrt/Windows.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Data.h>
 #include <winrt/Windows.UI.Xaml.Hosting.h>
@@ -5264,6 +5266,12 @@ struct ElementCustomizationState {
         VisualStateGroup,
         std::shared_ptr<ElementCustomizationStateForVisualStateGroup>>>
         perVisualStateGroup;
+
+    // Set while the styles wait for the element's first measure, see
+    // WaitForMeasureToApplyCustomizations.
+    FrameworkElement::Loading_revoker loadingRevoker;
+    FrameworkElement::Loading_revoker parentLoadingRevoker;
+    std::wstring waitingFallbackClassName;
 };
 
 thread_local std::unordered_map<ElementId, ElementCustomizationState>
@@ -12193,9 +12201,147 @@ void MarkIfInRecyclePool(ElementId elementId, FrameworkElement element) {
 void MergeResourceVariables();
 void EnsureResourceVariablesMerged();
 
+// The elements whose styles wait for their first measure, see
+// WaitForMeasureToApplyCustomizations. A one-shot timer applies the styles of
+// those still waiting from the dispatcher, for an element which isn't measured,
+// such as a collapsed one.
+thread_local std::vector<ElementId> g_elementsWaitingForMeasure;
+thread_local winrt::Windows::System::DispatcherQueueTimer g_waitForMeasureTimer{
+    nullptr};
+thread_local winrt::Windows::System::DispatcherQueueTimer::Tick_revoker
+    g_waitForMeasureTimerTickRevoker;
+
+void ApplyCustomizationsAfterWait(ElementId elementId) {
+    auto it = g_elementsCustomizationState.find(elementId);
+    if (it == g_elementsCustomizationState.end() ||
+        !it->second.loadingRevoker) {
+        return;
+    }
+
+    auto element = it->second.element;
+    auto fallbackClassName = std::move(it->second.waitingFallbackClassName);
+    it->second.loadingRevoker.revoke();
+    it->second.parentLoadingRevoker.revoke();
+
+    try {
+        ApplyCustomizations(
+            elementId, element,
+            fallbackClassName.empty() ? nullptr : fallbackClassName.c_str(),
+            /*waitForMeasure=*/false);
+    } catch (...) {
+        Wh_Log(L"Error %08X", winrt::to_hresult());
+    }
+}
+
+void DrainElementsWaitingForMeasure() {
+    auto waiting = std::move(g_elementsWaitingForMeasure);
+    g_elementsWaitingForMeasure.clear();
+
+    for (ElementId elementId : waiting) {
+        ApplyCustomizationsAfterWait(elementId);
+    }
+}
+
+bool IsLaidOut(FrameworkElement const& element) {
+    return Controls::Primitives::LayoutInformation::GetLayoutSlot(element) !=
+           winrt::Windows::Foundation::Rect{};
+}
+
+// XAML attaches the TemplateBindings of a template it applies in the live tree
+// only after reporting the template's elements, and skips a property which has
+// a local value by then. Such a template is applied when the control is first
+// measured, so the styles of an element which hasn't been laid out yet, and
+// whose parent is new as well or is a control, wait for the element's first
+// measure, which comes after the bindings attach and before the element is
+// rendered. Returns false if the styles are to be applied now.
+bool WaitForMeasureToApplyCustomizations(
+    ElementId elementId,
+    FrameworkElement const& element,
+    PCWSTR fallbackClassName,
+    ElementCustomizationState& elementCustomizationState) {
+    if (IsLaidOut(element)) {
+        return false;
+    }
+
+    auto parent =
+        Media::VisualTreeHelper::GetParent(element).try_as<FrameworkElement>();
+    if (!parent) {
+        return false;
+    }
+
+    bool newParent = !IsLaidOut(parent);
+    if (!newParent && !parent.try_as<Controls::Control>()) {
+        return false;
+    }
+
+    try {
+        if (!g_waitForMeasureTimer) {
+            auto dispatcherQueue =
+                winrt::Windows::System::DispatcherQueue::GetForCurrentThread();
+            if (!dispatcherQueue) {
+                return false;
+            }
+
+            g_waitForMeasureTimer = dispatcherQueue.CreateTimer();
+            g_waitForMeasureTimer.IsRepeating(false);
+            g_waitForMeasureTimerTickRevoker = g_waitForMeasureTimer.Tick(
+                winrt::auto_revoke,
+                [](winrt::Windows::System::DispatcherQueueTimer const&,
+                   winrt::Windows::Foundation::IInspectable const&) {
+                    DrainElementsWaitingForMeasure();
+                });
+        }
+
+        if (g_elementsWaitingForMeasure.empty()) {
+            g_waitForMeasureTimer.Interval(std::chrono::milliseconds{0});
+            g_waitForMeasureTimer.Start();
+        }
+    } catch (winrt::hresult_error const& ex) {
+        Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+        return false;
+    }
+
+    // XAML raises Loading as an element's first measure begins, after its
+    // visibility is checked and while its parent lays out its children, so a
+    // style which changes those is only in time if applied as the parent's
+    // measure begins. A new parent which is already being measured, such as a
+    // panel creating its items, doesn't raise it again.
+    auto onLoading = [elementId](
+                         FrameworkElement const&,
+                         winrt::Windows::Foundation::IInspectable const&) {
+        ApplyCustomizationsAfterWait(elementId);
+    };
+    elementCustomizationState.loadingRevoker =
+        element.Loading(winrt::auto_revoke, onLoading);
+    if (newParent) {
+        elementCustomizationState.parentLoadingRevoker =
+            parent.Loading(winrt::auto_revoke, onLoading);
+    }
+    elementCustomizationState.waitingFallbackClassName =
+        fallbackClassName ? fallbackClassName : L"";
+    g_elementsWaitingForMeasure.push_back(elementId);
+    return true;
+}
+
+void StopWaitingForMeasure() {
+    ResetThreadLocal(g_elementsWaitingForMeasure);
+
+    if (g_waitForMeasureTimer) {
+        try {
+            g_waitForMeasureTimer.Stop();
+        } catch (winrt::hresult_error const& ex) {
+            Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+        }
+    }
+
+    g_waitForMeasureTimerTickRevoker.revoke();
+    g_waitForMeasureTimer = nullptr;
+}
+
 void ApplyCustomizations(ElementId elementId,
                          FrameworkElement element,
-                         PCWSTR fallbackClassName) {
+                         PCWSTR fallbackClassName,
+                         bool waitForMeasure) {
     // The app's resources can be reset during initialization, even after the
     // first element is added, so the resource variables are merged on the
     // first element add and verified on subsequent ones.
@@ -12232,6 +12378,15 @@ void ApplyCustomizations(ElementId elementId,
 
     elementCustomizationState.element = element;
     elementCustomizationState.perVisualStateGroup.clear();
+    elementCustomizationState.loadingRevoker.revoke();
+    elementCustomizationState.parentLoadingRevoker.revoke();
+
+    if (waitForMeasure &&
+        WaitForMeasureToApplyCustomizations(
+            elementId, element, fallbackClassName, elementCustomizationState)) {
+        Wh_Log(L"Waiting for the element's first measure");
+        return;
+    }
 
     // Elements that neither capture nor consume a variable pay nothing. The
     // rest get their spine now that the element has been matched; if it isn't
@@ -13483,9 +13638,10 @@ void UninitializeForCurrentThread() {
     StopImageLoadRetriesForCurrentThread();
 
     // Before the teardown below, so that no recycling callback can fire into
-    // half-cleared state, and no pending release can consult state which is
-    // being cleared.
+    // half-cleared state, and no pending release or apply can consult state
+    // which is being cleared.
     StopDiagnosticsReleases();
+    StopWaitingForMeasure();
     StopRecycledItemCapturesRefresh();
     ResetThreadLocal(g_virtualizingRepeaters);
     ResetThreadLocal(g_recycledElements);
