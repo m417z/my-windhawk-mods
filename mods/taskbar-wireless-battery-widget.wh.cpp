@@ -113,6 +113,9 @@ devices twice.
   receiver is asked every 10 minutes, also after a failed query.
 - AirPods are read by the mod's own receiver, which is off by default (see
   below).
+- The phone's battery is read from Phone Link's card by its layout and icons
+  rather than its English and Japanese text, so it works with any Windows
+  display language and regional format.
 - The taskbar widget is part of the taskbar's layout, not a window placed over
   the taskbar, so the task buttons and the tray make room for it.
 - BatteryHub's app features, such as battery history, alert rules, renaming
@@ -221,6 +224,8 @@ AirPods protocol reference: [SpriteOvO/AirPodsDesktop](https://github.com/Sprite
 //  * The BlackShark V3 / V3 X rate limit also applies to queries that fail, and the ATK Z87 receiver is
 //    not asked again 30 s after a failed query.
 //  * A device missing from a poll is not asked again at once; its last value stays shown for one more poll.
+//  * The Phone Link card is read from its layout, percent text and battery icon instead of its English and
+//    Japanese text, so any display language and regional format works.
 //  * The full-charge state, the per-bud Fast Pair details and the app features (history, alerts, renaming,
 //    updates) are not included; the display and the AirPods reader are the mod's own.
 
@@ -232,6 +237,7 @@ AirPods protocol reference: [SpriteOvO/AirPodsDesktop](https://github.com/Sprite
 #include <hidsdi.h>
 #include <hidpi.h>
 #include <algorithm>
+#include <appmodel.h>
 #include <array>
 #include <atomic>
 #include <batclass.h>
@@ -9318,10 +9324,9 @@ void PollNzxt(PollContext& ctx) {
 
 void PollNzxt(PollContext& ctx) { wb_driver_nzxt::PollNzxt(ctx); }
 namespace wb_driver_phonelink {
-// Microsoft Phone Link stores a localized Adaptive Card in its package folder.
-// The card contains the phone connection status and battery information.
-// Supports English and Japanese connection messages and battery tooltips.
-// Reads localized fields from the JSON card layout; rejects malformed or ambiguous readings.
+// Microsoft Phone Link stores the phone card of the Start menu, an Adaptive Card, in its package folder.
+// The card's text is localized, so the reading comes from the card's layout, its percent text and its
+// battery icon. Malformed or ambiguous cards are rejected.
 // The file is an undocumented Phone Link implementation detail.
 // Read-only, no device or network access.
 
@@ -9329,6 +9334,13 @@ namespace PhoneLink {
 struct Reading {
     std::wstring name;
     int percent = -1;
+    bool charging = false;
+};
+
+// One of the package's battery icons (Assets\Widgets\MobBattery*.png), which the card embeds as a data URI.
+struct BatteryIcon {
+    std::string png;
+    int step = -1;  // the level in tens, as Phone Link rounds it: (percent + 5) / 10
     bool charging = false;
 };
 namespace Detail {
@@ -9478,98 +9490,167 @@ inline const std::wstring* Field(const Value& v, const wchar_t* key) {
 }
 } // namespace Detail
 
-inline bool ConnectedPhoneName(const std::wstring& speak,
-                               std::wstring& name) {
-    const wchar_t* suffixes[] = {
-        L" - Connected to your PC",
-        L" - PC \u306B\u63A5\u7D9A\u3057\u307E\u3057\u305F"
+// The number of a percent formatted by .NET's "P0" in any culture: ASCII digits next to a percent sign,
+// possibly separated by spaces or direction marks ("71%", "71 %", "%71", "71\u066A"). -1 unless the
+// text holds exactly one such number, up to 100.
+inline int FindPercent(const std::wstring& text) {
+    auto isDigit = [](wchar_t c) { return c >= L'0' && c <= L'9'; };
+    auto isGap = [](wchar_t c) {
+        return c == L' ' || c == L'\u00A0' || c == L'\u202F' || c == L'\u200E' || c == L'\u200F' || c == L'\u061C';
     };
-
-    for (const wchar_t* suffix : suffixes) {
-        const std::wstring ending(suffix);
-
-        if (speak.size() > ending.size() &&
-            speak.compare(speak.size() - ending.size(),
-                          ending.size(), ending) == 0) {
-            name = speak.substr(0, speak.size() - ending.size());
-            return !name.empty();
+    auto isSign = [](wchar_t c) { return c == L'%' || c == L'\u066A' || c == L'\uFE6A' || c == L'\uFF05'; };
+    int value = -1, count = 0;
+    for (size_t i = 0; i < text.size();) {
+        if (!isDigit(text[i])) {
+            ++i;
+            continue;
         }
+        size_t end = i;
+        while (end < text.size() && isDigit(text[end])) ++end;
+        size_t after = end, before = i;
+        while (after < text.size() && isGap(text[after])) ++after;
+        while (before > 0 && isGap(text[before - 1])) --before;
+        if ((after < text.size() && isSign(text[after])) || (before > 0 && isSign(text[before - 1]))) {
+            ++count;
+            value = end - i <= 3 ? std::stoi(text.substr(i, end - i)) : 101;
+        }
+        i = end;
     }
-
-    return false;
+    return count == 1 && value <= 100 ? value : -1;
 }
 
-inline int BatteryFromTooltip(const std::wstring& tooltip,
-                              bool& charging) {
-    const std::wstring english = L"Battery ";
-    const std::wstring japanese = L"\u30D0\u30C3\u30C6\u30EA\u30FC \u6B8B\u91CF ";
-
-    bool en = tooltip.compare(0, english.size(), english) == 0;
-    bool ja = tooltip.compare(0, japanese.size(), japanese) == 0;
-
-    if (!en && !ja) return -1;
-
-    size_t start = en ? english.size() : japanese.size();
-    size_t end = start;
-
-    while (end < tooltip.size() &&
-           tooltip[end] >= L'0' && tooltip[end] <= L'9' &&
-           end - start < 3) {
-        ++end;
+inline bool DecodeBase64(const std::wstring& in, size_t from, std::string& out) {
+    out.clear();
+    unsigned acc = 0;
+    int bits = 0;
+    for (size_t i = from; i < in.size() && in[i] != L'='; ++i) {
+        wchar_t c = in[i];
+        unsigned v;
+        if (c >= L'A' && c <= L'Z') v = c - L'A';
+        else if (c >= L'a' && c <= L'z') v = c - L'a' + 26;
+        else if (c >= L'0' && c <= L'9') v = c - L'0' + 52;
+        else if (c == L'+') v = 62;
+        else if (c == L'/') v = 63;
+        else return false;
+        acc = ((acc << 6) | v) & 0xFFFFFF;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out += static_cast<char>((acc >> bits) & 0xFF);
+        }
     }
-
-    if (end == start || end >= tooltip.size() ||
-        tooltip[end] != L'%') return -1;
-
-    int level = std::stoi(tooltip.substr(start, end - start));
-    if (level > 100) return -1;
-
-    const std::wstring remainder = tooltip.substr(end + 1);
-
-    if (en) {
-        if (remainder != L" remaining" &&
-            remainder != L" remaining, charging")
-            return -1;
-
-        charging = remainder == L" remaining, charging";
-    } else {
-        if (!remainder.empty()) return -1;
-        charging = false;  // Charging state not established for Japanese cards.
-    }
-
-    return level;
+    return !out.empty();
 }
 
 namespace Detail {
-inline void Battery(const Value& value,bool japanese,int& percent,bool& charging,bool& ambiguous){
-    if(value.kind==L'['){for(const auto& child:value.array)Battery(child,japanese,percent,charging,ambiguous);return;}
-    if(value.kind!=L'{')return;
-    const auto* type=Field(value,L"type");
-    if(type && *type!=L"AdaptiveCard" && *type!=L"Container" && *type!=L"ColumnSet" && *type!=L"Column" && *type!=L"TextBlock" && *type!=L"Image")return;
-    if(const auto* tooltip=Field(value,L"tooltip")){
-        bool ja=tooltip->rfind(L"\u30D0\u30C3\u30C6\u30EA\u30FC \u6B8B\u91CF ",0)==0, charge=false;
-        int n=ja==japanese?BatteryFromTooltip(*tooltip,charge):-1;
-        const auto* text=Field(value,L"text");
-        if(n>=0 && (!text || *text==std::to_wstring(n)+L"%")){
-            if(percent>=0 && (percent!=n||charging!=charge))ambiguous=true;
-            percent=n;charging=charge;
-        }
+inline const Value* Child(const Value& v, const wchar_t* key) {
+    auto i = v.object.find(key);
+    return i != v.object.end() ? &i->second : nullptr;
+}
+
+constexpr wchar_t kPngDataUri[] = L"data:image/png;base64,";
+
+struct Layout {
+    std::vector<std::pair<const std::wstring*, const std::wstring*>> images;  // tooltip, PNG data URI
+    std::map<std::wstring, int> percents;  // container tooltip -> percent of its only TextBlock
+};
+
+// Walks only the layout fields (body, items, columns), never actions or metadata.
+inline void Collect(const Value& v, Layout& layout) {
+    if (v.kind == L'[') {
+        for (const auto& child : v.array) Collect(child, layout);
+        return;
     }
-    // Only traverse card layout fields, never actions, arbitrary metadata or notification payloads.
-    for(const wchar_t* field:{L"body",L"items",L"columns"}){auto i=value.object.find(field);if(i!=value.object.end())Battery(i->second,japanese,percent,charging,ambiguous);}
+    const auto* type = Field(v, L"type");
+    if (!type) return;
+    const auto* tooltip = Field(v, L"tooltip");
+    if (*type == L"Image") {
+        const auto* url = Field(v, L"url");
+        if (tooltip && url && url->rfind(kPngDataUri, 0) == 0) layout.images.push_back({ tooltip, url });
+        return;
+    }
+    if (*type != L"AdaptiveCard" && *type != L"Container" && *type != L"ColumnSet" && *type != L"Column") return;
+    const auto* items = Child(v, L"items");
+    if (*type == L"Container" && tooltip && items && items->array.size() == 1) {
+        const auto* itemType = Field(items->array[0], L"type");
+        const auto* text = Field(items->array[0], L"text");
+        int percent = itemType && *itemType == L"TextBlock" && text ? FindPercent(*text) : -1;
+        if (percent >= 0) layout.percents.emplace(*tooltip, percent);
+    }
+    for (const wchar_t* field : { L"body", L"items", L"columns" })
+        if (const auto* child = Child(v, field)) Collect(*child, layout);
 }
 } // namespace Detail
-inline bool Parse(const std::wstring& json,Reading& out){
-    Detail::Value root;
-    if(!Detail::Parser(json).Parse(root)||root.kind!=L'{')return false;
-    const auto* speak=Detail::Field(root,L"speak");Reading parsed;
-    if(!speak||!ConnectedPhoneName(*speak,parsed.name))return false;
-    const std::wstring suffix=L" - PC \u306B\u63A5\u7D9A\u3057\u307E\u3057\u305F";
-    bool ja=speak->size()>=suffix.size() && speak->compare(speak->size()-suffix.size(),suffix.size(),suffix)==0;
-    bool ambiguous=false;
-    Detail::Battery(root,ja,parsed.percent,parsed.charging,ambiguous);
-    if(ambiguous||parsed.percent<0)return false;
-    out=std::move(parsed);return true;
+
+// Phone Link writes either the expanded card, or the card's template with the values in "$data".
+inline bool Parse(const std::wstring& json, const std::vector<BatteryIcon>& icons, Reading& out) {
+    using namespace Detail;
+    Value root;
+    if (!Parser(json).Parse(root) || root.kind != L'{') return false;
+    Reading parsed;
+    int step = -1;
+    if (const auto* data = Child(root, L"$data")) {
+        // The battery glyph is Segoe Fluent's MobBattery0-10, MobBatteryCharging0-10 or MobBatterySaver0-10,
+        // or MobBatteryUnknown (U+EC02) while the phone is disconnected.
+        const auto* device = Child(*data, L"device");
+        const auto* indicators = device ? Child(*device, L"indicators") : nullptr;
+        const auto* glyph = indicators ? Field(*indicators, L"batteryIcon") : nullptr;
+        const auto* text = indicators ? Field(*indicators, L"batteryPercent") : nullptr;
+        if (!glyph || glyph->size() != 1 || (*glyph)[0] < 0xEBA0 || (*glyph)[0] > 0xEBC0 || !text) return false;
+        step = ((*glyph)[0] - 0xEBA0) % 11;
+        parsed.charging = (*glyph)[0] >= 0xEBAB && (*glyph)[0] <= 0xEBB5;
+        parsed.percent = FindPercent(*text);
+        if (const auto* name = Field(*device, L"name")) parsed.name = *name;
+    } else {
+        Layout layout;
+        Collect(root, layout);
+        // The battery icon is the image that is one of the package's battery icons, or failing that, the image
+        // that shares its tooltip with the percent text.
+        const std::wstring* tooltip = nullptr;
+        int matches = 0;
+        for (const auto& [imageTooltip, url] : layout.images) {
+            std::string png;
+            if (icons.empty() || !DecodeBase64(*url, wcslen(kPngDataUri), png)) continue;
+            auto icon = std::find_if(icons.begin(), icons.end(), [&](const BatteryIcon& i) { return i.png == png; });
+            if (icon == icons.end()) continue;
+            step = icon->step;
+            parsed.charging = icon->charging;
+            tooltip = imageTooltip;
+            ++matches;
+        }
+        if (matches == 0) {
+            for (const auto& [imageTooltip, url] : layout.images) {
+                if (layout.percents.count(*imageTooltip)) {
+                    tooltip = imageTooltip;
+                    ++matches;
+                }
+            }
+        }
+        if (matches != 1) return false;
+        // Actionable indicators have no percent text, and their tooltip holds the percent, except at 100% while
+        // not charging ("Battery fully charged").
+        auto percent = layout.percents.find(*tooltip);
+        parsed.percent = percent != layout.percents.end() ? percent->second : FindPercent(*tooltip);
+        if (parsed.percent < 0 && step == 10) parsed.percent = 100;
+        // The phone's name is the card's only top-level text.
+        if (const auto* body = Child(root, L"body")) {
+            const std::wstring* name = nullptr;
+            int texts = 0;
+            for (const auto& item : body->array) {
+                const auto* type = Field(item, L"type");
+                const auto* text = Field(item, L"text");
+                if (type && *type == L"TextBlock" && text) {
+                    name = text;
+                    ++texts;
+                }
+            }
+            if (texts == 1) parsed.name = *name;
+        }
+    }
+    if (parsed.percent < 0 || (step >= 0 && (parsed.percent + 5) / 10 != step)) return false;
+    if (parsed.name.empty()) parsed.name = L"Phone";
+    out = std::move(parsed);
+    return true;
 }
 } // namespace PhoneLink
 
@@ -9578,25 +9659,78 @@ namespace {
 // A card that has not been rewritten for this long is shown dimmed, as a last known value.
 constexpr ULONGLONG kStaleSec = 3 * 60 * 60;
 
-bool ReadUtf8File(const std::wstring& path, std::wstring& out, FILETIME& written) {
+constexpr wchar_t kPackageFamily[] = L"Microsoft.YourPhone_8wekyb3d8bbwe";
+
+bool ReadFileBytes(const std::wstring& path, std::string& bytes, FILETIME* written = nullptr) {
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     LARGE_INTEGER size{};
-    bool ok = GetFileSizeEx(h, &size) && size.QuadPart > 0 && size.QuadPart < 4 * 1024 * 1024 && GetFileTime(h, nullptr, nullptr, &written);
-    std::string bytes;
+    bool ok = GetFileSizeEx(h, &size) && size.QuadPart > 0 && size.QuadPart < 4 * 1024 * 1024 &&
+              (!written || GetFileTime(h, nullptr, nullptr, written));
     if (ok) {
         bytes.resize((size_t)size.QuadPart);
         DWORD got = 0;
         ok = ReadFile(h, bytes.data(), (DWORD)bytes.size(), &got, nullptr) && got == bytes.size();
     }
     CloseHandle(h);
-    if (!ok) return false;
+    return ok;
+}
+
+bool ReadUtf8File(const std::wstring& path, std::wstring& out, FILETIME& written) {
+    std::string bytes;
+    if (!ReadFileBytes(path, bytes, &written)) return false;
     int n = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), (int)bytes.size(), nullptr, 0);
     if (n <= 0) return false;
     out.resize(n);
     MultiByteToWideChar(CP_UTF8, 0, bytes.data(), (int)bytes.size(), out.data(), n);
     return true;
+}
+
+// The battery icons of the installed Phone Link package, loaded again when the package changes.
+const std::vector<PhoneLink::BatteryIcon>& BatteryIcons() {
+    static std::wstring loadedPackage;
+    static std::vector<PhoneLink::BatteryIcon> icons;
+
+    std::wstring package;
+    UINT32 count = 0, length = 0;
+    if (GetPackagesByPackageFamily(kPackageFamily, &count, nullptr, &length, nullptr) == ERROR_INSUFFICIENT_BUFFER && count) {
+        std::vector<PWSTR> names(count);
+        std::vector<wchar_t> buffer(length);
+        if (GetPackagesByPackageFamily(kPackageFamily, &count, names.data(), &length, buffer.data()) == ERROR_SUCCESS && count)
+            package = names[0];
+    }
+    if (package == loadedPackage) return icons;
+    icons.clear();
+    loadedPackage.clear();
+    UINT32 pathLength = 0;
+    if (package.empty() || GetPackagePathByFullName(package.c_str(), &pathLength, nullptr) != ERROR_INSUFFICIENT_BUFFER) return icons;
+    std::wstring dir(pathLength, L'\0');
+    if (GetPackagePathByFullName(package.c_str(), &pathLength, dir.data()) != ERROR_SUCCESS) return icons;
+    dir.resize(wcslen(dir.c_str()));
+    dir += L"\\Assets\\Widgets\\";
+
+    // MobBattery<step>_<theme>.png, MobBatteryCharging<step>_<theme>.png and MobBatterySaver<step>_<theme>.png.
+    WIN32_FIND_DATAW fd;
+    HANDLE find = FindFirstFileW((dir + L"MobBattery*.png").c_str(), &fd);
+    if (find == INVALID_HANDLE_VALUE) return icons;
+    do {
+        std::wstring kind = fd.cFileName + wcslen(L"MobBattery");
+        PhoneLink::BatteryIcon icon;
+        if (kind.rfind(L"Charging", 0) == 0) {
+            icon.charging = true;
+            kind.erase(0, wcslen(L"Charging"));
+        } else if (kind.rfind(L"Saver", 0) == 0) {
+            kind.erase(0, wcslen(L"Saver"));
+        }
+        wchar_t* end = nullptr;
+        icon.step = (int)wcstol(kind.c_str(), &end, 10);
+        if (end == kind.c_str() || *end != L'_' || icon.step < 0 || icon.step > 10) continue;
+        if (ReadFileBytes(dir + fd.cFileName, icon.png)) icons.push_back(std::move(icon));
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+    if (!icons.empty()) loadedPackage = package;
+    return icons;
 }
 }  // namespace
 
@@ -9604,7 +9738,7 @@ void PollPhoneLink(PollContext& ctx) {
     wchar_t base[MAX_PATH];
     DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
     if (!n || n >= MAX_PATH) return;
-    std::wstring path = std::wstring(base) + L"\\Packages\\Microsoft.YourPhone_8wekyb3d8bbwe\\LocalState\\StartMenu\\StartMenuCompanion.json";
+    std::wstring path = std::wstring(base) + L"\\Packages\\" + kPackageFamily + L"\\LocalState\\StartMenu\\StartMenuCompanion.json";
 
     std::wstring json;
     FILETIME written{};
@@ -9613,7 +9747,7 @@ void PollPhoneLink(PollContext& ctx) {
         return;
 
     PhoneLink::Reading reading;
-    if (!PhoneLink::Parse(json, reading))
+    if (!PhoneLink::Parse(json, BatteryIcons(), reading))
         return;
 
     FILETIME now{};
