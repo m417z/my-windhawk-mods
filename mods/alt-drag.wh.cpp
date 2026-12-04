@@ -2747,6 +2747,10 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved) {
             break;
 
         case DLL_THREAD_DETACH:
+            if (g_threadDrag.dragged) {
+                AnnounceDragEnd(g_threadDrag.hold.hRootWnd);
+            }
+
             if (g_getMessageHook || g_callWndProcHook) {
                 std::lock_guard<std::mutex> guard(g_allThreadHooksMutex);
 
