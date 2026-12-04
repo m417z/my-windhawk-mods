@@ -231,6 +231,12 @@ Window Arrangement to a different key, or change the key used by this mod.
 // a drag is therefore masked by a low level keyboard hook of the thread
 // running the drag, the way AutoHotkey masks menu keys: it's swallowed and
 // sent again behind a tap of an unassigned key.
+//
+// The system loop raises EVENT_SYSTEM_MOVESIZESTART and MOVESIZEEND, which
+// window managers, tiling ones in particular, take as the user's drag and keep
+// away from the window for its length. A drag done with SetWindowPos raises
+// them as well, from the thread running it, or such a manager takes each move
+// for the program's own and puts the window back.
 
 #include <commctrl.h>
 
@@ -340,6 +346,38 @@ thread_local struct {
     bool dragged;
     DragHold hold;
 } g_threadDrag;
+
+// The root windows of drags done with SetWindowPos which were announced to
+// window managers with EVENT_SYSTEM_MOVESIZESTART, as the system loop does, and
+// are yet to get the EVENT_SYSTEM_MOVESIZEEND which pairs with it: a manager
+// which keeps away from a window between the two would otherwise do so for
+// good. Global so that uninit can end the drags of any thread.
+std::mutex g_announcedDragsMutex;
+std::unordered_set<HWND> g_announcedDrags;
+
+void AnnounceDragStart(HWND hRootWnd) {
+    {
+        std::lock_guard<std::mutex> guard(g_announcedDragsMutex);
+        if (!g_announcedDrags.insert(hRootWnd).second) {
+            return;
+        }
+    }
+
+    NotifyWinEvent(EVENT_SYSTEM_MOVESIZESTART, hRootWnd, OBJID_WINDOW,
+                   CHILDID_SELF);
+}
+
+void AnnounceDragEnd(HWND hRootWnd) {
+    {
+        std::lock_guard<std::mutex> guard(g_announcedDragsMutex);
+        if (!g_announcedDrags.erase(hRootWnd)) {
+            return;
+        }
+    }
+
+    NotifyWinEvent(EVENT_SYSTEM_MOVESIZEEND, hRootWnd, OBJID_WINDOW,
+                   CHILDID_SELF);
+}
 
 // The resize from the center this thread's size loop runs, from the request
 // until the loop ends. It's kept apart from g_loop, which is reset by the
@@ -1178,6 +1216,10 @@ void OnLoopOver() {
 // Clears the drag this thread runs itself, and puts back the cursor the drag
 // replaced.
 void EndThreadDrag() {
+    if (g_threadDrag.dragged) {
+        AnnounceDragEnd(g_threadDrag.hold.hRootWnd);
+    }
+
     g_threadDrag = {};
     RestoreCursorAfterDrag();
 }
@@ -1205,6 +1247,7 @@ bool OnThreadDragMessageRemoved(MSG* msg) {
                    (DWORD)(ULONG_PTR)hold.hRootWnd);
             g_threadDrag.dragged = true;
             TakeHold(&g_threadDrag.hold);
+            AnnounceDragStart(hold.hRootWnd);
             MaskWinKeyReleaseIfNeeded(hold.command);
         }
 
@@ -1251,6 +1294,11 @@ bool StartDrag(HWND hRootWnd, UINT command, int button, POINT pt) {
            NameOfCommand(command), (DWORD)(ULONG_PTR)hRootWnd);
 
     g_cursorBeforeDrag = {};
+
+    // A drag of this thread still on has lost its release.
+    if (g_threadDrag.dragged) {
+        AnnounceDragEnd(g_threadDrag.hold.hRootWnd);
+    }
 
     g_threadDrag = {
         .button = button,
@@ -2081,6 +2129,10 @@ void KillLowLevelDelayTimer() {
 }
 
 void ResetLowLevelDragState() {
+    if (g_llDragSetUp) {
+        AnnounceDragEnd(g_llHold.hRootWnd);
+    }
+
     g_llRootWnd = nullptr;
     g_llButton = 0;
     g_llDragging = false;
@@ -2295,6 +2347,7 @@ void BeginLowLevelDrag(POINT pt) {
 // window commonly is.
 void SetUpLowLevelDrag() {
     TakeHold(&g_llHold);
+    AnnounceDragStart(g_llHold.hRootWnd);
 
     // The press was swallowed, so the window wasn't brought to the front the
     // way a click on it would have been. Allowed because the process holding
@@ -2714,6 +2767,10 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved) {
 
                 if (g_lowLevelMouseHook &&
                     GetCurrentThreadId() == g_lowLevelMouseHookThreadId) {
+                    if (g_llDragSetUp) {
+                        AnnounceDragEnd(g_llHold.hRootWnd);
+                    }
+
                     g_lowLevelMouseHook = nullptr;
                     g_llRootWnd = nullptr;
                     g_llButton = 0;
@@ -2887,6 +2944,19 @@ void Wh_ModUninit() {
 
     while (g_hookRefCount > 0) {
         Sleep(200);
+    }
+
+    // With the hooks gone, the drags still on are over.
+    std::unordered_set<HWND> announcedDrags;
+    {
+        std::lock_guard<std::mutex> guard(g_announcedDragsMutex);
+        announcedDrags = std::move(g_announcedDrags);
+        g_announcedDrags.clear();
+    }
+
+    for (HWND hWnd : announcedDrags) {
+        NotifyWinEvent(EVENT_SYSTEM_MOVESIZEEND, hWnd, OBJID_WINDOW,
+                       CHILDID_SELF);
     }
 
     // With the hooks gone, no window is marked from here on.
