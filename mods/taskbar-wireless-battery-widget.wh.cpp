@@ -10,7 +10,7 @@
 // @include         windhawk.exe
 // @include         explorer.exe
 // @license         GPL-3.0-or-later
-// @compilerOptions -lhid -lsetupapi -lcfgmgr32 -lole32 -loleaut32 -lcomctl32 -lgdi32 -lruntimeobject -lshell32 -ladvapi32
+// @compilerOptions -lhid -lsetupapi -lcfgmgr32 -lole32 -loleaut32 -lcomctl32 -lgdi32 -lruntimeobject -lshell32 -ladvapi32 -lws2_32
 // ==/WindhawkMod==
 
 // Source code is published under The GNU General Public License v3.0 or later.
@@ -82,6 +82,10 @@ devices twice.
   LIGHTSPEED dongle (046D:0ADF). Its level is estimated from the battery
   voltage and reads high while charging, and charging is inferred from a rising
   voltage.
+- Sony Bluetooth headphones and earbuds, such as the WH-1000XM3, are only
+  asked for their battery level when enabled in settings, at most every 5
+  minutes, over the Bluetooth channel of the Sony Headphones Connect app. They
+  may not answer while that app on a phone is connected to them.
 - Standard Bluetooth battery readings depend on what Windows exposes.
 - A phone's battery is read from the status file of Microsoft Phone Link, when
   Phone Link is set up. The phone itself isn't contacted.
@@ -106,12 +110,12 @@ devices twice.
 - Not included: drivers that switch a device to another mode or need
   keep-alive traffic (e.g. Razer Barracuda X (2022), Razer BlackShark V2 Pro
   (2023), Logitech G435 on its older dongle, Turtle Beach), drivers that hold
-  Bluetooth connections (Galaxy Buds, Nothing Ear, Sony and Soundcore
-  headphones, Steam Controller, GameSir Cyclone Pro), Google Fast Pair earbud
-  details, the HeadsetControl integration, BatteryHub's optional auto-detection
-  of shared protocol families, and drivers that query many products of a shared
-  vendor ID or haven't been reviewed for the mod yet (e.g. Keychron mice, Jabra,
-  8BitDo, NuPhy, Royal Kludge, most VGN devices).
+  Bluetooth connections (Galaxy Buds, Nothing Ear, Soundcore headphones, Steam
+  Controller, GameSir Cyclone Pro), Google Fast Pair earbud details, the
+  HeadsetControl integration, BatteryHub's optional auto-detection of shared
+  protocol families, and drivers that query many products of a shared vendor ID
+  or haven't been reviewed for the mod yet (e.g. Keychron mice, Jabra, 8BitDo,
+  NuPhy, Royal Kludge, most VGN devices).
 - Some headsets that BatteryHub reads through HeadsetControl are read by the
   mod itself: Logitech G PRO X 3 LIGHTSPEED and G930, Lenovo Wireless VoIP
   Headset, FIFINE HT6, and SteelSeries Arctis 7P, Arctis 9 (later revision)
@@ -123,6 +127,10 @@ devices twice.
   at most every 10 minutes while an app uses its audio, and the dongle's mode
   is set back after each read. Its voltage curve, measured down to the
   headset's shutdown, reads lower than BatteryHub's near empty.
+- Sony Bluetooth headphones are read only when enabled in settings, with the
+  battery request of the protocol version they report, so newer models such as
+  the WH-1000XM5 and WF-1000XM4 get the request they support. BatteryHub sends
+  the older version's request to all of them.
 - AirPods are read by the mod's own receiver, which is off by default (see
   below).
 - The phone's battery is read from Phone Link's card by its layout and icons
@@ -170,8 +178,9 @@ The original port to a Windhawk mod was done by [yaoiyiXu](https://github.com/ya
 in [windhawk-mods#7564](https://github.com/ramensoftware/windhawk-mods/pull/7564).
 AirPods protocol reference: [SpriteOvO/AirPodsDesktop](https://github.com/SpriteOvO/AirPodsDesktop)
 (GPL-3.0-or-later). Logitech G435 voltage curve and mode replies:
-[minchiki/g435-hub](https://github.com/minchiki/g435-hub) (MIT). The dedicated
-host follows the official Windhawk "Mods as tools" example.
+[minchiki/g435-hub](https://github.com/minchiki/g435-hub) (MIT). Sony
+headphones protocol: [Gadgetbridge](https://codeberg.org/Freeyourgadget/Gadgetbridge).
+The dedicated host follows the official Windhawk "Mods as tools" example.
 */
 // ==/WindhawkModReadme==
 
@@ -208,6 +217,12 @@ host follows the official Windhawk "Mods as tools" example.
     The newer dongle (046D:0ADF) only. The level is estimated from the battery
     voltage, and the headset is read at most every 10 minutes while an app uses
     its audio.
+- enableSonyHeadphones: false
+  $name: Read Sony Bluetooth headphones and earbuds
+  $description: >-
+    For models such as the WH-1000XM3, which Windows shows no battery level
+    for. They are asked at most every 5 minutes, over the Bluetooth channel of
+    the Sony Headphones Connect app.
 - ignoredDevices: [""]
   $name: Devices to exclude
   $description: >-
@@ -232,8 +247,8 @@ host follows the official Windhawk "Mods as tools" example.
 //    - many products of a shared vendor id: keychron, jabra, mchose (5253), rawm, raigor, sonix, via_dongle,
 //      vgn_client, and autodetect / headset_chips (shared protocol families on unknown product ids);
 //    - Bluetooth connections or BLE infrastructure: galaxy_buds, nothing_ear, steam_controller, gamesir_ble,
-//      sony_headphones, soundcore, moto_buds, marshall, jbl_speaker, armorx, airpods_aap,
-//      fastpair / ble_adverts, and headsetcontrol (external tool);
+//      soundcore, moto_buds, marshall, jbl_speaker, armorx, airpods_aap, fastpair / ble_adverts, and
+//      headsetcontrol (external tool);
 //    - not reviewed yet: ajazz_ak992, beitong, chimera, darkrim, eweadn, fantech, flydigi, gamesir_sapjoy,
 //      maono, moondrop, niceboy, nuphy, nuphy_halo96, pressplay_icarus, redragon_evision, royal_kludge,
 //      scyrox, semico, sinowealth_receiver, vgn, zenith; in misc_mice the AJ139, Delux M800 and ARDOR Fury V2;
@@ -247,6 +262,9 @@ host follows the official Windhawk "Mods as tools" example.
 //  * logitech_g435_0adf only runs when enabled in the settings. It sets the dongle's remote mode back after a
 //    read, reads a headset that answered at most every 10 minutes and only while its audio is in use, uses
 //    minchiki/g435-hub's voltage curve and infers charging like logitech_g435_0acb.
+//  * sony_headphones only runs when enabled in the settings. It sends the battery request of the protocol
+//    version the init reply reports, as Gadgetbridge does (upstream sends the V1 request on both services
+//    and V2's case type), keys the headphones like the Bluetooth fallback and skips the devices to exclude.
 //  * The BlackShark V3 / V3 X rate limit also applies to queries that fail, and the ATK Z87 receiver is
 //    not asked again 30 s after a failed query.
 //  * A device missing from a poll is not asked again at once; its last value stays shown for one more poll.
@@ -297,6 +315,7 @@ host follows the official Windhawk "Mods as tools" example.
 #include <tlhelp32.h>
 #include <utility>
 #include <vector>
+#include <ws2bth.h>
 #include <xinput.h>
 
 #undef GetCurrentTime  // a windows.h macro, which breaks Storyboard::GetCurrentTime
@@ -432,7 +451,7 @@ struct PollContext {
     std::vector<HidColl> colls;
     std::set<std::pair<USHORT, USHORT>> claimed;
     std::vector<DeviceStatus> out;
-    std::set<std::wstring> btContainers;  // container ids PollBluetooth reported (skipped by PollGenericHid)
+    std::set<std::wstring> btContainers;  // container ids of Bluetooth devices already listed (skipped by PollGenericHid)
 
     bool IsClaimed(USHORT vid, USHORT pid) const { return claimed.count({ vid, pid }) != 0; }
     void Claim(USHORT vid, USHORT pid) { claimed.insert({ vid, pid }); }
@@ -555,6 +574,7 @@ void StopSonyPulse3d();                       // ends the PULSE 3D listeners (po
 void PollPhoneLink(PollContext& ctx);         // phone battery from Microsoft Phone Link
 void PollAlienware(PollContext& ctx);         // Alienware AW920H headset
 void PollHidBatteryClass(PollContext& ctx);   // QCY H3 Pro (Windows HID battery class)
+void PollSonyHeadphones(PollContext& ctx);    // Sony WH / WF Bluetooth headphones (RFCOMM), when enabled in the settings
 // Fallbacks.
 void PollBluetooth(PollContext& ctx);
 void PollGenericHid(PollContext& ctx);
@@ -748,7 +768,8 @@ inline bool DecodeBattery(const std::uint8_t* data, std::size_t size, Battery& o
 
 namespace ModConfig {
 inline std::atomic<int> pollMs{60000}, warning{15}, fontSize{13}, gap{14};
-inline std::atomic<bool> taskbar{true}, hideSleeping{false}, timeRemaining{true}, airpodsEnabled{false}, g435Enabled{false};
+inline std::atomic<bool> taskbar{true}, hideSleeping{false}, timeRemaining{true}, airpodsEnabled{false}, g435Enabled{false},
+    sonyEnabled{false};
 inline void* bleEvent = nullptr;
 inline std::mutex ignoredMutex;
 inline std::set<std::pair<USHORT, USHORT>> ignored;  // vendor and product ids, guarded by ignoredMutex
@@ -762,6 +783,7 @@ inline void Load() {
     timeRemaining = !!Wh_GetIntSetting(L"timeRemaining");
     airpodsEnabled = !!Wh_GetIntSetting(L"enableAirPods");
     g435Enabled = !!Wh_GetIntSetting(L"enableG435");
+    sonyEnabled = !!Wh_GetIntSetting(L"enableSonyHeadphones");
     taskbar = ReadTaskbarMode();
     std::set<std::pair<USHORT, USHORT>> devices;
     for (int i = 0;; i++) {
@@ -12418,6 +12440,375 @@ void PollRongyuan(PollContext& ctx) {
 
 void PollRongyuan(PollContext& ctx) { wb_driver_rongyuan::PollRongyuan(ctx); }
 
+namespace wb_driver_sony_headphones {
+// Sony Bluetooth headphones and earbuds (WH-1000XM3 / XM4 / XM5, WF-1000XM3 / XM4 / XM5, LinkBuds, ...), when
+// enabled in the settings. Windows shows no battery level for many of them, so they are asked over the RFCOMM
+// service of the Sony Headphones Connect app, {96cc203e-5068-46ad-b32d-e316f5e069ba}, or
+// {956c7b26-d49a-4ba8-b03f-b17d393cb6e2} on newer models. Only connected devices with Sony's vendor id on a
+// Bluetooth profile node are tried.
+// Frame: 3E <type> <seq> <payload length, 4 bytes big-endian> <payload> <checksum> 3C
+//   checksum = low 8 bits of the sum of the bytes from <type> to the end of <payload>; inside the frame
+//   3C / 3D / 3E are escaped as 3D followed by (byte & EF)
+//   type 01 = ACK (no payload, seq = 1 - the acknowledged seq; the next command uses its seq), 0C = command
+// Read-only requests (payloads):
+//   00 00       init; the reply 01 ... is 4 bytes long on protocol V1 (WH-1000XM3: 01 00 40 10), 8 on V2
+//   10 <type>   V1 battery, reply 11 <type> ...; type 00 = headphones, 01 = earbuds, 02 = case
+//   22 <type>   V2 battery, reply 23 <type> ...; type 00 = headphones, 09 or 01 = earbuds, 0A = case
+//   The battery reply continues with <level> <charging>, or for earbuds <left> <charging> <right> <charging>
+//   (level 0 = earbud not connected, charging = 1).
+// Protocol: Gadgetbridge (service/devices/sony/headphones), via BatteryHub. Untested here.
+namespace {
+
+const GUID kServiceV1 = { 0x96cc203e, 0x5068, 0x46ad, { 0xb3, 0x2d, 0xe3, 0x16, 0xf5, 0xe0, 0x69, 0xba } };
+const GUID kServiceV2 = { 0x956c7b26, 0xd49a, 0x4ba8, { 0xb0, 0x3f, 0xb1, 0x7d, 0x39, 0x3c, 0xb6, 0xe2 } };
+const DEVPROPKEY kIsConnected = { { 0x83DA6326, 0x97A6, 0x4088, { 0x94, 0x53, 0xA1, 0x92, 0x3F, 0x57, 0x3B, 0x29 } }, 15 };
+
+constexpr BYTE kStart = 0x3E, kEnd = 0x3C, kEscape = 0x3D, kTypeAck = 0x01, kTypeCommand = 0x0C;
+
+struct Message {
+    BYTE type = 0, seq = 0;
+    std::vector<BYTE> payload;
+};
+
+std::vector<BYTE> Encode(BYTE type, BYTE seq, const std::vector<BYTE>& payload) {
+    std::vector<BYTE> raw = { type, seq };
+    DWORD n = (DWORD)payload.size();
+    for (int shift = 24; shift >= 0; shift -= 8) raw.push_back((BYTE)(n >> shift));
+    raw.insert(raw.end(), payload.begin(), payload.end());
+    BYTE sum = 0;
+    for (BYTE b : raw) sum = (BYTE)(sum + b);
+    raw.push_back(sum);
+    std::vector<BYTE> out = { kStart };
+    for (BYTE b : raw) {
+        if (b == kStart || b == kEnd || b == kEscape) {
+            out.push_back(kEscape);
+            out.push_back((BYTE)(b & 0xEF));
+        } else {
+            out.push_back(b);
+        }
+    }
+    out.push_back(kEnd);
+    return out;
+}
+
+// Takes the first complete, valid frame out of `buf`, dropping anything before it. False while no complete
+// frame is buffered.
+bool TakeMessage(std::vector<BYTE>& buf, Message& msg) {
+    for (;;) {
+        size_t start = 0;
+        while (start < buf.size() && buf[start] != kStart) start++;
+        buf.erase(buf.begin(), buf.begin() + start);
+        if (buf.empty()) return false;
+        size_t end = 1;
+        while (end < buf.size() && buf[end] != kEnd && buf[end] != kStart) end++;
+        if (end >= buf.size()) return false;
+        if (buf[end] == kStart) {  // truncated frame: resync on the next start byte
+            buf.erase(buf.begin(), buf.begin() + end);
+            continue;
+        }
+        std::vector<BYTE> raw;
+        bool bad = false;
+        for (size_t i = 1; i < end; i++) {
+            if (buf[i] == kEscape) {
+                if (++i >= end) { bad = true; break; }
+                raw.push_back((BYTE)(buf[i] | 0x10));
+            } else {
+                raw.push_back(buf[i]);
+            }
+        }
+        buf.erase(buf.begin(), buf.begin() + end + 1);
+        if (bad || raw.size() < 7) continue;
+        DWORD n = ((DWORD)raw[2] << 24) | ((DWORD)raw[3] << 16) | ((DWORD)raw[4] << 8) | raw[5];
+        if (n != raw.size() - 7) continue;
+        BYTE sum = 0;
+        for (size_t i = 0; i + 1 < raw.size(); i++) sum = (BYTE)(sum + raw[i]);
+        if (sum != raw.back()) continue;
+        msg.type = raw[0];
+        msg.seq = raw[1];
+        msg.payload.assign(raw.begin() + 6, raw.end() - 1);
+        return true;
+    }
+}
+
+struct Battery {
+    int level = -1;  // headphones, or the lower earbud
+    int left = -1, right = -1, caseLevel = -1;
+    bool charging = false, dual = false;
+};
+
+enum class Part { Single, Dual, Case };
+
+int Level(BYTE v) { return v <= 100 ? v : -1; }
+
+// Applies a battery reply payload (<reply id> <type> ...) to `b`. False when it holds no level.
+bool ParseBattery(const std::vector<BYTE>& p, Part part, Battery& b) {
+    if (part == Part::Dual) {
+        if (p.size() < 6) return false;
+        b.dual = true;
+        b.left = p[2] ? Level(p[2]) : -1;
+        b.right = p[4] ? Level(p[4]) : -1;
+        b.charging = p[3] == 1 || p[5] == 1;
+        b.level = b.left < 0 || b.right < 0 ? std::max(b.left, b.right) : std::min(b.left, b.right);
+        return b.level >= 0;
+    }
+    if (p.size() < 4) return false;
+    if (part == Part::Case) {
+        b.caseLevel = p[2] ? Level(p[2]) : -1;
+        return b.caseLevel >= 0;
+    }
+    b.level = Level(p[2]);
+    b.charging = p[3] == 1;
+    return b.level >= 0;
+}
+
+struct Headphones {
+    std::wstring name, container;
+    ULONGLONG addr = 0;
+};
+
+std::wstring Upper(std::wstring s) {
+    for (auto& ch : s) ch = (wchar_t)towupper(ch);
+    return s;
+}
+
+// Connected Bluetooth devices with Sony's vendor id, except the devices to exclude. Profile nodes look like
+// BTHENUM\{uuid}_VID&0002054C_PID&0CD3\...&<address>_C00000000, the device node like BTHENUM\DEV_<address>\....
+std::vector<Headphones> FindConnected() {
+    std::vector<Headphones> out;
+    HDEVINFO di = SetupDiGetClassDevsW(nullptr, L"BTHENUM", nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+    if (di == INVALID_HANDLE_VALUE) return out;
+    std::map<std::wstring, USHORT> sony;  // address -> product id
+    SP_DEVINFO_DATA dd{ sizeof(dd) };
+    wchar_t inst[512];
+    for (DWORD i = 0; SetupDiEnumDeviceInfo(di, i, &dd); i++) {
+        if (!SetupDiGetDeviceInstanceIdW(di, &dd, inst, 512, nullptr)) continue;
+        std::wstring id = Upper(inst);
+        size_t vid = id.find(L"_VID&0002054C_PID&");
+        size_t tail = id.rfind(L"_C00000000");
+        if (vid == std::wstring::npos || tail == std::wstring::npos || tail < 12) continue;
+        sony[id.substr(tail - 12, 12)] = (USHORT)wcstoul(id.c_str() + vid + 18, nullptr, 16);
+    }
+    for (DWORD i = 0; SetupDiEnumDeviceInfo(di, i, &dd); i++) {
+        if (!SetupDiGetDeviceInstanceIdW(di, &dd, inst, 512, nullptr) || _wcsnicmp(inst, L"BTHENUM\\DEV_", 12)) continue;
+        std::wstring hex = Upper(std::wstring(inst + 12, wcsnlen(inst + 12, 12)));
+        auto it = sony.find(hex);
+        if (it == sony.end() || ModConfig::IsIgnored(0x054C, it->second)) continue;
+        wchar_t* end = nullptr;
+        ULONGLONG addr = wcstoull(hex.c_str(), &end, 16);
+        if (!addr || *end) continue;
+        DEVPROPTYPE t;
+        DEVPROP_BOOLEAN conn = DEVPROP_FALSE;
+        if (!SetupDiGetDevicePropertyW(di, &dd, &kIsConnected, &t, (PBYTE)&conn, sizeof(conn), nullptr, 0) ||
+            t != DEVPROP_TYPE_BOOLEAN || conn == DEVPROP_FALSE)
+            continue;  // a device that isn't connected would be paged until the connection times out
+        GUID container{};
+        if (!SetupDiGetDevicePropertyW(di, &dd, &DEVPKEY_Device_ContainerId, &t, (PBYTE)&container, sizeof(container), nullptr, 0) ||
+            t != DEVPROP_TYPE_GUID)
+            continue;
+        wchar_t g[64];
+        StringFromGUID2(container, g, 64);
+        wchar_t name[256] = {};
+        if (!SetupDiGetDevicePropertyW(di, &dd, &DEVPKEY_Device_FriendlyName, &t, (PBYTE)name, sizeof(name) - sizeof(wchar_t), nullptr, 0) ||
+            t != DEVPROP_TYPE_STRING)
+            SetupDiGetDevicePropertyW(di, &dd, &DEVPKEY_Device_DeviceDesc, &t, (PBYTE)name, sizeof(name) - sizeof(wchar_t), nullptr, 0);
+        out.push_back({ *name ? name : L"Sony headphones", g, addr });
+    }
+    SetupDiDestroyDeviceInfoList(di);
+    return out;
+}
+
+// Waits until `s` is readable, or connected when `forWrite`. False on timeout or error.
+bool WaitSocket(SOCKET s, bool forWrite, int timeoutMs) {
+    fd_set set, err;
+    FD_ZERO(&set);
+    FD_ZERO(&err);
+    FD_SET(s, &set);
+    FD_SET(s, &err);
+    timeval tv{ timeoutMs / 1000, (timeoutMs % 1000) * 1000 };
+    int r = select(0, forWrite ? nullptr : &set, forWrite ? &set : nullptr, &err, &tv);
+    return r > 0 && FD_ISSET(s, &set) && !FD_ISSET(s, &err);
+}
+
+bool SendAll(SOCKET s, const std::vector<BYTE>& data) {
+    size_t off = 0;
+    while (off < data.size()) {
+        if (!WaitSocket(s, true, 1000)) return false;
+        int n = send(s, (const char*)data.data() + off, (int)(data.size() - off), 0);
+        if (n <= 0) return false;
+        off += (size_t)n;
+    }
+    return true;
+}
+
+class Session {
+public:
+    explicit Session(SOCKET s) : s_(s), deadline_(GetTickCount64() + 4000) {}
+
+    // Sends a command and waits for the reply whose payload starts with `prefix`, within `timeoutMs` and the
+    // session's time limit.
+    bool Ask(const std::vector<BYTE>& payload, std::initializer_list<BYTE> prefix, int timeoutMs, Message& reply) {
+        if (!SendAll(s_, Encode(kTypeCommand, seq_, payload))) return false;
+        ULONGLONG until = std::min(GetTickCount64() + (ULONGLONG)timeoutMs, deadline_);
+        Message m;
+        while (Next(m, until)) {
+            if (m.type == kTypeAck) {
+                seq_ = m.seq;
+                continue;
+            }
+            if (m.type != kTypeCommand) continue;
+            SendAll(s_, Encode(kTypeAck, (BYTE)(1 - m.seq), {}));
+            if (m.payload.size() >= prefix.size() && std::equal(prefix.begin(), prefix.end(), m.payload.begin())) {
+                reply = std::move(m);
+                return true;
+            }
+        }
+        return false;
+    }
+
+private:
+    bool Next(Message& m, ULONGLONG until) {
+        for (;;) {
+            if (TakeMessage(buf_, m)) return true;
+            ULONGLONG now = GetTickCount64();
+            if (now >= until || buf_.size() > 8192 || !WaitSocket(s_, false, (int)(until - now))) return false;
+            char chunk[512];
+            int n = recv(s_, chunk, sizeof(chunk), 0);
+            if (n <= 0) return false;
+            buf_.insert(buf_.end(), chunk, chunk + n);
+        }
+    }
+
+    SOCKET s_;
+    ULONGLONG deadline_;
+    BYTE seq_ = 0;
+    std::vector<BYTE> buf_;
+};
+
+// Reads the battery over one service. False when the service is missing or busy (the phone app can hold it on
+// multipoint headphones), or the headphones don't answer.
+bool ReadBattery(ULONGLONG addr, const GUID& service, Battery& b) {
+    b = Battery();
+    SOCKET s = socket(AF_BTH, SOCK_STREAM, BTHPROTO_RFCOMM);
+    if (s == INVALID_SOCKET) return false;
+    u_long nonBlocking = 1;
+    ioctlsocket(s, FIONBIO, &nonBlocking);
+    SOCKADDR_BTH sa{};
+    sa.addressFamily = AF_BTH;
+    sa.btAddr = addr;
+    sa.serviceClassId = service;  // the RFCOMM channel is looked up over SDP
+    bool ok = false;
+    if (connect(s, (sockaddr*)&sa, sizeof(sa)) == 0 || (WSAGetLastError() == WSAEWOULDBLOCK && WaitSocket(s, true, 4000))) {
+        Session ses(s);
+        Message m;
+        // Without a known init reply the protocol version is unknown, and nothing else is sent.
+        if (ses.Ask({ 0x00, 0x00 }, { 0x01 }, 1200, m) && (m.payload.size() == 4 || m.payload.size() == 8)) {
+            const bool v2 = m.payload.size() == 8;
+            const BYTE request = v2 ? 0x22 : 0x10;
+            auto ask = [&](BYTE type, Part part, int timeoutMs) {
+                return ses.Ask({ request, type }, { (BYTE)(request + 1), type }, timeoutMs, m) && ParseBattery(m.payload, part, b);
+            };
+            if (ask(0x00, Part::Single, 1200)) {
+                ok = true;
+            } else if (ask(v2 ? 0x09 : 0x01, Part::Dual, 1200) || (v2 && ask(0x01, Part::Dual, 1200))) {
+                ok = true;
+                ask(v2 ? 0x0A : 0x02, Part::Case, 800);
+            }
+        }
+    }
+    closesocket(s);
+    return ok;
+}
+
+// At most one session per device every 5 minutes, with the last reading reused in between: a session is traffic
+// on the audio link, and the level changes slowly. A device that doesn't answer is left alone for 5, 10, 20, then
+// 30 minutes. A device that disconnects is forgotten, so it's asked as soon as it reconnects.
+class Gate {
+public:
+    bool MayOpen(ULONGLONG addr, ULONGLONG now) const {
+        auto it = devices_.find(addr);
+        return it == devices_.end() || now >= it->second.next;
+    }
+    void Succeeded(ULONGLONG addr, ULONGLONG now, const DeviceStatus& s) { devices_[addr] = { now + kMinGapMs, 0, s }; }
+    void Failed(ULONGLONG addr, ULONGLONG now) {
+        Entry& e = devices_[addr];
+        e.next = now + std::min(kMinGapMs << std::min(e.failures, 3), kBackoffMaxMs);
+        e.failures++;
+        e.last.reset();
+    }
+    const DeviceStatus* Last(ULONGLONG addr) const {
+        auto it = devices_.find(addr);
+        return it != devices_.end() && it->second.last ? &*it->second.last : nullptr;
+    }
+    void Keep(const std::vector<Headphones>& connected) {
+        std::erase_if(devices_, [&](const auto& d) {
+            return std::none_of(connected.begin(), connected.end(), [&](const Headphones& h) { return h.addr == d.first; });
+        });
+    }
+
+private:
+    static constexpr ULONGLONG kMinGapMs = 5 * 60 * 1000, kBackoffMaxMs = 30 * 60 * 1000;
+    struct Entry {
+        ULONGLONG next = 0;
+        int failures = 0;
+        std::optional<DeviceStatus> last;
+    };
+    std::map<ULONGLONG, Entry> devices_;
+};
+
+std::wstring Pct(int v) { return v >= 0 ? std::to_wstring(v) + L"%" : L"-"; }
+
+}  // namespace
+
+void PollSonyHeadphones(PollContext& ctx) {
+    static Gate gate;
+    if (!ModConfig::sonyEnabled) {
+        gate = Gate();
+        return;
+    }
+    std::vector<Headphones> list = FindConnected();
+    gate.Keep(list);
+    if (list.empty()) return;
+    static const bool winsock = [] {
+        WSADATA wsa;
+        return WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+    }();
+    if (!winsock) return;
+    auto add = [&](const DeviceStatus& s, const Headphones& h) {
+        ctx.out.push_back(s);
+        ctx.btContainers.insert(h.container);
+    };
+    for (const Headphones& h : list) {
+        const ULONGLONG now = GetTickCount64();
+        if (!gate.MayOpen(h.addr, now)) {
+            if (const DeviceStatus* last = gate.Last(h.addr)) add(*last, h);
+            continue;
+        }
+        Battery b;
+        if (!ReadBattery(h.addr, kServiceV1, b) && !ReadBattery(h.addr, kServiceV2, b)) {
+            gate.Failed(h.addr, now);
+            continue;
+        }
+        DeviceStatus s;
+        s.key = L"bt:" + h.container;  // the key and name of the Bluetooth fallback, which then skips them
+        s.name = h.name;
+        s.via = L"Bluetooth";
+        s.kind = DeviceKind::Headset;
+        s.percent = b.level;
+        s.charging = b.charging;
+        if (b.dual) {
+            s.detailText = L"L " + Pct(b.left) + L", R " + Pct(b.right);
+            if (b.caseLevel >= 0) s.detailText += L", case " + Pct(b.caseLevel);
+        }
+        s.graceSec = 180;  // a busy channel (the phone app on multipoint headphones) shouldn't make them flicker
+        gate.Succeeded(h.addr, now, s);
+        add(s, h);
+    }
+}
+
+}
+
+void PollSonyHeadphones(PollContext& ctx) { wb_driver_sony_headphones::PollSonyHeadphones(ctx); }
+
 namespace wb_driver_sony_inzone {
 // Sony INZONE headsets, all speaking the Sony HCI command layer (see SonyHci below):
 //   H9 II (054C:0FA8), H5 (054C:0EBF) and the INZONE Buds dongle (054C:0EC2): over HID, report 02
@@ -14074,6 +14465,8 @@ std::vector<DeviceStatus> PollAllDevices(HANDLE stopEvent) {
     PollAlienware(ctx);
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollHidBatteryClass(ctx);
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
+    PollSonyHeadphones(ctx);  // before the Bluetooth fallback, which skips the headphones it lists
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollBluetooth(ctx);  // before the generic HID check: Windows' own level wins for the same device
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
