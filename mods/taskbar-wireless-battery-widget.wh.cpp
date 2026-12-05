@@ -108,6 +108,10 @@ devices twice.
   and drivers that query many products of a shared vendor ID or haven't been
   reviewed for the mod yet (e.g. Keychron mice, Jabra, 8BitDo, NuPhy, Royal
   Kludge, most VGN devices).
+- Some headsets that BatteryHub reads through HeadsetControl are read by the
+  mod itself: Logitech G PRO X 3 LIGHTSPEED and G930, Lenovo Wireless VoIP
+  Headset, FIFINE HT6, and SteelSeries Arctis 7P, Arctis 9 (later revision)
+  and Arctis Nova 7P V2.
 - Some devices are asked less often: the Razer BlackShark V3 / V3 X rate limit
   (one query per 5 minutes) also counts failed queries, and the ATK Z87
   receiver is asked every 10 minutes, also after a failed query.
@@ -221,6 +225,9 @@ AirPods protocol reference: [SpriteOvO/AirPodsDesktop](https://github.com/Sprite
 //      Linux upstream), unsupported (devices without a battery reading, listed in the menu).
 //  * Left out of included drivers: the Rongyuan mouse model read (it reroutes the receiver to the mouse),
 //    and the IO Aurora Pro on 3554:FB40 and the 25A7:FA4A receiver (their levels are not confirmed).
+//  * Headsets that upstream reads only through HeadsetControl are read with its protocols: Logitech G PRO X 3
+//    LIGHTSPEED (in logitech_centurion) and G930, Lenovo Wireless VoIP Headset, FIFINE HT6, and the
+//    SteelSeries Arctis 7P (12D5), Arctis 9 (12C4) and Arctis Nova 7P V2 (2298).
 //  * The BlackShark V3 / V3 X rate limit also applies to queries that fail, and the ATK Z87 receiver is
 //    not asked again 30 s after a failed query.
 //  * A device missing from a poll is not asked again at once; its last value stays shown for one more poll.
@@ -501,6 +508,7 @@ void PollHyperX(PollContext& ctx);
 void PollLogitechG735(PollContext& ctx);      // Logitech G735 (046D:0AD8)
 void PollLogitechCenturion(PollContext& ctx); // Logitech G PRO X 2 / X 3 / G522 / ASTRO A20 X (Centurion)
 void PollLogitechG321(PollContext& ctx);      // Logitech G321 LIGHTSPEED
+void PollLogitechG930(PollContext& ctx);      // Logitech G930 (046D:0A1F)
 void PollAstro(PollContext& ctx);             // ASTRO / Logitech A50 and A20 headsets
 void PollLogitech(PollContext& ctx);
 void PollRazer(PollContext& ctx);
@@ -512,6 +520,8 @@ void PollEndorfy(PollContext& ctx);           // ENDORFY Viro Wireless, LIV Plus
 void PollRoccat(PollContext& ctx);            // ROCCAT Syn Max Air headset, Kone Pro Air mouse
 void PollAkg(PollContext& ctx);               // AKG N9 Hybrid
 void PollNzxt(PollContext& ctx);              // NZXT Lift Elite Wireless
+void PollFifine(PollContext& ctx);            // FIFINE HT6 headset
+void PollLenovoVoip(PollContext& ctx);        // Lenovo Wireless VoIP Headset
 void PollCorsair(PollContext& ctx);
 void PollCoolerMaster(PollContext& ctx);
 void PollPlayStation(PollContext& ctx);
@@ -5141,6 +5151,56 @@ void PollEndorfy(PollContext& ctx) {
 }
 
 void PollEndorfy(PollContext& ctx) { wb_driver_endorfy::PollEndorfy(ctx); }
+namespace wb_driver_fifine {
+// FIFINE HT6 headset on its 2.4 GHz dongle (3142:00C3). Vendor collection FF90:0001, 64-byte output /
+// input report 55:
+//   request  55 65 01 00 (state)
+//   reply    55 65 <level %> <status> ..   status 03 = charging, 1A = link to the headset lost
+//            55 0A ..                      headset off or out of range
+// The dongle also sends unsolicited reports, which are skipped. Protocol from HeadsetControl (GPL-3.0,
+// lib/devices/fifine_ht6.hpp, from a capture of FIFINE's SoundLink app). Untested here.
+namespace {
+
+constexpr USHORT kVid = 0x3142, kHt6Dongle = 0x00C3;
+
+}  // namespace
+
+void PollFifine(PollContext& ctx) {
+    if (ctx.IsClaimed(kVid, kHt6Dongle)) return;
+    auto colls = ctx.Find(kVid, kHt6Dongle, [](const HidColl& c) {
+        return c.page() == 0xFF90 && c.usage() == 0x0001 && c.outLen() >= 4 && c.inLen() >= 4;
+    });
+    if (colls.empty()) return;
+    DeviceStatus s;
+    s.key = L"fifine:" + Hex4(kHt6Dongle);
+    s.name = L"FIFINE HT6";
+    s.kind = DeviceKind::Headset;
+    s.via = L"2.4 GHz receiver";
+    s.graceSec = 60;
+    s.connected = false;
+    for (const HidColl* c : colls) {
+        HidDev d;
+        if (!d.Open(*c)) continue;
+        std::vector<BYTE> reply;
+        bool answered = AskHid(d, { 0x55, 0x65, 0x01, 0x00 }, 1000, [&](const std::vector<BYTE>& r) {
+            if (r.size() < 4 || r[0] != 0x55 || (r[1] != 0x65 && r[1] != 0x0A && r[3] != 0x1A)) return false;
+            reply = r;
+            return true;
+        });
+        if (!answered) continue;
+        if (reply[1] == 0x65 && reply[3] != 0x1A && reply[2] <= 100) {
+            s.percent = reply[2];
+            s.charging = reply[3] == 0x03;
+            s.connected = true;
+        }
+        break;
+    }
+    ctx.Add(s, kVid, kHt6Dongle);
+}
+
+}
+
+void PollFifine(PollContext& ctx) { wb_driver_fifine::PollFifine(ctx); }
 namespace wb_driver_fnatic_eweadn_x23 {
 // FNATIC BOLT and EWEADN X23 Pro.
 
@@ -7265,6 +7325,59 @@ void PollLamzu(PollContext& ctx) {
 
 void PollLamzu(PollContext& ctx) { wb_driver_lamzu::PollLamzu(ctx); }
 
+namespace wb_driver_lenovo_voip {
+// Lenovo Wireless VoIP Headset on its USB receiver (17EF:A07D). Vendor collection FF07:0222 (interface 3),
+// 61-byte reports:
+//   request  feature report 24 01 (status)
+//   reply    input report   27 01 <error> .. .. .. .. <level %>   error != 0: headset not connected
+// No charging flag. Protocol from HeadsetControl (GPL-3.0, lib/devices/lenovo_wireless_voip.hpp).
+// Untested here.
+namespace {
+
+constexpr USHORT kVid = 0x17EF, kReceiver = 0xA07D;
+
+}  // namespace
+
+void PollLenovoVoip(PollContext& ctx) {
+    if (ctx.IsClaimed(kVid, kReceiver)) return;
+    auto colls = ctx.Find(kVid, kReceiver, [](const HidColl& c) {
+        return c.page() == 0xFF07 && c.usage() == 0x0222 && c.featLen() >= 2 && c.inLen() >= 8;
+    });
+    if (colls.empty()) return;
+    DeviceStatus s;
+    s.key = L"lenovo-voip:" + Hex4(kReceiver);
+    s.name = L"Lenovo Wireless VoIP Headset";
+    s.kind = DeviceKind::Headset;
+    s.via = L"USB receiver";
+    s.graceSec = 60;
+    s.connected = false;
+    for (const HidColl* c : colls) {
+        HidDev d;
+        if (!d.Open(*c)) continue;
+        d.Flush();
+        if (!d.SetFeature({ 0x24, 0x01 })) continue;
+        std::vector<BYTE> r;
+        ULONGLONG end = GetTickCount64() + 1000;
+        for (;;) {
+            int left = (int)((LONGLONG)end - (LONGLONG)GetTickCount64());
+            if (left <= 0 || d.Read(r, left) < 0) break;
+            if (r.size() >= 8 && r[0] == 0x27 && r[1] == 0x01) {
+                if (!r[2] && r[7] <= 100) {
+                    s.percent = r[7];
+                    s.connected = true;
+                }
+                break;
+            }
+        }
+        if (s.connected) break;
+    }
+    ctx.Add(s, kVid, kReceiver);
+}
+
+}
+
+void PollLenovoVoip(PollContext& ctx) { wb_driver_lenovo_voip::PollLenovoVoip(ctx); }
+
 namespace wb_driver_logitech {
 // Logitech HID++ (VID 046D): Unifying / Bolt / Lightspeed / Nano receivers, wired or Bluetooth
 // devices, and G headsets. Features are discovered through the root feature, so devices are
@@ -7860,6 +7973,53 @@ void PollLogitechG321(PollContext& ctx) {
 
 void PollLogitechCenturion(PollContext& ctx) { wb_driver_logitech_centurion::PollLogitechCenturion(ctx); }
 void PollLogitechG321(PollContext& ctx) { wb_driver_logitech_centurion::PollLogitechG321(ctx); }
+namespace wb_driver_logitech_g930 {
+// Logitech G930 headset on its 2.4 GHz dongle (046D:0A1F). Not HID++: the battery is asked with feature
+// report FF on the vendor collection FF00:0001:
+//   request  FF 09 00 FD F4 10 05 B1 BF A0 04, then the report is read back three times, 100 ms apart
+//   reply    byte 13 = raw level, 44 (empty) .. 91 (full)
+// No charging flag. Protocol from HeadsetControl (GPL-3.0, lib/devices/logitech_g930.hpp) and
+// github.com/Roliga/g930-battery-percentage. Untested here.
+namespace {
+
+constexpr USHORT kVid = 0x046D, kPid = 0x0A1F;
+
+}  // namespace
+
+void PollLogitechG930(PollContext& ctx) {
+    if (ctx.IsClaimed(kVid, kPid)) return;
+    auto colls = ctx.Find(kVid, kPid, [](const HidColl& c) {
+        return c.page() == 0xFF00 && c.usage() == 0x0001 && c.featLen() >= 14;
+    });
+    if (colls.empty()) return;
+    DeviceStatus s;
+    s.key = L"logi-g930:" + Hex4(kPid);
+    s.name = L"Logitech G930";
+    s.kind = DeviceKind::Headset;
+    s.via = L"2.4 GHz receiver";
+    s.graceSec = 60;
+    s.connected = false;
+    for (const HidColl* c : colls) {
+        HidDev d;
+        if (!d.Open(*c) || !d.SetFeature({ 0xFF, 0x09, 0x00, 0xFD, 0xF4, 0x10, 0x05, 0xB1, 0xBF, 0xA0, 0x04 })) continue;
+        std::vector<BYTE> r;
+        bool got = true;
+        for (int i = 0; i < 3 && got; i++) {
+            if (i) Sleep(100);
+            got = d.GetFeature(0xFF, r);
+        }
+        // A raw 0 is taken as no headset: the sources don't say how the dongle answers with the headset off.
+        if (!got || !r[13]) continue;
+        s.percent = MapTo100(r[13], 44, 91);
+        s.connected = true;
+        break;
+    }
+    ctx.Add(s, kVid, kPid);
+}
+
+}
+
+void PollLogitechG930(PollContext& ctx) { wb_driver_logitech_g930::PollLogitechG930(ctx); }
 namespace wb_driver_logitech_g735 {
 // Logitech G735 headset on its LIGHTSPEED dongle (046D:0AD8). The dongle has no classic HID++
 // collections (no 7/20-byte FF00/FF43 reports); the headset is reached through the vendor collection
@@ -12559,11 +12719,13 @@ DeviceStatus Headset(USHORT pid, const wchar_t* name) {
 
 // ---- headsets ----------------------------------------------------------------------------------
 
-// Arctis 1 / 1 Xbox / 7X: 06 12 -> [2]==01 offline, [3] %.
+// Arctis 1 / 1 Xbox / 7X / 7P: 06 12 -> [2]==01 offline, [3] %.
 bool Arctis1(HidDev& d, USHORT pid, DeviceStatus& s) {
     std::vector<BYTE> r;
     if (!WriteRead(d, { 0x06, 0x12 }, r) || r.size() < 4) return false;
-    s = Headset(pid, L"SteelSeries Arctis 1 Wireless");
+    s = Headset(pid, pid == 0x12D7   ? L"SteelSeries Arctis 7X"
+                     : pid == 0x12D5 ? L"SteelSeries Arctis 7P"
+                                     : L"SteelSeries Arctis 1 Wireless");
     s.connected = r[2] != 0x01;
     if (s.connected) s.percent = Clamp100(r[3]);
     return true;
@@ -12796,14 +12958,15 @@ bool Iface3(const HidColl& c) { return c.iface == 3 && c.outLen() > 0; }
 bool Iface4(const HidColl& c) { return c.iface == 4 && c.outLen() > 0; }
 
 const Model kModels[] = {
-    { { 0x12B3, 0x12B6, 0x12D7 }, PageFF43, Arctis1 },
+    { { 0x12B3, 0x12B6, 0x12D7, 0x12D5 }, PageFF43, Arctis1 },
     { { 0x1260, 0x12AD, 0x1252 }, PageFF43, Arctis7 },
-    { { 0x12C2 }, Iface0, Arctis9 },
+    // 12C4: a later Arctis 9 revision, listed by HeadsetControl as not verified on hardware.
+    { { 0x12C2, 0x12C4 }, Iface0, Arctis9 },
     { { 0x1290 }, Iface0, ArctisProWireless },
     // 12E5: another Nova Pro Wireless base station id (listed with 12E0); untested.
     { { 0x12E0, 0x12E5, 0x225D }, Iface4, NovaProWireless },
     { { 0x220E, 0x2212, 0x2216, 0x2236, 0x2269, 0x226D, 0x2232, 0x2253, 0x230A, 0x2317, 0x2202, 0x22A1, 0x227E, 0x2206, 0x2258, 0x229E,
-        0x22AD, 0x223A, 0x22A9, 0x227A, 0x22A4, 0x22A5, 0x220A, 0x22A7 },
+        0x22AD, 0x223A, 0x22A9, 0x227A, 0x22A4, 0x22A5, 0x220A, 0x22A7, 0x2298 },
       PageFFC0, NovaFamily },
     { AeroxPids(), Iface3, Aerox },
     { { 0x1830, 0x1872 }, Iface3, Rival },
@@ -13603,6 +13766,8 @@ std::vector<DeviceStatus> PollAllDevices(HANDLE stopEvent) {
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollLogitechG321(ctx);  // likewise
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
+    PollLogitechG930(ctx);  // likewise
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollAstro(ctx);  // before Logitech, which shares the 046D vendor id
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollLogitech(ctx);
@@ -13624,6 +13789,10 @@ std::vector<DeviceStatus> PollAllDevices(HANDLE stopEvent) {
     PollAkg(ctx);
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollNzxt(ctx);
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
+    PollFifine(ctx);
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
+    PollLenovoVoip(ctx);
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollCorsair(ctx);
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
