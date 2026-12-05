@@ -1059,12 +1059,32 @@ void UpdateControlCenterButtonPanel(FrameworkElement panel) {
                                               : Visibility::Collapsed);
 }
 
+// Newer builds wrap ContentGrid in an unnamed Grid inside the omni button
+// icons: #ContainerGrid > Grid > #ContentGrid.
+FrameworkElement FindContentGrid(FrameworkElement element) {
+    if (auto contentGrid = FindChildByName(element, L"ContentGrid")) {
+        return contentGrid;
+    }
+
+    FrameworkElement contentGrid = nullptr;
+    EnumChildElements(element, [&contentGrid](FrameworkElement child) {
+        if (!child.Name().empty()) {
+            return false;
+        }
+
+        contentGrid = FindChildByName(child, L"ContentGrid");
+        return !!contentGrid;
+    });
+
+    return contentGrid;
+}
+
 void ApplyControlCenterButtonIconStyle(FrameworkElement systemTrayIconElement) {
     FrameworkElement contentGrid = nullptr;
 
     FrameworkElement child = systemTrayIconElement;
     if ((child = FindChildByName(child, L"ContainerGrid")) &&
-        (child = FindChildByName(child, L"ContentGrid"))) {
+        (child = FindContentGrid(child))) {
         contentGrid = child;
     } else {
         Wh_Log(L"Failed to get ContentGrid");
@@ -1238,7 +1258,7 @@ void ApplyBellIconStyle(FrameworkElement systemTrayIconElement) {
         child = containerGrid;
     }
 
-    if ((child = FindChildByName(child, L"ContentGrid")) &&
+    if ((child = FindContentGrid(child)) &&
         (child = FindChildByClassName(child, L"SystemTray.TextIconContent"))) {
         systemTrayTextIconContent = child;
     } else {
