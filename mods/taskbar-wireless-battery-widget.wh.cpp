@@ -78,6 +78,10 @@ devices twice.
 - Bluetooth PlayStation controllers are only read after another app (e.g. Steam)
   has switched them to full reports. The mod doesn't do that itself, because it
   breaks DirectInput for other apps until the controller is turned off and on.
+- The Logitech G435 is only read when enabled in settings, on its newer
+  LIGHTSPEED dongle (046D:0ADF). Its level is estimated from the battery
+  voltage and reads high while charging, and charging is inferred from a rising
+  voltage.
 - Standard Bluetooth battery readings depend on what Windows exposes.
 - A phone's battery is read from the status file of Microsoft Phone Link, when
   Phone Link is set up. The phone itself isn't contacted.
@@ -101,13 +105,13 @@ devices twice.
   protocol (HID++, Razer's 91-byte feature report, Corsair Bragi) instead.
 - Not included: drivers that switch a device to another mode or need
   keep-alive traffic (e.g. Razer Barracuda X (2022), Razer BlackShark V2 Pro
-  (2023), Logitech G435, Turtle Beach), drivers that hold Bluetooth connections
-  (Galaxy Buds, Nothing Ear, Sony and Soundcore headphones, Steam Controller,
-  GameSir Cyclone Pro), Google Fast Pair earbud details, the HeadsetControl
-  integration, BatteryHub's optional auto-detection of shared protocol families,
-  and drivers that query many products of a shared vendor ID or haven't been
-  reviewed for the mod yet (e.g. Keychron mice, Jabra, 8BitDo, NuPhy, Royal
-  Kludge, most VGN devices).
+  (2023), Logitech G435 on its older dongle, Turtle Beach), drivers that hold
+  Bluetooth connections (Galaxy Buds, Nothing Ear, Sony and Soundcore
+  headphones, Steam Controller, GameSir Cyclone Pro), Google Fast Pair earbud
+  details, the HeadsetControl integration, BatteryHub's optional auto-detection
+  of shared protocol families, and drivers that query many products of a shared
+  vendor ID or haven't been reviewed for the mod yet (e.g. Keychron mice, Jabra,
+  8BitDo, NuPhy, Royal Kludge, most VGN devices).
 - Some headsets that BatteryHub reads through HeadsetControl are read by the
   mod itself: Logitech G PRO X 3 LIGHTSPEED and G930, Lenovo Wireless VoIP
   Headset, FIFINE HT6, and SteelSeries Arctis 7P, Arctis 9 (later revision)
@@ -115,6 +119,10 @@ devices twice.
 - Some devices are asked less often: the Razer BlackShark V3 / V3 X rate limit
   (one query per 5 minutes) also counts failed queries, and the ATK Z87
   receiver is asked every 10 minutes, also after a failed query.
+- The Logitech G435 on its newer dongle is read only when enabled in settings,
+  at most every 10 minutes while an app uses its audio, and the dongle's mode
+  is set back after each read. Its voltage curve, measured down to the
+  headset's shutdown, reads lower than BatteryHub's near empty.
 - AirPods are read by the mod's own receiver, which is off by default (see
   below).
 - The phone's battery is read from Phone Link's card by its layout and icons
@@ -161,7 +169,9 @@ Battery) and the [Chinese / G87 adaptation](https://git.krisgfx.com/krisgfx/Wire
 The original port to a Windhawk mod was done by [yaoiyiXu](https://github.com/yaoiyiXu)
 in [windhawk-mods#7564](https://github.com/ramensoftware/windhawk-mods/pull/7564).
 AirPods protocol reference: [SpriteOvO/AirPodsDesktop](https://github.com/SpriteOvO/AirPodsDesktop)
-(GPL-3.0-or-later). The dedicated host follows the official Windhawk "Mods as tools" example.
+(GPL-3.0-or-later). Logitech G435 voltage curve and mode replies:
+[minchiki/g435-hub](https://github.com/minchiki/g435-hub) (MIT). The dedicated
+host follows the official Windhawk "Mods as tools" example.
 */
 // ==/WindhawkModReadme==
 
@@ -192,6 +202,12 @@ AirPods protocol reference: [SpriteOvO/AirPodsDesktop](https://github.com/Sprite
   $description: >-
     Approximate readings for AirPods paired with this PC; a nearby pair of the
     same model can be shown instead.
+- enableG435: false
+  $name: Read the Logitech G435 over its LIGHTSPEED dongle
+  $description: >-
+    The newer dongle (046D:0ADF) only. The level is estimated from the battery
+    voltage, and the headset is read at most every 10 minutes while an app uses
+    its audio.
 - ignoredDevices: [""]
   $name: Devices to exclude
   $description: >-
@@ -209,7 +225,7 @@ AirPods protocol reference: [SpriteOvO/AirPodsDesktop](https://github.com/Sprite
 //  * Vendor protocols are only sent to known product IDs (Glorious, Hitscan, G-Wolves, Kysona, LAMZU,
 //    ZOWIE DW, AJ179, AJ-series), and the Darmoshark Nordic receiver also needs its product name.
 //  * Upstream drivers that are not included:
-//    - mode switches or keep-alive traffic: barracuda_pro, logitech_g435_0adf, logitech_g435_0acb,
+//    - mode switches or keep-alive traffic: barracuda_pro, logitech_g435_0acb,
 //      turtlebeach, plantronics, finalmouse, eightbitdo, wobkey; in razer_headset the Barracuda X (2022),
 //      BlackShark V2 Pro (2023), BlackShark V2 Pro for Xbox and V2 HyperSpeed; in gamesir the Cyclone 2 (and
 //      the G7 Pro 8K, read by the same code); in misc_mice the Wraith W1 (and Incott, which shares its ids);
@@ -228,6 +244,9 @@ AirPods protocol reference: [SpriteOvO/AirPodsDesktop](https://github.com/Sprite
 //  * Headsets that upstream reads only through HeadsetControl are read with its protocols: Logitech G PRO X 3
 //    LIGHTSPEED (in logitech_centurion) and G930, Lenovo Wireless VoIP Headset, FIFINE HT6, and the
 //    SteelSeries Arctis 7P (12D5), Arctis 9 (12C4) and Arctis Nova 7P V2 (2298).
+//  * logitech_g435_0adf only runs when enabled in the settings. It sets the dongle's remote mode back after a
+//    read, reads a headset that answered at most every 10 minutes and only while its audio is in use, uses
+//    minchiki/g435-hub's voltage curve and infers charging like logitech_g435_0acb.
 //  * The BlackShark V3 / V3 X rate limit also applies to queries that fail, and the ATK Z87 receiver is
 //    not asked again 30 s after a failed query.
 //  * A device missing from a poll is not asked again at once; its last value stays shown for one more poll.
@@ -247,6 +266,7 @@ AirPods protocol reference: [SpriteOvO/AirPodsDesktop](https://github.com/Sprite
 #include <appmodel.h>
 #include <array>
 #include <atomic>
+#include <audiopolicy.h>
 #include <batclass.h>
 #include <cfgmgr32.h>
 #include <cmath>
@@ -264,6 +284,7 @@ AirPods protocol reference: [SpriteOvO/AirPodsDesktop](https://github.com/Sprite
 #include <initializer_list>
 #include <map>
 #include <memory>
+#include <mmdeviceapi.h>
 #include <mutex>
 #include <optional>
 #include <roapi.h>
@@ -508,6 +529,7 @@ void PollHyperX(PollContext& ctx);
 void PollLogitechG735(PollContext& ctx);      // Logitech G735 (046D:0AD8)
 void PollLogitechCenturion(PollContext& ctx); // Logitech G PRO X 2 / X 3 / G522 / ASTRO A20 X (Centurion)
 void PollLogitechG321(PollContext& ctx);      // Logitech G321 LIGHTSPEED
+void PollLogitechG435(PollContext& ctx);      // Logitech G435 (046D:0ADF), when enabled in the settings
 void PollLogitechG930(PollContext& ctx);      // Logitech G930 (046D:0A1F)
 void PollAstro(PollContext& ctx);             // ASTRO / Logitech A50 and A20 headsets
 void PollLogitech(PollContext& ctx);
@@ -726,7 +748,7 @@ inline bool DecodeBattery(const std::uint8_t* data, std::size_t size, Battery& o
 
 namespace ModConfig {
 inline std::atomic<int> pollMs{60000}, warning{15}, fontSize{13}, gap{14};
-inline std::atomic<bool> taskbar{true}, hideSleeping{false}, timeRemaining{true}, airpodsEnabled{false};
+inline std::atomic<bool> taskbar{true}, hideSleeping{false}, timeRemaining{true}, airpodsEnabled{false}, g435Enabled{false};
 inline void* bleEvent = nullptr;
 inline std::mutex ignoredMutex;
 inline std::set<std::pair<USHORT, USHORT>> ignored;  // vendor and product ids, guarded by ignoredMutex
@@ -739,6 +761,7 @@ inline void Load() {
     hideSleeping = !!Wh_GetIntSetting(L"hideSleeping");
     timeRemaining = !!Wh_GetIntSetting(L"timeRemaining");
     airpodsEnabled = !!Wh_GetIntSetting(L"enableAirPods");
+    g435Enabled = !!Wh_GetIntSetting(L"enableG435");
     taskbar = ReadTaskbarMode();
     std::set<std::pair<USHORT, USHORT>> devices;
     for (int i = 0;; i++) {
@@ -7973,6 +7996,242 @@ void PollLogitechG321(PollContext& ctx) {
 
 void PollLogitechCenturion(PollContext& ctx) { wb_driver_logitech_centurion::PollLogitechCenturion(ctx); }
 void PollLogitechG321(PollContext& ctx) { wb_driver_logitech_centurion::PollLogitechG321(ctx); }
+namespace wb_driver_logitech_g435 {
+// Logitech G435 headset on its newer LIGHTSPEED dongle (046D:0ADF). Not HID++: the vendor collection
+// FF00:0001 (unnumbered 64-byte reports) carries frames <cmd> <body length> <CRC lo> <CRC hi> <body...>,
+// zero-padded, with a CRC-16/XMODEM over the whole frame (CRC field zeroed). A read session:
+//   84 01, 85 01, 80 <OTA IOCTL_READ_MAX_LEN>          open, as captured
+//   80 50 41 <category> <seq> <length field> <command>  "PA" command for the radio SoC:
+//     REMOTE_GET_MODE  0E E0         reply ... 02 00 E0 <mode>
+//     REMOTE_SET_MODE  0E E1 <mode>  status only
+//     GET_BATTERY      06 00 31      reply ... 07 00 06 <seq> 00 <mV lo> <mV hi>
+//   85 02                                               close
+// GET_BATTERY reaches the headset only in remote mode 1; in mode 0, which the dongle starts in, the dongle
+// answers it itself. The mode only selects where the dongle routes commands, and it is set back after the
+// read. There is no charging flag.
+// Protocol: github.com/portyporty/g435-battery-percentage, via BatteryHub. The mode reply, the voltage curve
+// and the charging rule are from github.com/minchiki/g435-hub (MIT), measured on the older 0ACB dongle,
+// which passes the same PA commands. Untested here.
+namespace {
+
+constexpr USHORT kVid = 0x046D, kPid = 0x0ADF;
+constexpr BYTE kCatOta = 0x06, kCatWireless = 0x0E, kGetMode = 0xE0, kSetMode = 0xE1;
+// Each read reaches the headset over the radio, which may keep it from switching itself off when idle.
+constexpr ULONGLONG kReadIntervalMs = 10 * 60 * 1000;
+const std::vector<BYTE> kSessionInit = { 0x50, 0x41, 0x06, 0x01, 0x0D, 0x00, 0x25, 0x34, 0x12, 0x5A,
+                                         0x5A, 0x01, 0x00, 0x00, 0x00, 0xF0, 0x00, 0x00, 0x00 };
+// PKEY_Device_ContainerId
+const PROPERTYKEY kContainerId = { { 0x8C7ED206, 0x3F8A, 0x4827, { 0xB3, 0xAB, 0xAE, 0x9E, 0x1F, 0xAE, 0xFC, 0x6C } }, 2 };
+
+// Output report: report ID 0 and the 64-byte frame.
+std::vector<BYTE> Frame(BYTE cmd, const std::vector<BYTE>& body) {
+    std::vector<BYTE> f(65, 0);
+    f[1] = cmd;
+    f[2] = (BYTE)body.size();
+    std::copy_n(body.begin(), std::min<size_t>(body.size(), 60), f.begin() + 5);
+    USHORT crc = 0;
+    for (size_t i = 1; i < f.size(); i++) {
+        crc ^= (USHORT)(f[i] << 8);
+        for (int b = 0; b < 8; b++) crc = (crc & 0x8000) ? (USHORT)((crc << 1) ^ 0x1021) : (USHORT)(crc << 1);
+    }
+    f[3] = (BYTE)crc;
+    f[4] = (BYTE)(crc >> 8);
+    return f;
+}
+
+// Sends a frame and waits `waitMs`, the pause the captured session has after it. False if the write fails.
+bool Send(HidDev& d, BYTE cmd, const std::vector<BYTE>& body, int waitMs) {
+    d.Flush();
+    if (!d.Write(Frame(cmd, body))) return false;
+    Sleep(waitMs);
+    return true;
+}
+
+// Sends a frame and returns the first value `parse` finds (>= 0) in a reply within `waitMs`, or -1.
+template <class Parse>
+int Ask(HidDev& d, BYTE cmd, const std::vector<BYTE>& body, int waitMs, Parse parse) {
+    int v = -1;
+    AskHid(d, Frame(cmd, body), waitMs, [&](const std::vector<BYTE>& r) { return (v = parse(r)) >= 0; });
+    return v;
+}
+
+int ParseMode(const std::vector<BYTE>& r) {
+    for (size_t i = 0; i + 4 <= r.size(); i++)
+        if (r[i] == 0x02 && r[i + 1] == 0x00 && r[i + 2] == kGetMode) return r[i + 3];
+    return -1;
+}
+
+int ParseMillivolts(const std::vector<BYTE>& r) {
+    for (size_t i = 0; i + 8 <= r.size(); i++) {
+        if (r[i] || r[i + 1] != 0x07 || r[i + 2] || r[i + 3] != kCatOta || r[i + 5]) continue;
+        int mv = r[i + 6] | (r[i + 7] << 8);
+        if (mv >= 2500 && mv <= 4500) return mv;
+    }
+    return -1;
+}
+
+// The headset's battery voltage, or -1 without an answer (headset off or out of range).
+int ReadMillivolts(HidDev& d) {
+    if (!Send(d, 0x84, { 0x01 }, 50)) return -1;
+    struct Session {
+        HidDev& d;
+        ~Session() { Send(d, 0x85, { 0x02 }, 50); }
+    } session{ d };
+    Send(d, 0x85, { 0x01 }, 50);
+    Send(d, 0x80, kSessionInit, 450);
+    BYTE seq = 2;
+    auto pa = [&](BYTE category, BYTE len, std::initializer_list<BYTE> command) {
+        std::vector<BYTE> body = { 0x50, 0x41, category, seq, len };
+        body.insert(body.end(), command);
+        seq = (BYTE)(seq % 127 + 1);
+        return body;
+    };
+    // A reply that isn't recognized is taken as mode 0.
+    bool remote = Ask(d, 0x80, pa(kCatWireless, 1, { kGetMode }), 120, ParseMode) == 1;
+    if (!remote) {
+        Send(d, 0x80, pa(kCatWireless, 2, { kSetMode, 0x01 }), 120);
+        Send(d, 0x80, pa(kCatWireless, 1, { kGetMode }), 120);
+    }
+    int mv = Ask(d, 0x80, pa(kCatOta, 1, { 0x00, 0x31 }), 250, ParseMillivolts);
+    if (!remote) Send(d, 0x80, pa(kCatWireless, 2, { kSetMode, 0x00 }), 120);
+    return mv;
+}
+
+// Voltage -> %, calibrated below 3800 mV by discharging a G435 until it switched itself off (3300 mV).
+int Percent(int mv) {
+    static const int v[] = { 4200, 4150, 4100, 4050, 4000, 3950, 3900, 3850, 3800, 3750, 3720,
+                             3705, 3700, 3690, 3675, 3650, 3600, 3550, 3500, 3450, 3400, 3300 };
+    static const int p[] = { 100, 95, 90, 85, 80, 75, 70, 62, 55, 41, 34, 29, 27, 17, 11, 9, 7, 5, 4, 2, 1, 0 };
+    return Interpolate(mv, v, p, 22);
+}
+
+// A rise of at least 30 mV between readings at most 2 hours apart counts as charging, until the voltage
+// falls more than 15 mV below its peak since.
+struct ChargeInference {
+    int lastMv = -1, peakMv = 0;
+    ULONGLONG lastAt = 0;
+    bool charging = false;
+
+    bool Observe(int mv, ULONGLONG now) {
+        bool neighbor = lastMv >= 0 && now - lastAt <= 2ull * 60 * 60 * 1000;
+        charging = neighbor && (charging ? mv >= peakMv - 15 : mv - lastMv >= 30);
+        peakMv = charging ? std::max(peakMv, mv) : 0;
+        lastMv = mv;
+        lastAt = now;
+        return charging;
+    }
+};
+
+bool DeviceContainer(const std::wstring& path, GUID& out) {
+    wchar_t inst[MAX_DEVICE_ID_LEN];
+    ULONG size = sizeof(inst), guidSize = sizeof(out);
+    DEVPROPTYPE t;
+    DEVINST dn;
+    return CM_Get_Device_Interface_PropertyW(path.c_str(), &DEVPKEY_Device_InstanceId, &t, (PBYTE)inst, &size, 0) == CR_SUCCESS &&
+           CM_Locate_DevNodeW(&dn, inst, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS &&
+           CM_Get_DevNode_PropertyW(dn, &DEVPKEY_Device_ContainerId, &t, (PBYTE)&out, &guidSize, 0) == CR_SUCCESS &&
+           t == DEVPROP_TYPE_GUID;
+}
+
+// True while an app streams to or from an audio endpoint of the device in `container`, and when no
+// endpoint of it is found.
+bool AudioInUse(const GUID& container) {
+    struct Com {
+        HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        ~Com() { if (SUCCEEDED(hr)) CoUninitialize(); }
+    } com;
+    winrt::com_ptr<IMMDeviceEnumerator> enumerator;
+    winrt::com_ptr<IMMDeviceCollection> endpoints;
+    UINT count = 0;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER, __uuidof(IMMDeviceEnumerator),
+                                enumerator.put_void())) ||
+        FAILED(enumerator->EnumAudioEndpoints(eAll, DEVICE_STATE_ACTIVE, endpoints.put())) || FAILED(endpoints->GetCount(&count)))
+        return true;
+    bool found = false;
+    for (UINT i = 0; i < count; i++) {
+        winrt::com_ptr<IMMDevice> endpoint;
+        winrt::com_ptr<IPropertyStore> props;
+        PROPVARIANT id;
+        PropVariantInit(&id);
+        bool match = SUCCEEDED(endpoints->Item(i, endpoint.put())) && SUCCEEDED(endpoint->OpenPropertyStore(STGM_READ, props.put())) &&
+                     SUCCEEDED(props->GetValue(kContainerId, &id)) && id.vt == VT_CLSID && id.puuid && *id.puuid == container;
+        PropVariantClear(&id);
+        if (!match) continue;
+        found = true;
+        winrt::com_ptr<IAudioSessionManager2> manager;
+        winrt::com_ptr<IAudioSessionEnumerator> sessions;
+        int n = 0;
+        if (FAILED(endpoint->Activate(__uuidof(IAudioSessionManager2), CLSCTX_INPROC_SERVER, nullptr, manager.put_void())) ||
+            FAILED(manager->GetSessionEnumerator(sessions.put())) || FAILED(sessions->GetCount(&n)))
+            continue;
+        for (int k = 0; k < n; k++) {
+            winrt::com_ptr<IAudioSessionControl> session;
+            AudioSessionState state;
+            if (SUCCEEDED(sessions->GetSession(k, session.put())) && SUCCEEDED(session->GetState(&state)) &&
+                state == AudioSessionStateActive)
+                return true;
+        }
+    }
+    return !found;
+}
+
+struct State {
+    ULONGLONG readAt = 0;  // the last read, if the headset answered it
+    DeviceStatus last;
+    ChargeInference charge;
+};
+
+}  // namespace
+
+void PollLogitechG435(PollContext& ctx) {
+    static State st;
+    if (ctx.IsClaimed(kVid, kPid)) return;
+    auto colls = ctx.Find(kVid, kPid, [](const HidColl& c) {
+        return c.page() == 0xFF00 && c.usage() == 0x0001 && c.inLen() == 65 && c.outLen() == 65;
+    });
+    if (!ModConfig::g435Enabled || colls.empty()) {
+        st = State();  // read at once when the dongle or the setting is back
+        return;
+    }
+    const HidColl& c = *colls[0];
+    const ULONGLONG now = GetTickCount64();
+    if (st.readAt) {
+        if (now - st.readAt < kReadIntervalMs) {
+            ctx.Add(st.last, kVid, kPid);
+            return;
+        }
+        GUID container;
+        if (DeviceContainer(c.path, container) && !AudioInUse(container)) {
+            DeviceStatus s = st.last;  // shown as the last known level
+            s.percent = -1;
+            s.charging = false;
+            s.asleep = true;
+            ctx.Add(s, kVid, kPid);
+            return;
+        }
+    }
+    DeviceStatus s;
+    s.key = L"g435:" + Hex4(kPid);
+    s.name = L"Logitech G435";
+    s.kind = DeviceKind::Headset;
+    s.via = L"2.4 GHz receiver";
+    HidDev d;
+    int mv = d.Open(c) ? ReadMillivolts(d) : -1;
+    if (mv >= 0) {
+        s.millivolts = mv;
+        s.percent = Percent(mv);
+        s.charging = st.charge.Observe(mv, now);
+    } else {
+        s.connected = false;  // headset off or out of range
+    }
+    st.readAt = mv >= 0 ? now : 0;
+    st.last = s;
+    ctx.Add(s, kVid, kPid);
+}
+
+}
+
+void PollLogitechG435(PollContext& ctx) { wb_driver_logitech_g435::PollLogitechG435(ctx); }
 namespace wb_driver_logitech_g930 {
 // Logitech G930 headset on its 2.4 GHz dongle (046D:0A1F). Not HID++: the battery is asked with feature
 // report FF on the vendor collection FF00:0001:
@@ -13765,6 +14024,8 @@ std::vector<DeviceStatus> PollAllDevices(HANDLE stopEvent) {
     PollLogitechCenturion(ctx);  // likewise
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollLogitechG321(ctx);  // likewise
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
+    PollLogitechG435(ctx);  // likewise
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollLogitechG930(ctx);  // likewise
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
