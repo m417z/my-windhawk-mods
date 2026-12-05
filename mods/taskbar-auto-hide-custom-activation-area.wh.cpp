@@ -45,6 +45,7 @@ unhiding to specific regions.
 #include <windowsx.h>
 
 #include <atomic>
+#include <climits>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -65,7 +66,6 @@ enum class WinVersion {
     Unsupported,
     Win10,
     Win11,
-    Win11_24H2,
 };
 
 WinVersion g_winVersion;
@@ -108,7 +108,11 @@ bool SvToInt(std::wstring_view s, int* result) {
         if (c < L'0' || c > L'9') {
             return false;
         }
-        value = value * 10 + (c - L'0');
+        int digit = c - L'0';
+        if (value > (INT_MAX - digit) / 10) {
+            return false;
+        }
+        value = value * 10 + digit;
     }
 
     *result = value;
@@ -169,10 +173,8 @@ WinVersion GetExplorerVersion() {
         case 10:
             if (build < 22000) {
                 return WinVersion::Win10;
-            } else if (build < 26100) {
-                return WinVersion::Win11;
             } else {
-                return WinVersion::Win11_24H2;
+                return WinVersion::Win11;
             }
             break;
     }
@@ -194,7 +196,7 @@ bool IsCursorInActivationRegion(HWND hWnd, POINT pt) {
     if (isHorizontal) {
         taskbarLength = rc.right - rc.left;
         if (GetWindowLong(hWnd, GWL_EXSTYLE) & WS_EX_LAYOUTRTL) {
-            cursorOffset = rc.right - pt.x;
+            cursorOffset = rc.right - 1 - pt.x;
         } else {
             cursorOffset = pt.x - rc.left;
         }

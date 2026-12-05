@@ -2,7 +2,7 @@
 // @id              explorer-details-better-file-sizes
 // @name            Better file sizes in Explorer details
 // @description     Enhances file size display in Explorer details with folder sizes, human-readable units (MB/GB), and optional IEC notation (KiB/MiB)
-// @version         1.5
+// @version         1.6
 // @author          m417z
 // @github          https://github.com/m417z
 // @twitter         https://twitter.com/m417z
@@ -16,6 +16,9 @@
 // @exclude         ShellExperienceHost.exe
 // @exclude         StartMenuExperienceHost.exe
 // @exclude         msedgewebview2.exe
+// @exclude         windhawk.exe
+// @exclude         windhawk-ui.exe
+// @exclude         *\UI\VSCodium.exe
 // @compilerOptions -lole32 -loleaut32 -lpropsys
 // ==/WindhawkMod==
 
@@ -66,7 +69,7 @@ To show folder sizes via "Everything" integration:
 
 * "Everything" must be running for the integration to work.
 * Both "Everything" 1.4 and [1.5
-  Alpha](https://www.voidtools.com/forum/viewtopic.php?t=9787) are supported.
+  Beta](https://www.voidtools.com/forum/viewtopic.php?t=9787) are supported.
   With version 1.5.0.1384a or newer, the mod uses the new [Everything
   SDK3](https://www.voidtools.com/forum/viewtopic.php?t=15853), which results in
   a much faster folder size query (can be around 20x faster).
@@ -85,10 +88,12 @@ another. That's the default Explorer behavior, which also applies when sorting
 by other columns. This option changes sorting by size to disable this
 separation.
 
-## Use MB/GB for large files
+## File size units
 
-Explorer always shows file sizes in KBs in details, make it use MB/GB when
-appropriate.
+Explorer shows file sizes in KBs in details. Starting with update KB5101684,
+Windows 11 is gradually switching to MB/GB for large files. The mod can use
+MB/GB for large files regardless of the Windows version, or keep the sizes in
+KBs.
 
 ## Use IEC terms
 
@@ -124,10 +129,15 @@ KiB?](https://devblogs.microsoft.com/oldnewthing/20090611-00/?p=17933).
   $name: Mix files and folders when sorting by size
   $description: >-
     By default, folders are kept separately from files when sorting
-- disableKbOnlySizes: true
-  $name: Use MB/GB for large files
+- disableKbOnlySizes: "1"
+  $name: File size units
   $description: >-
-    By default, sizes are shown in KBs
+    Older Windows versions always show sizes in KBs, newer Windows 11 versions
+    use MB/GB for large files
+  $options:
+  - 0: Windows default
+  - 1: MB/GB for large files
+  - alwaysKb: Always KB
 - useIecTerms: false
   $name: Use IEC terms
   $description: >-
@@ -166,10 +176,16 @@ enum class CalculateFolderSizes {
     always,
 };
 
+enum class FileSizeUnits {
+    windowsDefault,
+    mbGbForLargeFiles,
+    alwaysKb,
+};
+
 struct {
     CalculateFolderSizes calculateFolderSizes;
     bool sortSizesMixFolders;
-    bool disableKbOnlySizes;
+    FileSizeUnits fileSizeUnits;
     bool useIecTerms;
 } g_settings;
 
@@ -179,6 +195,8 @@ std::atomic<int> g_hookRefCount;
 
 thread_local bool g_inCRecursiveFolderOperation_Prepare;
 thread_local bool g_inCRecursiveFolderOperation_Do;
+thread_local bool g_inCDefCollection_Item_GetValue_Size;
+thread_local bool g_inCalculateFolderSize;
 
 auto hookRefCountScope() {
     g_hookRefCount++;
@@ -325,6 +343,7 @@ EVERYTHING3_UINT64 EVERYTHING3_API Everything3_GetFolderSizeFromFilenameW(EVERYT
 
 #define _EVERYTHING3_WCHAR_BUF_STACK_SIZE					MAX_PATH
 #define _EVERYTHING3_UTF8_BUF_STACK_SIZE					MAX_PATH
+#define _EVERYTHING3_CONNECT_BUSY_TIMEOUT					30000
 
 // IPC pipe commands.
 #define _EVERYTHING3_COMMAND_GET_FOLDER_SIZE				18
@@ -363,6 +382,9 @@ typedef struct _everything3_client_s {
 	HANDLE send_event;
 	HANDLE recv_event;
 	HANDLE shutdown_event;
+	// overlapped structs must remain valid until the pipe is closed.
+	OVERLAPPED send_overlapped;
+	OVERLAPPED recv_overlapped;
 } _everything3_client_t;
 
 static void _everything3_Lock(_everything3_client_t *client);
@@ -377,7 +399,8 @@ static void _everything3_wchar_buf_kill(_everything3_wchar_buf_t *wcbuf);
 static void _everything3_wchar_buf_empty(_everything3_wchar_buf_t *wcbuf);
 static BOOL _everything3_wchar_buf_grow_size(_everything3_wchar_buf_t *wcbuf, SIZE_T length_in_wchars);
 static BOOL _everything3_wchar_buf_grow_length(_everything3_wchar_buf_t *wcbuf, SIZE_T length_in_wchars);
-static BOOL _everything3_wchar_buf_get_pipe_name(_everything3_wchar_buf_t *wcbuf, const EVERYTHING3_WCHAR *instance_name);
+static BOOL _everything3_wchar_buf_get_pipe_name(_everything3_wchar_buf_t *wcbuf, const EVERYTHING3_WCHAR *instance_name, BOOL allow_session);
+static BOOL _everything3_write_pipe(_everything3_client_t *client, const void *in_data, DWORD in_size);
 static BOOL _everything3_send(_everything3_client_t *client, DWORD code, const void *in_data, SIZE_T in_size);
 static BOOL _everything3_recv_header(_everything3_client_t *client, _everything3_message_t *recv_header);
 static BOOL _everything3_recv_data(_everything3_client_t *client, void *buf, SIZE_T buf_size);
@@ -411,16 +434,94 @@ static EVERYTHING3_WCHAR *_everything3_wchar_string_cat_wchar_string_no_null_ter
 	return d;
 }
 
-static EVERYTHING3_WCHAR *_Everything3_get_pipe_name(EVERYTHING3_WCHAR *buf, const EVERYTHING3_WCHAR *instance_name) {
+static EVERYTHING3_WCHAR *_everything3_wchar_string_cat_format_dword(EVERYTHING3_WCHAR *buf, EVERYTHING3_WCHAR *current_d, DWORD number) {
+	EVERYTHING3_WCHAR num_buf[32];
+	EVERYTHING3_WCHAR *num_d;
+	DWORD i;
+
+	num_d = num_buf + 32;
+	i = number;
+
+	num_d--;
+	*num_d = 0;
+
+	if (i) {
+loop2:
+		num_d--;
+		*num_d = '0' + (int)(i % 10);
+
+		i /= 10;
+
+		if (i) {
+			goto loop2;
+		}
+	} else {
+		num_d--;
+		*num_d = '0';
+	}
+
+	return _everything3_wchar_string_cat_wchar_string_no_null_terminate(buf, current_d, num_d);
+}
+
+static int _everything3_unicode_hex_char(int value) {
+	if ((value >= 0) && (value < 10)) {
+		return '0' + value;
+	}
+
+	return 'A' + value - 10;
+}
+
+static EVERYTHING3_WCHAR *_everything3_cat_escaped_instance_name(EVERYTHING3_WCHAR *buf, EVERYTHING3_WCHAR *dstart, const EVERYTHING3_WCHAR *instance_name) {
+	EVERYTHING3_WCHAR *d;
+	const EVERYTHING3_WCHAR *p;
+
+	d = dstart;
+	p = instance_name;
+
+	while (*p) {
+		switch (*p) {
+			case '%':
+			case ':': // invalid pipe name
+			case '\\': // invalid pipe name
+				if (buf) {
+					*d++ = '%';
+					*d++ = _everything3_unicode_hex_char(*p >> 4);
+					*d++ = _everything3_unicode_hex_char(*p & 0x0f);
+				} else {
+					d += 3;
+				}
+				break;
+
+			default:
+				if (buf) {
+					*d++ = *p;
+				} else {
+					d++;
+				}
+				break;
+		}
+
+		p++;
+	}
+
+	return d;
+}
+
+static EVERYTHING3_WCHAR *_everything3_get_pipe_name(EVERYTHING3_WCHAR *buf, const EVERYTHING3_WCHAR *instance_name, BOOL got_session_id, DWORD session_id) {
 	EVERYTHING3_WCHAR *d;
 
 	d = buf;
 
 	d = _everything3_wchar_string_cat_wchar_string_no_null_terminate(buf, d, L"\\\\.\\PIPE\\Everything IPC");
 
+	if (got_session_id) {
+		d = _everything3_wchar_string_cat_wchar_string_no_null_terminate(buf, d, L" Session ");
+		d = _everything3_wchar_string_cat_format_dword(buf, d, session_id);
+	}
+
 	if ((instance_name) && (*instance_name)) {
 		d = _everything3_wchar_string_cat_wchar_string_no_null_terminate(buf, d, L" (");
-		d = _everything3_wchar_string_cat_wchar_string_no_null_terminate(buf, d, instance_name);
+		d = _everything3_cat_escaped_instance_name(buf, d, instance_name);
 		d = _everything3_wchar_string_cat_wchar_string_no_null_terminate(buf, d, L")");
 	}
 
@@ -431,9 +532,21 @@ static EVERYTHING3_WCHAR *_Everything3_get_pipe_name(EVERYTHING3_WCHAR *buf, con
 	return d;
 }
 
-static BOOL _everything3_wchar_buf_get_pipe_name(_everything3_wchar_buf_t *wcbuf, const EVERYTHING3_WCHAR *instance_name) {
-	if (_everything3_wchar_buf_grow_length(wcbuf, (SIZE_T)_Everything3_get_pipe_name(NULL, instance_name))) {
-		_Everything3_get_pipe_name(wcbuf->buf, instance_name);
+static BOOL _everything3_wchar_buf_get_pipe_name(_everything3_wchar_buf_t *wcbuf, const EVERYTHING3_WCHAR *instance_name, BOOL allow_session) {
+	BOOL got_session_id;
+	DWORD session_id;
+
+	got_session_id = FALSE;
+	session_id = 0;
+
+	if (allow_session) {
+		if (ProcessIdToSessionId(GetCurrentProcessId(), &session_id)) {
+			got_session_id = TRUE;
+		}
+	}
+
+	if (_everything3_wchar_buf_grow_length(wcbuf, (SIZE_T)_everything3_get_pipe_name(NULL, instance_name, got_session_id, session_id))) {
+		_everything3_get_pipe_name(wcbuf->buf, instance_name, got_session_id, session_id);
 
 		return TRUE;
 	}
@@ -448,13 +561,19 @@ static BOOL _everything3_wchar_buf_get_pipe_name(_everything3_wchar_buf_t *wcbuf
 _everything3_client_t *EVERYTHING3_API Everything3_ConnectW(const EVERYTHING3_WCHAR *instance_name) {
 	_everything3_client_t *ret;
 	_everything3_wchar_buf_t pipe_name_wcbuf;
+	BOOL did_session_name;
 
 	ret = NULL;
 	_everything3_wchar_buf_init(&pipe_name_wcbuf);
+	did_session_name = FALSE;
 
-	if (_everything3_wchar_buf_get_pipe_name(&pipe_name_wcbuf, instance_name)) {
+	if (_everything3_wchar_buf_get_pipe_name(&pipe_name_wcbuf, instance_name, TRUE)) {
 		HANDLE pipe_handle;
+		DWORD tick_start;
 
+		tick_start = GetTickCount();
+
+retry:
 		pipe_handle = CreateFileW(pipe_name_wcbuf.buf, GENERIC_READ | GENERIC_WRITE, 0, 0, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, 0);
 		if (pipe_handle != INVALID_HANDLE_VALUE) {
 			_everything3_client_t *client;
@@ -496,8 +615,35 @@ _everything3_client_t *EVERYTHING3_API Everything3_ConnectW(const EVERYTHING3_WC
 			if (pipe_handle != INVALID_HANDLE_VALUE) {
 				CloseHandle(pipe_handle);
 			}
-
 		} else {
+			DWORD last_error;
+
+			last_error = GetLastError();
+
+			if (last_error == ERROR_FILE_NOT_FOUND) {
+				if (!did_session_name) {
+					// try the pipe name without the session.
+					// if our session doesn't match, the server will boot us.
+					if (_everything3_wchar_buf_get_pipe_name(&pipe_name_wcbuf, instance_name, FALSE)) {
+						did_session_name = TRUE;
+
+						goto retry;
+					}
+				}
+			} else if (last_error == ERROR_PIPE_BUSY) {
+				DWORD elapsed;
+
+				elapsed = GetTickCount() - tick_start;
+
+				// the server recreates the pipe server immediately, so this shouldn't take long.
+				// the large timeout is for worst case scenarios.
+				if (elapsed < _EVERYTHING3_CONNECT_BUSY_TIMEOUT) {
+					if (WaitNamedPipe(pipe_name_wcbuf.buf, _EVERYTHING3_CONNECT_BUSY_TIMEOUT - elapsed)) {
+						goto retry;
+					}
+				}
+			}
+
 			SetLastError(EVERYTHING3_ERROR_IPC_PIPE_NOT_FOUND);
 		}
 	} else {
@@ -525,6 +671,13 @@ BOOL EVERYTHING3_API Everything3_DestroyClient(_everything3_client_t *client) {
 	if (client) {
 		Everything3_ShutdownClient(client);
 
+		if (client->pipe_handle != INVALID_HANDLE_VALUE) {
+			CloseHandle(client->pipe_handle);
+
+			client->pipe_handle = INVALID_HANDLE_VALUE;
+		}
+
+		// close events after the pipe handle, which could still be using them in overlapped IO.
 		if (client->recv_event) {
 			CloseHandle(client->recv_event);
 		}
@@ -535,12 +688,6 @@ BOOL EVERYTHING3_API Everything3_DestroyClient(_everything3_client_t *client) {
 
 		if (client->shutdown_event) {
 			CloseHandle(client->shutdown_event);
-		}
-
-		if (client->pipe_handle != INVALID_HANDLE_VALUE) {
-			CloseHandle(client->pipe_handle);
-
-			client->pipe_handle = INVALID_HANDLE_VALUE;
 		}
 
 		DeleteCriticalSection(&client->cs);
@@ -559,6 +706,8 @@ static void *_everything3_mem_alloc(SIZE_T size) {
 	void *p;
 
 	if (size == SIZE_MAX) {
+		SetLastError(EVERYTHING3_ERROR_OUT_OF_MEMORY);
+
 		return NULL;
 	}
 
@@ -655,104 +804,66 @@ static BOOL _everything3_wchar_buf_grow_length(_everything3_wchar_buf_t *wcbuf, 
 	return FALSE;
 }
 
-static BOOL _everything3_send(_everything3_client_t *client, DWORD code, const void *in_data, SIZE_T in_size) {
-	if (in_size <= EVERYTHING3_DWORD_MAX) {
-		_everything3_message_t send_message;
+static BOOL _everything3_write_pipe(_everything3_client_t *client, const void *in_data, DWORD in_size) {
+	const BYTE *send_p;
+	DWORD send_run;
+
+	send_p = (const BYTE *)in_data;
+	send_run = in_size;
+
+	while (send_run) {
 		DWORD numwritten;
-		OVERLAPPED send_overlapped;
-		BYTE *send_p;
-		DWORD send_run;
 
-		send_message.code = code;
-		send_message.size = (DWORD)in_size;
+		ZeroMemory(&client->send_overlapped, sizeof(OVERLAPPED));
+		client->send_overlapped.hEvent = client->send_event;
+		ResetEvent(client->send_overlapped.hEvent);
 
-		send_overlapped.hEvent = client->send_event;
-		send_overlapped.Offset = 0;
-		send_overlapped.OffsetHigh = 0;
-
-		send_p = (BYTE *)&send_message;
-		send_run = sizeof(send_message);
-
-		while (send_run) {
-			if (WriteFile(client->pipe_handle, send_p, send_run, &numwritten, &send_overlapped)) {
-				if (numwritten) {
-					send_p += numwritten;
-					send_run -= numwritten;
-
-					continue;
-				} else {
-					SetLastError(EVERYTHING3_ERROR_DISCONNECTED);
-
-					return FALSE;
-				}
-			} else {
-				DWORD last_error;
-
-				last_error = GetLastError();
-
-				if ((last_error == ERROR_IO_INCOMPLETE) || (last_error == ERROR_IO_PENDING)) {
-					HANDLE wait_handles[2];
-
-					wait_handles[0] = client->shutdown_event;
-					wait_handles[1] = client->send_event;
-
-					if (WaitForMultipleObjects(2, wait_handles, FALSE, INFINITE) == WAIT_OBJECT_0) {
-						SetLastError(EVERYTHING3_ERROR_SHUTDOWN);
-
-						return FALSE;
-					}
-
-					if (GetOverlappedResult(client->pipe_handle, &send_overlapped, &numwritten, FALSE)) {
-						if (numwritten) {
-							send_p += numwritten;
-							send_run -= numwritten;
-
-							continue;
-						} else {
-							SetLastError(EVERYTHING3_ERROR_DISCONNECTED);
-
-							return FALSE;
-						}
-					} else {
-						SetLastError(EVERYTHING3_ERROR_DISCONNECTED);
-
-						return FALSE;
-					}
-				} else {
-					SetLastError(EVERYTHING3_ERROR_DISCONNECTED);
-
-					return FALSE;
-				}
-			}
-		}
-
-		send_p = (BYTE *)in_data;
-		send_run = (DWORD)in_size;
-
-		while (send_run) {
-			if (WriteFile(client->pipe_handle, send_p, send_run, &numwritten, &send_overlapped)) {
+		if (WriteFile(client->pipe_handle, send_p, send_run, &numwritten, &client->send_overlapped)) {
+			if (numwritten) {
 				send_p += numwritten;
 				send_run -= numwritten;
 
 				continue;
 			} else {
-				DWORD last_error;
+				SetLastError(EVERYTHING3_ERROR_DISCONNECTED);
 
-				last_error = GetLastError();
+				return FALSE;
+			}
+		} else {
+			DWORD last_error;
 
-				if ((last_error == ERROR_IO_INCOMPLETE) || (last_error == ERROR_IO_PENDING)) {
-					HANDLE wait_handles[2];
+			last_error = GetLastError();
 
-					wait_handles[0] = client->shutdown_event;
-					wait_handles[1] = client->send_event;
+			if ((last_error == ERROR_IO_INCOMPLETE) || (last_error == ERROR_IO_PENDING)) {
+				HANDLE wait_handles[2];
+				DWORD wait_ret;
 
-					if (WaitForMultipleObjects(2, wait_handles, FALSE, INFINITE) == WAIT_OBJECT_0) {
-						SetLastError(EVERYTHING3_ERROR_SHUTDOWN);
+				wait_handles[0] = client->shutdown_event;
+				wait_handles[1] = client->send_event;
 
-						return FALSE;
-					}
+				wait_ret = WaitForMultipleObjects(2, wait_handles, FALSE, INFINITE);
 
-					if (GetOverlappedResult(client->pipe_handle, &send_overlapped, &numwritten, FALSE)) {
+				if (wait_ret == WAIT_OBJECT_0) {
+					SetLastError(EVERYTHING3_ERROR_SHUTDOWN);
+
+					// cancel pending IO and wait for it to complete.
+					CancelIo(client->pipe_handle);
+					GetOverlappedResult(client->pipe_handle, &client->send_overlapped, &numwritten, TRUE);
+
+					return FALSE;
+				}
+
+				if (wait_ret != WAIT_OBJECT_0 + 1) {
+					SetLastError(EVERYTHING3_ERROR_SERVER);
+
+					CancelIo(client->pipe_handle);
+					GetOverlappedResult(client->pipe_handle, &client->send_overlapped, &numwritten, TRUE);
+
+					return FALSE;
+				}
+
+				if (GetOverlappedResult(client->pipe_handle, &client->send_overlapped, &numwritten, TRUE)) {
+					if (numwritten) {
 						send_p += numwritten;
 						send_run -= numwritten;
 
@@ -767,15 +878,38 @@ static BOOL _everything3_send(_everything3_client_t *client, DWORD code, const v
 
 					return FALSE;
 				}
+			} else {
+				SetLastError(EVERYTHING3_ERROR_DISCONNECTED);
+
+				return FALSE;
 			}
 		}
-
-		return TRUE;
-	} else {
-		SetLastError(EVERYTHING3_ERROR_OUT_OF_MEMORY);
-
-		return FALSE;
 	}
+
+	return TRUE;
+}
+
+static BOOL _everything3_send(_everything3_client_t *client, DWORD code, const void *in_data, SIZE_T in_size) {
+	BOOL ret;
+
+	ret = FALSE;
+
+	if (in_size <= EVERYTHING3_DWORD_MAX) {
+		_everything3_message_t send_message;
+
+		send_message.code = code;
+		send_message.size = (DWORD)in_size;
+
+		if (_everything3_write_pipe(client, &send_message, sizeof(_everything3_message_t))) {
+			if (_everything3_write_pipe(client, in_data, (DWORD)in_size)) {
+				ret = TRUE;
+			}
+		}
+	} else {
+		SetLastError(EVERYTHING3_ERROR_INVALID_PARAMETER);
+	}
+
+	return ret;
 }
 
 static BOOL _everything3_recv_header(_everything3_client_t *client, _everything3_message_t *recv_header) {
@@ -793,7 +927,7 @@ static BOOL _everything3_recv_header(_everything3_client_t *client, _everything3
 				} else if (recv_header->code == _EVERYTHING3_RESPONSE_ERROR_CANCELLED) {
 					SetLastError(EVERYTHING3_ERROR_CANCELLED);
 				} else if (recv_header->code == _EVERYTHING3_RESPONSE_ERROR_NOT_FOUND) {
-					SetLastError(EVERYTHING3_ERROR_IPC_PIPE_NOT_FOUND);
+					SetLastError(EVERYTHING3_ERROR_PROPERTY_NOT_FOUND);
 				} else if (recv_header->code == _EVERYTHING3_RESPONSE_ERROR_OUT_OF_MEMORY) {
 					SetLastError(EVERYTHING3_ERROR_SERVER);
 				} else if (recv_header->code == _EVERYTHING3_RESPONSE_ERROR_INVALID_COMMAND) {
@@ -811,14 +945,10 @@ static BOOL _everything3_recv_header(_everything3_client_t *client, _everything3
 static BOOL _everything3_recv_data(_everything3_client_t *client, void *buf, SIZE_T buf_size) {
 	BOOL ret;
 	DWORD numread;
-	OVERLAPPED recv_overlapped;
 	BYTE *recv_p;
 	SIZE_T recv_run;
 
 	ret = FALSE;
-	recv_overlapped.hEvent = client->recv_event;
-	recv_overlapped.Offset = 0;
-	recv_overlapped.OffsetHigh = 0;
 
 	recv_p = (BYTE *)buf;
 	recv_run = buf_size;
@@ -838,7 +968,11 @@ static BOOL _everything3_recv_data(_everything3_client_t *client, void *buf, SIZ
 			chunk_size = 65536;
 		}
 
-		if (ReadFile(client->pipe_handle, recv_p, chunk_size, &numread, &recv_overlapped)) {
+		ZeroMemory(&client->recv_overlapped, sizeof(OVERLAPPED));
+		client->recv_overlapped.hEvent = client->recv_event;
+		ResetEvent(client->recv_overlapped.hEvent);
+
+		if (ReadFile(client->pipe_handle, recv_p, chunk_size, &numread, &client->recv_overlapped)) {
 			if (numread) {
 				recv_p += numread;
 				recv_run -= numread;
@@ -854,17 +988,33 @@ static BOOL _everything3_recv_data(_everything3_client_t *client, void *buf, SIZ
 
 			if ((last_error == ERROR_IO_INCOMPLETE) || (last_error == ERROR_IO_PENDING)) {
 				HANDLE wait_handles[2];
+				DWORD wait_ret;
 
 				wait_handles[0] = client->shutdown_event;
 				wait_handles[1] = client->recv_event;
 
-				if (WaitForMultipleObjects(2, wait_handles, FALSE, INFINITE) == WAIT_OBJECT_0) {
+				wait_ret = WaitForMultipleObjects(2, wait_handles, FALSE, INFINITE);
+
+				if (wait_ret == WAIT_OBJECT_0) {
 					SetLastError(EVERYTHING3_ERROR_SHUTDOWN);
+
+					// cancel pending IO and wait for it to complete.
+					CancelIo(client->pipe_handle);
+					GetOverlappedResult(client->pipe_handle, &client->recv_overlapped, &numread, TRUE);
 
 					break;
 				}
 
-				if (GetOverlappedResult(client->pipe_handle, &recv_overlapped, &numread, FALSE)) {
+				if (wait_ret != WAIT_OBJECT_0 + 1) {
+					SetLastError(EVERYTHING3_ERROR_SHUTDOWN);
+
+					CancelIo(client->pipe_handle);
+					GetOverlappedResult(client->pipe_handle, &client->recv_overlapped, &numread, TRUE);
+
+					break;
+				}
+
+				if (GetOverlappedResult(client->pipe_handle, &client->recv_overlapped, &numread, TRUE)) {
 					if (numread) {
 						recv_p += numread;
 						recv_run -= numread;
@@ -1071,10 +1221,14 @@ static EVERYTHING3_UTF8 *_everything3_utf8_string_copy_wchar_string(EVERYTHING3_
 }
 
 static BOOL _everything3_utf8_buf_copy_wchar_string(_everything3_utf8_buf_t *cbuf, const EVERYTHING3_WCHAR *ws) {
-	if (_everything3_utf8_buf_grow_length(cbuf, (SIZE_T)_everything3_utf8_string_copy_wchar_string(NULL, ws))) {
-		_everything3_utf8_string_copy_wchar_string(cbuf->buf, ws);
+	if (ws) {
+		if (_everything3_utf8_buf_grow_length(cbuf, (SIZE_T)_everything3_utf8_string_copy_wchar_string(NULL, ws))) {
+			_everything3_utf8_string_copy_wchar_string(cbuf->buf, ws);
 
-		return TRUE;
+			return TRUE;
+		}
+	} else {
+		SetLastError(EVERYTHING3_ERROR_INVALID_PARAMETER);
 	}
 
 	return FALSE;
@@ -1202,8 +1356,24 @@ std::mutex g_everything4Wh_ThreadMutex;
 std::atomic<HANDLE> g_everything4Wh_Thread;
 HANDLE g_everything4Wh_ThreadReadyEvent;
 
-bool IsUncPath(PCWSTR folderPath) {
-    return folderPath[0] == L'\\' && folderPath[1] == L'\\';
+bool IsNetworkPath(PCWSTR folderPath) {
+    // UNC path, e.g. \\server\share.
+    if (folderPath[0] == L'\\' && folderPath[1] == L'\\') {
+        return true;
+    }
+
+    // Mapped network drive, e.g. Z:\. GetDriveType reads the drive type from
+    // the local mount table without hitting the network, so it's cheap.
+    if (((folderPath[0] >= L'A' && folderPath[0] <= L'Z') ||
+         (folderPath[0] >= L'a' && folderPath[0] <= L'z')) &&
+        folderPath[1] == L':' && folderPath[2] == L'\\') {
+        WCHAR root[] = {folderPath[0], L':', L'\\', L'\0'};
+        if (GetDriveType(root) == DRIVE_REMOTE) {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 bool IsReparse(PCWSTR folderPath) {
@@ -1263,9 +1433,88 @@ std::wstring ResolvePath(PCWSTR path) {
     return result;
 }
 
+// Returns the target of a symbolic link or a junction if it's a network
+// location, or an empty string otherwise. Only the link itself is read, its
+// target isn't accessed.
+std::wstring GetReparsePointNetworkTarget(PCWSTR folderPath) {
+    HANDLE handle = CreateFile(
+        folderPath, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        return {};
+    }
+
+    // Layout of REPARSE_DATA_BUFFER from the DDK, up to the path buffer.
+    struct ReparseData {
+        ULONG ReparseTag;
+        USHORT ReparseDataLength;
+        USHORT Reserved;
+        USHORT SubstituteNameOffset;
+        USHORT SubstituteNameLength;
+        USHORT PrintNameOffset;
+        USHORT PrintNameLength;
+    };
+
+    std::vector<BYTE> buffer(MAXIMUM_REPARSE_DATA_BUFFER_SIZE);
+    DWORD bytesReturned;
+    BOOL succeeded =
+        DeviceIoControl(handle, FSCTL_GET_REPARSE_POINT, nullptr, 0,
+                        buffer.data(), buffer.size(), &bytesReturned, nullptr);
+    CloseHandle(handle);
+    if (!succeeded || bytesReturned < sizeof(ReparseData)) {
+        return {};
+    }
+
+    const auto* reparseData = (const ReparseData*)buffer.data();
+
+    // Symbolic links have an additional Flags field before the path buffer.
+    size_t pathBufferOffset;
+    switch (reparseData->ReparseTag) {
+        case IO_REPARSE_TAG_SYMLINK:
+            pathBufferOffset = sizeof(ReparseData) + sizeof(ULONG);
+            break;
+        case IO_REPARSE_TAG_MOUNT_POINT:
+            pathBufferOffset = sizeof(ReparseData);
+            break;
+        default:
+            return {};
+    }
+
+    size_t offset = pathBufferOffset + reparseData->SubstituteNameOffset;
+    size_t length = reparseData->SubstituteNameLength;
+    if (offset + length > bytesReturned) {
+        return {};
+    }
+
+    std::wstring_view target((PCWSTR)(buffer.data() + offset),
+                             length / sizeof(WCHAR));
+
+    // Absolute targets, e.g. \??\UNC\server\share or \??\Z:\folder. Relative
+    // symbolic links don't have this prefix.
+    constexpr auto kNtPathPrefix = L"\\??\\"sv;
+    if (!target.starts_with(kNtPathPrefix)) {
+        return {};
+    }
+
+    // The \??\ NT prefix is equivalent to the \\?\ Win32 prefix.
+    target.remove_prefix(kNtPathPrefix.size());
+    std::wstring path = NativePathToPath(L"\\\\?\\" + std::wstring(target));
+    if (!IsNetworkPath(path.c_str())) {
+        return {};
+    }
+
+    return path;
+}
+
 DWORD WINAPI Everything4Wh_Thread(void* parameter);
 
-unsigned Everything4Wh_GetFileSize(PCWSTR folderPath, int64_t* size) {
+// If checkReparsePoint is set, a zero size is checked for being a reparse
+// point, which accesses the folder.
+unsigned Everything4Wh_GetFileSize(PCWSTR folderPath,
+                                   int64_t* size,
+                                   bool checkReparsePoint = true) {
     *size = 0;
 
     // Prevent querying from within the Everything process to avoid deadlocks.
@@ -1291,7 +1540,7 @@ unsigned Everything4Wh_GetFileSize(PCWSTR folderPath, int64_t* size) {
             return ES_QUERY_NO_INDEX;
         }
 
-        if (!*size && IsReparse(folderPath)) {
+        if (!*size && checkReparsePoint && IsReparse(folderPath)) {
             return ES_QUERY_ZERO_SIZE_REPARSE_POINT;
         }
 
@@ -1390,7 +1639,8 @@ unsigned Everything4Wh_GetFileSize(PCWSTR folderPath, int64_t* size) {
             result = ES_QUERY_REPLY_TIMEOUT;
         } else if (!g_gsReply.bResult) {
             result = ES_QUERY_NO_INDEX;
-        } else if (!g_gsReply.liSize && IsReparse(folderPath)) {
+        } else if (!g_gsReply.liSize && checkReparsePoint &&
+                   IsReparse(folderPath)) {
             result = ES_QUERY_ZERO_SIZE_REPARSE_POINT;
         } else {
             *size = g_gsReply.liSize;
@@ -1705,9 +1955,11 @@ HRESULT WINAPI CFSFolder__GetSize_Hook(void* pCFSFolder,
 
     HRESULT ret = CFSFolder__GetSize_Original(pCFSFolder, itemidChild, idFolder,
                                               propVariant);
+    // The folder walk reports links to folders as items without entering
+    // them, and querying their size gets here. Leave them out of the total.
     if (g_inCRecursiveFolderOperation_Prepare ||
-        g_inCRecursiveFolderOperation_Do || ret != S_OK ||
-        propVariant->vt != VT_EMPTY) {
+        g_inCRecursiveFolderOperation_Do || g_inCalculateFolderSize ||
+        ret != S_OK || propVariant->vt != VT_EMPTY) {
         return ret;
     }
 
@@ -1747,10 +1999,11 @@ HRESULT WINAPI CFSFolder__GetSize_Hook(void* pCFSFolder,
 
     g_cacheShellFolder = std::move(shellFolder2Vector);
 
-    auto [cacheIt, cacheMissing] = g_cacheShellFolderSizes.try_emplace(
-        PIDLToVector(itemidChild), std::nullopt);
+    auto cacheKey = PIDLToVector(itemidChild);
+    auto cacheIt = g_cacheShellFolderSizes.find(cacheKey);
+    std::optional<ULONGLONG> folderSize;
 
-    if (cacheMissing) {
+    if (cacheIt == g_cacheShellFolderSizes.end()) {
         winrt::com_ptr<IShellFolder2> childFolder;
         hr = shellFolder2->BindToObject(itemidChild, nullptr,
                                         IID_PPV_ARGS(childFolder.put()));
@@ -1771,11 +2024,26 @@ HRESULT WINAPI CFSFolder__GetSize_Hook(void* pCFSFolder,
                 // the link itself. Subfolders of reparse points aren't indexed,
                 // so ES_QUERY_NO_INDEX is returned in this case.
                 //
-                // Avoid resolving UNC folders which are not indexed as it can
-                // be slow, and will be done for all folders if the UNC host
-                // isn't indexed.
-                if (result == ES_QUERY_ZERO_SIZE_REPARSE_POINT ||
-                    (result == ES_QUERY_NO_INDEX && !IsUncPath(path.c_str()))) {
+                // Avoid resolving network folders (UNC paths and mapped network
+                // drives) which are not indexed as it can be slow, and will be
+                // done for all folders if the network host isn't indexed.
+                // Links to network folders aren't resolved either, since that
+                // can block for a long time, e.g. until a NAS disk spins up.
+                // Their target is read from the link and queried directly.
+                std::wstring networkTarget;
+                if (result == ES_QUERY_ZERO_SIZE_REPARSE_POINT) {
+                    networkTarget = GetReparsePointNetworkTarget(path.c_str());
+                }
+
+                if (!networkTarget.empty()) {
+                    Wh_Log(L"Trying network link target %s",
+                           networkTarget.c_str());
+                    result = Everything4Wh_GetFileSize(
+                        networkTarget.c_str(), &size,
+                        /*checkReparsePoint=*/false);
+                } else if (result == ES_QUERY_ZERO_SIZE_REPARSE_POINT ||
+                           (result == ES_QUERY_NO_INDEX &&
+                            !IsNetworkPath(path.c_str()))) {
                     Wh_Log(L"Resolving path due to status: %s",
                            g_gsQueryStatus[result]);
 
@@ -1801,7 +2069,7 @@ HRESULT WINAPI CFSFolder__GetSize_Hook(void* pCFSFolder,
                 }
 
                 if (result == ES_QUERY_OK) {
-                    cacheIt->second = size;
+                    folderSize = size;
                 } else {
                     Wh_Log(L"Failed to get size: %s", g_gsQueryStatus[result]);
                 }
@@ -1809,15 +2077,19 @@ HRESULT WINAPI CFSFolder__GetSize_Hook(void* pCFSFolder,
                 Wh_Log(L"Failed to get path");
             }
         } else {
-            cacheIt->second = CalculateFolderSize(childFolder.get());
+            g_inCalculateFolderSize = true;
+            folderSize = CalculateFolderSize(childFolder.get());
+            g_inCalculateFolderSize = false;
         }
+
+        g_cacheShellFolderSizes[std::move(cacheKey)] = folderSize;
     } else {
         Wh_Log(L"Using cached size");
+        folderSize = cacheIt->second;
     }
 
     g_cacheShellFolderLastUsedTickCount = GetTickCount();
 
-    std::optional<ULONGLONG> folderSize = cacheIt->second;
     if (folderSize) {
         propVariant->uhVal.QuadPart = *folderSize;
         propVariant->vt = VT_UI8;
@@ -1851,6 +2123,82 @@ HRESULT __thiscall CRecursiveFolderOperation_Do_Hook(void* pThis) {
     HRESULT ret = CRecursiveFolderOperation_Do_Original(pThis);
 
     g_inCRecursiveFolderOperation_Do = false;
+
+    return ret;
+}
+
+using CDefCollection_Item_GetValue_t =
+    HRESULT(WINAPI*)(void* pThis,
+                     const void* itemKey,
+                     int valueAccessMode,
+                     const PROPERTYKEY* key,
+                     PROPVARIANT* propVariant,
+                     int* valueState);
+CDefCollection_Item_GetValue_t CDefCollection_Item_GetValue_Original;
+HRESULT WINAPI CDefCollection_Item_GetValue_Hook(void* pThis,
+                                                 const void* itemKey,
+                                                 int valueAccessMode,
+                                                 const PROPERTYKEY* key,
+                                                 PROPVARIANT* propVariant,
+                                                 int* valueState) {
+    auto hookScope = hookRefCountScope();
+
+    bool prevInItemGetValueSize = g_inCDefCollection_Item_GetValue_Size;
+    g_inCDefCollection_Item_GetValue_Size =
+        IsEqualPropertyKey(*key, kPKEY_Size);
+
+    HRESULT ret = CDefCollection_Item_GetValue_Original(
+        pThis, itemKey, valueAccessMode, key, propVariant, valueState);
+
+    g_inCDefCollection_Item_GetValue_Size = prevInItemGetValueSize;
+
+    return ret;
+}
+
+// The GIPTYPE value which makes _GetItemProperty extract the value if it isn't
+// cached or the cached value is dirty.
+constexpr int kGipTypeExtract = 0;
+
+using CDefCollection__GetItemProperty_t =
+    HRESULT(__thiscall*)(void* pThis,
+                         void* itemStore,
+                         const void* itemKey,
+                         int gipType,
+                         const PROPERTYKEY* key,
+                         int* dirty,
+                         PROPVARIANT* propVariant);
+CDefCollection__GetItemProperty_t CDefCollection__GetItemProperty_Original;
+HRESULT __thiscall CDefCollection__GetItemProperty_Hook(
+    void* pThis,
+    void* itemStore,
+    const void* itemKey,
+    int gipType,
+    const PROPERTYKEY* key,
+    int* dirty,
+    PROPVARIANT* propVariant) {
+    auto hookScope = hookRefCountScope();
+
+    HRESULT ret = CDefCollection__GetItemProperty_Original(
+        pThis, itemStore, itemKey, gipType, key, dirty, propVariant);
+
+    // When Item_GetValue only looks up the cached size, on a cache miss it
+    // takes the size from the item's WIN32_FIND_DATA, which has no size for
+    // folders. Extract the size instead, which goes through
+    // CFSFolder::_GetSize.
+    if (!g_inCDefCollection_Item_GetValue_Size || gipType == kGipTypeExtract ||
+        (SUCCEEDED(ret) && !(dirty && *dirty)) ||
+        !IsEqualPropertyKey(*key, kPKEY_Size)) {
+        return ret;
+    }
+
+    Wh_Log(L">");
+
+    PropVariantClear(propVariant);
+    ret = CDefCollection__GetItemProperty_Original(
+        pThis, itemStore, itemKey, kGipTypeExtract, key, nullptr, propVariant);
+    if (SUCCEEDED(ret) && dirty) {
+        *dirty = 0;
+    }
 
     return ret;
 }
@@ -1918,6 +2266,29 @@ HRESULT WINAPI CFSFolder_CompareIDs_Hook(void* pCFSFolder,
     } else {
         return 0;
     }
+}
+
+using CFSFolder_GetFormatForDisplayFlags_t = HRESULT(
+    WINAPI*)(void* pThis, const PROPERTYKEY* key, PROPDESC_FORMAT_FLAGS* pdff);
+CFSFolder_GetFormatForDisplayFlags_t
+    CFSFolder_GetFormatForDisplayFlags_Original;
+HRESULT WINAPI
+CFSFolder_GetFormatForDisplayFlags_Hook(void* pThis,
+                                        const PROPERTYKEY* key,
+                                        PROPDESC_FORMAT_FLAGS* pdff) {
+    auto hookScope = hookRefCountScope();
+
+    HRESULT ret = CFSFolder_GetFormatForDisplayFlags_Original(pThis, key, pdff);
+    if (FAILED(ret) || !IsEqualPropertyKey(*key, kPKEY_Size)) {
+        return ret;
+    }
+
+    Wh_Log(L">");
+
+    // Without flags from the folder, the view uses its default flags, which
+    // are KB-only in details.
+    *pdff = PDFF_DEFAULT;
+    return E_NOTIMPL;
 }
 
 bool StartsWithCaseInsensitive(std::wstring_view str,
@@ -2329,6 +2700,97 @@ HRESULT WINAPI SHOpenFolderAndSelectItems_Hook(LPCITEMIDLIST pidlFolder,
     return S_OK;
 }
 
+HMODULE GetModuleFromAddress(void* address) {
+    HMODULE module;
+    if (!GetModuleHandleEx(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (PCWSTR)address, &module)) {
+        return nullptr;
+    }
+
+    return module;
+}
+
+std::wstring GetModulePath(HMODULE module) {
+    if (!module) {
+        return L"<unknown>";
+    }
+
+    std::wstring path(MAX_PATH, L'\0');
+    while (true) {
+        DWORD len = GetModuleFileName(module, path.data(), path.size());
+        if (len == 0) {
+            return L"<unknown>";
+        }
+
+        // A result equal to the buffer size means the path was truncated.
+        if (len == path.size()) {
+            path.resize(len * 2);
+            continue;
+        }
+
+        path.resize(len);
+        return path;
+    }
+}
+
+// Whether the path is under the Windows directory.
+bool IsSystemModulePath(PCWSTR path) {
+    WCHAR windowsDir[MAX_PATH];
+    UINT len = GetSystemWindowsDirectory(windowsDir, ARRAYSIZE(windowsDir));
+    if (len == 0 || len >= ARRAYSIZE(windowsDir)) {
+        return false;
+    }
+
+    return _wcsnicmp(path, windowsDir, len) == 0 && path[len] == L'\\';
+}
+
+// Another hook on top of ours makes its hook function the direct caller, so a
+// few frames further up the stack are checked as well. A hook isn't in a system
+// module, so the search stops at the first frame in one.
+[[clang::noinline]] bool IsHookCallerFromModule(void* retAddress,
+                                                PCWSTR moduleName) {
+    HMODULE expectedModule = GetModuleHandle(moduleName);
+    if (!expectedModule) {
+        return false;
+    }
+
+    HMODULE callerModule = GetModuleFromAddress(retAddress);
+    if (callerModule == expectedModule) {
+        return true;
+    }
+
+    std::wstring callerPath = GetModulePath(callerModule);
+    if (IsSystemModulePath(callerPath.c_str())) {
+        Wh_Log(L"Skipping caller %p in module %s, expected %s", retAddress,
+               callerPath.c_str(), moduleName);
+        return false;
+    }
+
+    Wh_Log(L"Tracing caller %p in module %s, expected %s", retAddress,
+           callerPath.c_str(), moduleName);
+
+    // The backtrace skips the frames of this function, the hook, and the
+    // caller.
+    void* frames[4];
+    WORD count = CaptureStackBackTrace(3, ARRAYSIZE(frames), frames, nullptr);
+    for (WORD i = 0; i < count; i++) {
+        HMODULE module = GetModuleFromAddress(frames[i]);
+        std::wstring modulePath = GetModulePath(module);
+        Wh_Log(L"Frame %u: %p in module %s", i + 1, frames[i],
+               modulePath.c_str());
+        if (module == expectedModule) {
+            return true;
+        }
+
+        if (IsSystemModulePath(modulePath.c_str())) {
+            return false;
+        }
+    }
+
+    return false;
+}
+
 using PSFormatForDisplayAlloc_t = decltype(&PSFormatForDisplayAlloc);
 PSFormatForDisplayAlloc_t PSFormatForDisplayAlloc_Original;
 HRESULT WINAPI PSFormatForDisplayAlloc_Hook(const PROPERTYKEY& key,
@@ -2345,18 +2807,8 @@ HRESULT WINAPI PSFormatForDisplayAlloc_Hook(const PROPERTYKEY& key,
         return original();
     }
 
-    void* retAddress = __builtin_return_address(0);
-
-    HMODULE explorerFrame = GetModuleHandle(L"explorerframe.dll");
-    if (!explorerFrame) {
-        return original();
-    }
-
-    HMODULE module;
-    if (!GetModuleHandleEx(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           (PCWSTR)retAddress, &module) ||
-        module != explorerFrame) {
+    if (!IsHookCallerFromModule(__builtin_return_address(0),
+                                L"explorerframe.dll")) {
         return original();
     }
 
@@ -2382,18 +2834,7 @@ HRESULT WINAPI PSFormatForDisplay_Hook(const PROPERTYKEY& propkey,
         return original();
     }
 
-    void* retAddress = __builtin_return_address(0);
-
-    HMODULE shell32 = GetModuleHandle(L"shell32.dll");
-    if (!shell32) {
-        return original();
-    }
-
-    HMODULE module;
-    if (!GetModuleHandleEx(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           (PCWSTR)retAddress, &module) ||
-        module != shell32) {
+    if (!IsHookCallerFromModule(__builtin_return_address(0), L"shell32.dll")) {
         return original();
     }
 
@@ -2534,7 +2975,7 @@ bool HookWindowsStorageSymbols() {
     }
 
     // windows.storage.dll
-    WindhawkUtils::SYMBOL_HOOK windowsStorageHooks[] = {
+    WindhawkUtils::SYMBOL_HOOK folderSizesHooks[] = {
         {
             {
 #ifdef _WIN64
@@ -2571,6 +3012,30 @@ bool HookWindowsStorageSymbols() {
         {
             {
 #ifdef _WIN64
+                LR"(public: virtual long __cdecl CDefCollection::Item_GetValue(struct tagITEMKEY const *,enum VALUE_ACCESS_MODE,struct _tagpropertykey const &,struct tagPROPVARIANT *,enum VALUE_STATE *))",
+#else
+                LR"(public: virtual long __stdcall CDefCollection::Item_GetValue(struct tagITEMKEY const *,enum VALUE_ACCESS_MODE,struct _tagpropertykey const &,struct tagPROPVARIANT *,enum VALUE_STATE *))",
+#endif
+            },
+            &CDefCollection_Item_GetValue_Original,
+            CDefCollection_Item_GetValue_Hook,
+            true,
+        },
+        {
+            {
+#ifdef _WIN64
+                LR"(private: long __cdecl CDefCollection::_GetItemProperty(struct IItemStore *,struct tagITEMKEY const *,enum GIPTYPE,struct _tagpropertykey const &,int *,struct tagPROPVARIANT *))",
+#else
+                LR"(private: long __thiscall CDefCollection::_GetItemProperty(struct IItemStore *,struct tagITEMKEY const *,enum GIPTYPE,struct _tagpropertykey const &,int *,struct tagPROPVARIANT *))",
+#endif
+            },
+            &CDefCollection__GetItemProperty_Original,
+            CDefCollection__GetItemProperty_Hook,
+            true,
+        },
+        {
+            {
+#ifdef _WIN64
                 LR"(public: virtual long __cdecl CFSFolder::MapColumnToSCID(unsigned int,struct _tagpropertykey *))",
 #else
                 LR"(public: virtual long __stdcall CFSFolder::MapColumnToSCID(unsigned int,struct _tagpropertykey *))",
@@ -2601,8 +3066,41 @@ bool HookWindowsStorageSymbols() {
         },
     };
 
-    return HookSymbols(windowsStorageModule, windowsStorageHooks,
-                       ARRAYSIZE(windowsStorageHooks));
+    // windows.storage.dll
+    WindhawkUtils::SYMBOL_HOOK alwaysKbHooks[] = {
+        {
+            {
+#ifdef _WIN64
+                LR"(public: virtual long __cdecl CFSFolder::GetFormatForDisplayFlags(struct _tagpropertykey const &,enum PROPDESC_FORMAT_FLAGS *))",
+#else
+                LR"(public: virtual long __stdcall CFSFolder::GetFormatForDisplayFlags(struct _tagpropertykey const &,enum PROPDESC_FORMAT_FLAGS *))",
+#endif
+            },
+            &CFSFolder_GetFormatForDisplayFlags_Original,
+            CFSFolder_GetFormatForDisplayFlags_Hook,
+            true,
+        },
+    };
+
+    // Alias for the extract_mod_symbols.py script.
+    using COMBINED_SH = WindhawkUtils::SYMBOL_HOOK;
+    COMBINED_SH allHooks[  //
+        ARRAYSIZE(folderSizesHooks) + ARRAYSIZE(alwaysKbHooks)];
+    int index = 0;
+
+    if (g_settings.calculateFolderSizes != CalculateFolderSizes::disabled) {
+        for (auto& hook : folderSizesHooks) {
+            allHooks[index++] = std::move(hook);
+        }
+    }
+
+    if (g_settings.fileSizeUnits == FileSizeUnits::alwaysKb) {
+        for (auto& hook : alwaysKbHooks) {
+            allHooks[index++] = std::move(hook);
+        }
+    }
+
+    return HookSymbols(windowsStorageModule, allHooks, index);
 }
 
 // A workaround for https://github.com/mstorsjo/llvm-mingw/issues/459.
@@ -2638,8 +3136,9 @@ void** FindImportPtr(HMODULE hFindInModule,
     pDosHeader = (IMAGE_DOS_HEADER*)hFindInModule;
     pNtHeader = (IMAGE_NT_HEADERS*)((char*)pDosHeader + pDosHeader->e_lfanew);
 
-    if (!pNtHeader->OptionalHeader.DataDirectory[1].VirtualAddress)
+    if (!pNtHeader->OptionalHeader.DataDirectory[1].VirtualAddress) {
         return nullptr;
+    }
 
     ImageBase = (ULONG_PTR)hFindInModule;
     pImportDescriptor =
@@ -2664,14 +3163,17 @@ void** FindImportPtr(HMODULE hFindInModule,
                         ImageImportByName += sizeof(WORD);
 
                         if (lstrcmpA((char*)(ImageBase + ImageImportByName),
-                                     pImportName) == 0)
+                                     pImportName) == 0) {
                             return (void**)pFirstThunk;
+                        }
                     }
                 } else {
-                    if (((ULONG_PTR)pImportName & ~0xFFFF) == 0)
+                    if (((ULONG_PTR)pImportName & ~0xFFFF) == 0) {
                         if ((ImageImportByName & 0xFFFF) ==
-                            (ULONG_PTR)pImportName)
+                            (ULONG_PTR)pImportName) {
                             return (void**)pFirstThunk;
+                        }
+                    }
                 }
 
                 pOriginalFirstThunk++;
@@ -2839,7 +3341,16 @@ void LoadSettings() {
     Wh_FreeStringSetting(calculateFolderSizes);
 
     g_settings.sortSizesMixFolders = Wh_GetIntSetting(L"sortSizesMixFolders");
-    g_settings.disableKbOnlySizes = Wh_GetIntSetting(L"disableKbOnlySizes");
+
+    PCWSTR fileSizeUnits = Wh_GetStringSetting(L"disableKbOnlySizes");
+    g_settings.fileSizeUnits = FileSizeUnits::windowsDefault;
+    if (wcscmp(fileSizeUnits, L"1") == 0) {
+        g_settings.fileSizeUnits = FileSizeUnits::mbGbForLargeFiles;
+    } else if (wcscmp(fileSizeUnits, L"alwaysKb") == 0) {
+        g_settings.fileSizeUnits = FileSizeUnits::alwaysKb;
+    }
+    Wh_FreeStringSetting(fileSizeUnits);
+
     g_settings.useIecTerms = Wh_GetIntSetting(L"useIecTerms");
 }
 
@@ -2850,20 +3361,23 @@ BOOL Wh_ModInit() {
 
     LoadSettings();
 
-    if (g_settings.calculateFolderSizes != CalculateFolderSizes::disabled) {
+    if (g_settings.calculateFolderSizes != CalculateFolderSizes::disabled ||
+        g_settings.fileSizeUnits == FileSizeUnits::alwaysKb) {
         if (!HookWindowsStorageSymbols()) {
             Wh_Log(L"Failed hooking Windows Storage symbols");
             return false;
         }
+    }
 
+    if (g_settings.calculateFolderSizes != CalculateFolderSizes::disabled) {
         HMODULE kernelBaseModule = GetModuleHandle(L"kernelbase.dll");
         if (kernelBaseModule) {
             auto pRegQueryValueExW = (RegQueryValueExW_t)GetProcAddress(
                 kernelBaseModule, "RegQueryValueExW");
             if (pRegQueryValueExW) {
-                WindhawkUtils::Wh_SetFunctionHookT(pRegQueryValueExW,
-                                                   RegQueryValueExW_Hook,
-                                                   &RegQueryValueExW_Original);
+                WindhawkUtils::SetFunctionHook(pRegQueryValueExW,
+                                               RegQueryValueExW_Hook,
+                                               &RegQueryValueExW_Original);
             }
         }
     }
@@ -2894,21 +3408,21 @@ BOOL Wh_ModInit() {
         if (isEverything) {
             g_isEverything = true;
 
-            WindhawkUtils::Wh_SetFunctionHookT(
+            WindhawkUtils::SetFunctionHook(
                 SHOpenFolderAndSelectItems, SHOpenFolderAndSelectItems_Hook,
                 &SHOpenFolderAndSelectItems_Original);
         }
     }
 
-    if (g_settings.disableKbOnlySizes) {
-        WindhawkUtils::Wh_SetFunctionHookT(PSFormatForDisplayAlloc,
-                                           PSFormatForDisplayAlloc_Hook,
-                                           &PSFormatForDisplayAlloc_Original);
+    if (g_settings.fileSizeUnits == FileSizeUnits::mbGbForLargeFiles) {
+        WindhawkUtils::SetFunctionHook(PSFormatForDisplayAlloc,
+                                       PSFormatForDisplayAlloc_Hook,
+                                       &PSFormatForDisplayAlloc_Original);
 
         // Used by older file dialogs, for example Regedit's export dialog.
-        WindhawkUtils::Wh_SetFunctionHookT(PSFormatForDisplay,
-                                           PSFormatForDisplay_Hook,
-                                           &PSFormatForDisplay_Original);
+        WindhawkUtils::SetFunctionHook(PSFormatForDisplay,
+                                       PSFormatForDisplay_Hook,
+                                       &PSFormatForDisplay_Original);
     }
 
     if (g_settings.useIecTerms) {
@@ -2922,15 +3436,15 @@ BOOL Wh_ModInit() {
 
         auto pPSStrFormatByteSizeW =
             (PSStrFormatByteSizeW_t)GetProcAddress(propsysModule, (PCSTR)421);
-        WindhawkUtils::Wh_SetFunctionHookT(pPSStrFormatByteSizeW,
-                                           PSStrFormatByteSizeW_Hook,
-                                           &PSStrFormatByteSizeW_Original);
+        WindhawkUtils::SetFunctionHook(pPSStrFormatByteSizeW,
+                                       PSStrFormatByteSizeW_Hook,
+                                       &PSStrFormatByteSizeW_Original);
 
         auto pPSStrFormatKBSizeW =
             (PSStrFormatKBSizeW_t)GetProcAddress(propsysModule, (PCSTR)422);
-        WindhawkUtils::Wh_SetFunctionHookT(pPSStrFormatKBSizeW,
-                                           PSStrFormatKBSizeW_Hook,
-                                           &PSStrFormatKBSizeW_Original);
+        WindhawkUtils::SetFunctionHook(pPSStrFormatKBSizeW,
+                                       PSStrFormatKBSizeW_Hook,
+                                       &PSStrFormatKBSizeW_Original);
 
         HMODULE kernelBaseModule = GetModuleHandle(L"kernelbase.dll");
         HMODULE kernel32Module = GetModuleHandle(L"kernel32.dll");

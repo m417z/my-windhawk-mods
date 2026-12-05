@@ -1,8 +1,8 @@
 // ==WindhawkMod==
 // @id              taskbar-notification-icon-spacing
 // @name            Taskbar tray icon spacing and grid
-// @description     Reduce or increase the spacing between tray icons on the taskbar, optionally have a grid of tray icons (Windows 11 only)
-// @version         1.3.1
+// @description     Reduce or increase the spacing between tray icons on the taskbar, change their size, optionally have a grid of tray icons (Windows 11 only)
+// @version         1.5
 // @author          m417z
 // @github          https://github.com/m417z
 // @twitter         https://twitter.com/m417z
@@ -24,8 +24,8 @@
 /*
 # Taskbar tray icon spacing and grid
 
-Reduce or increase the spacing between tray icons on the taskbar, optionally
-have a grid of tray icons.
+Reduce or increase the spacing between tray icons on the taskbar, change their
+size, optionally have a grid of tray icons.
 
 Only Windows 11 version 22H2 or newer is currently supported. For older Windows
 versions check out [7+ Taskbar Tweaker](https://tweaker.ramensoftware.com/).
@@ -41,6 +41,14 @@ versions check out [7+ Taskbar Tweaker](https://tweaker.ramensoftware.com/).
 
 ![Tray icon width: 18, rows: 2](https://i.imgur.com/zOUUTmb.png) \
 *Tray icon width: 18, rows: 2*
+
+## Vertical taskbar
+
+With the native vertical taskbar of newer Windows 11 builds, the tray icon width
+sets the height of the tray icons, and the tray icon rows set the number of
+columns of the grid of tray icons. With a single row, the tray icons are
+arranged in a grid when the taskbar is wide enough. The tray icon size applies
+to the notification icons, and the other tray icons keep their size.
 */
 // ==/WindhawkModReadme==
 
@@ -48,15 +56,31 @@ versions check out [7+ Taskbar Tweaker](https://tweaker.ramensoftware.com/).
 /*
 - notificationIconWidth: 24
   $name: Tray icon width
-  $description: 'Windows 11 default: 32'
+  $description: >-
+    Windows 11 default: 32
+
+    With the native vertical taskbar, sets the tray icon height.
+- notificationIconSize: 16
+  $name: Tray icon size
+  $description: >-
+    Windows 11 default: 16
+
+    Icons which apps provide in a smaller size are scaled up, and might look
+    blurry. Keep the tray icon width larger than the icon size to have some
+    space between the icons.
 - notificationIconRows: 1
   $name: Tray icon rows
   $description: >-
-    Allows having a grid of tray icons
+    Allows having a grid of tray icons.
+
+    With the native vertical taskbar, sets the number of columns. With 1, the
+    tray icons are arranged in a grid when the taskbar is wide enough, and the
+    number of columns depends on the tray icon width.
 - gridArrangement: rowFirstLeftToRight
   $name: Grid arrangement
   $description: >-
-    The order in which tray icons are arranged when using multiple rows.
+    The order in which tray icons are arranged when using multiple rows. Not
+    used with the native vertical taskbar.
     Row-first fills each row before moving to the next.
     Column-first fills each column before moving to the next.
     Examples with icons A-G and 2 rows:
@@ -91,13 +115,21 @@ versions check out [7+ Taskbar Tweaker](https://tweaker.ramensoftware.com/).
   $name: Tray overflow icon width
   $description: >-
     The width of icons that appear in the overflow popup when clicking on the
-    chevron icon
+    chevron icon.
 
     Windows 11 default: 40
+- overflowIconSize: 16
+  $name: Tray overflow icon size
+  $description: >-
+    The size of icons that appear in the overflow popup when clicking on the
+    chevron icon. Keep the tray overflow icon width larger than the icon size
+    to have some space between the icons.
+
+    Windows 11 default: 16
 - overflowIconsPerRow: 5
   $name: Tray overflow icons per row
   $description: >-
-    The maximum amount of icons per row in the overflow popup
+    The maximum amount of icons per row in the overflow popup.
 
     Windows 11 default: 5
 */
@@ -105,13 +137,17 @@ versions check out [7+ Taskbar Tweaker](https://tweaker.ramensoftware.com/).
 
 #include <windhawk_utils.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <functional>
 #include <list>
+#include <optional>
 
 #undef GetCurrentTime
 
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.UI.Core.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
 #include <winrt/Windows.UI.Xaml.h>
@@ -129,9 +165,11 @@ enum class GridArrangement {
 
 struct {
     int notificationIconWidth;
+    int notificationIconSize;
     int notificationIconRows;
     GridArrangement gridArrangement;
     int overflowIconWidth;
+    int overflowIconSize;
     int overflowIconsPerRow;
 } g_settings;
 
@@ -142,7 +180,11 @@ using FrameworkElementLoadedEventRevoker = winrt::impl::event_revoker<
     IFrameworkElement,
     &winrt::impl::abi<IFrameworkElement>::type::remove_Loaded>;
 
-std::list<FrameworkElementLoadedEventRevoker> g_autoRevokerList;
+// Only accessed from the taskbar thread, which is also where it's cleared in
+// ApplySettings, rather than by the destructor at process exit.
+[[clang::no_destroy]] std::optional<
+    std::list<FrameworkElementLoadedEventRevoker>> g_autoRevokerList{
+    std::in_place};
 
 winrt::weak_ref<FrameworkElement> g_notificationAreaIconsStackPanel;
 winrt::weak_ref<FrameworkElement> g_overflowRootGrid;
@@ -168,34 +210,43 @@ HWND FindCurrentProcessTaskbarWnd() {
     return hTaskbarWnd;
 }
 
-bool IsChildOfElementByName(FrameworkElement element, PCWSTR name) {
+FrameworkElement FindParentByName(FrameworkElement element, PCWSTR name) {
     auto parent = element;
     while (true) {
         parent = Media::VisualTreeHelper::GetParent(parent)
                      .try_as<FrameworkElement>();
         if (!parent) {
-            return false;
+            return nullptr;
         }
 
         if (parent.Name() == name) {
-            return true;
+            return parent;
+        }
+    }
+}
+
+bool IsChildOfElementByName(FrameworkElement element, PCWSTR name) {
+    return !!FindParentByName(element, name);
+}
+
+FrameworkElement FindParentByClassName(FrameworkElement element,
+                                       PCWSTR className) {
+    auto parent = element;
+    while (true) {
+        parent = Media::VisualTreeHelper::GetParent(parent)
+                     .try_as<FrameworkElement>();
+        if (!parent) {
+            return nullptr;
+        }
+
+        if (winrt::get_class_name(parent) == className) {
+            return parent;
         }
     }
 }
 
 bool IsChildOfElementByClassName(FrameworkElement element, PCWSTR className) {
-    auto parent = element;
-    while (true) {
-        parent = Media::VisualTreeHelper::GetParent(parent)
-                     .try_as<FrameworkElement>();
-        if (!parent) {
-            return false;
-        }
-
-        if (winrt::get_class_name(parent) == className) {
-            return true;
-        }
-    }
+    return !!FindParentByClassName(element, className);
 }
 
 FrameworkElement EnumChildElements(
@@ -232,8 +283,176 @@ FrameworkElement FindChildByClassName(FrameworkElement element,
     });
 }
 
+template <typename T>
+T FindDescendant(DependencyObject element) {
+    int childrenCount = Media::VisualTreeHelper::GetChildrenCount(element);
+    for (int i = 0; i < childrenCount; i++) {
+        auto child = Media::VisualTreeHelper::GetChild(element, i);
+        if (auto result = child.try_as<T>()) {
+            return result;
+        }
+
+        if (auto result = FindDescendant<T>(child)) {
+            return result;
+        }
+    }
+
+    return nullptr;
+}
+
+FrameworkElement FindDescendantByName(DependencyObject element, PCWSTR name) {
+    int childrenCount = Media::VisualTreeHelper::GetChildrenCount(element);
+    for (int i = 0; i < childrenCount; i++) {
+        auto child = Media::VisualTreeHelper::GetChild(element, i);
+        auto childElement = child.try_as<FrameworkElement>();
+        if (childElement && childElement.Name() == name) {
+            return childElement;
+        }
+
+        if (auto result = FindDescendantByName(child, name)) {
+            return result;
+        }
+    }
+
+    return nullptr;
+}
+
+bool IsCurrentVisualState(FrameworkElement element,
+                          PCWSTR groupName,
+                          PCWSTR stateName) {
+    for (const auto& group :
+         VisualStateManager::GetVisualStateGroups(element)) {
+        if (group.Name() == groupName) {
+            auto currentState = group.CurrentState();
+            return currentState && currentState.Name() == stateName;
+        }
+    }
+
+    return false;
+}
+
+// The native vertical taskbar switches the tray to a vertical layout with a
+// visual state. A tray which is rotated as a whole keeps the horizontal layout.
+bool IsVerticalSystemTray(FrameworkElement systemTrayFrameGrid) {
+    return IsCurrentVisualState(systemTrayFrameGrid, L"OrientationStates",
+                                L"VerticalOrientation");
+}
+
+// The size of tray icon images, and the font size of system icon glyphs.
+constexpr int kDefaultIconSize = 16;
+
+struct GlyphTextBlockState {
+    winrt::weak_ref<Controls::TextBlock> textBlock;
+    double taskbarFontSize;
+    int64_t fontSizeChangedToken;
+};
+
+// Only accessed from the taskbar thread.
+[[clang::no_destroy]] std::list<GlyphTextBlockState> g_glyphTextBlockStates;
+bool g_settingGlyphFontSize;
+
+void SetGlyphFontSize(Controls::TextBlock textBlock,
+                      const GlyphTextBlockState& state,
+                      int size) {
+    // Text blocks without a glyph have a smaller font size, which is kept.
+    double fontSize = state.taskbarFontSize == kDefaultIconSize
+                          ? size
+                          : state.taskbarFontSize;
+    if (textBlock.FontSize() == fontSize) {
+        return;
+    }
+
+    g_settingGlyphFontSize = true;
+    textBlock.FontSize(fontSize);
+    g_settingGlyphFontSize = false;
+}
+
+// The taskbar sets the font size of a glyph whenever the glyph changes, so the
+// size is applied again each time.
+void ApplyGlyphTextBlockSize(Controls::TextBlock textBlock, int size) {
+    auto it = std::find_if(g_glyphTextBlockStates.begin(),
+                           g_glyphTextBlockStates.end(),
+                           [&textBlock](const GlyphTextBlockState& state) {
+                               return state.textBlock.get() == textBlock;
+                           });
+    if (it == g_glyphTextBlockStates.end()) {
+        if (size == kDefaultIconSize || g_unloading) {
+            return;
+        }
+
+        g_glyphTextBlockStates.remove_if([](const GlyphTextBlockState& state) {
+            return !state.textBlock.get();
+        });
+
+        g_glyphTextBlockStates.push_back({
+            .textBlock = textBlock,
+            .taskbarFontSize = textBlock.FontSize(),
+        });
+        it = std::prev(g_glyphTextBlockStates.end());
+
+        it->fontSizeChangedToken = textBlock.RegisterPropertyChangedCallback(
+            Controls::TextBlock::FontSizeProperty(),
+            [it](DependencyObject sender, DependencyProperty property) {
+                if (g_settingGlyphFontSize) {
+                    return;
+                }
+
+                auto textBlock = sender.try_as<Controls::TextBlock>();
+                if (!textBlock) {
+                    return;
+                }
+
+                it->taskbarFontSize = textBlock.FontSize();
+                if (!g_unloading) {
+                    SetGlyphFontSize(textBlock, *it,
+                                     g_settings.notificationIconSize);
+                }
+            });
+    }
+
+    SetGlyphFontSize(textBlock, *it, size);
+}
+
+void RestoreGlyphTextBlocks() {
+    for (const auto& state : g_glyphTextBlockStates) {
+        auto textBlock = state.textBlock.get();
+        if (!textBlock) {
+            continue;
+        }
+
+        textBlock.UnregisterPropertyChangedCallback(
+            Controls::TextBlock::FontSizeProperty(),
+            state.fontSizeChangedToken);
+        textBlock.FontSize(state.taskbarFontSize);
+    }
+
+    g_glyphTextBlockStates.clear();
+}
+
+// Sets the size of the image or the glyphs in the container grid of an icon
+// content element.
+void ApplyIconContentSize(FrameworkElement containerGrid, int size) {
+    EnumChildElements(containerGrid, [size](FrameworkElement child) {
+        auto className = winrt::get_class_name(child);
+        if (className == L"Windows.UI.Xaml.Controls.Image") {
+            Wh_Log(L"Setting Width/Height=%d for Image", size);
+            child.Width(size);
+            child.Height(size);
+        } else if (className == L"SystemTray.AdaptiveTextBlock") {
+            auto innerTextBlock = FindChildByName(child, L"InnerTextBlock")
+                                      .try_as<Controls::TextBlock>();
+            if (innerTextBlock) {
+                ApplyGlyphTextBlockSize(innerTextBlock, size);
+            }
+        }
+
+        return false;
+    });
+}
+
 void ApplyNotifyIconViewOverflowStyle(FrameworkElement notifyIconViewElement,
-                                      int width) {
+                                      int width,
+                                      int size) {
     Wh_Log(L"Setting MinWidth=%d for NotifyIconView (overflow)", width);
     notifyIconViewElement.MinWidth(width);
 
@@ -244,7 +463,7 @@ void ApplyNotifyIconViewOverflowStyle(FrameworkElement notifyIconViewElement,
     if ((child = FindChildByName(child, L"ContainerGrid")) &&
         (child = FindChildByName(child, L"ContentPresenter")) &&
         (child = FindChildByName(child, L"ContentGrid"))) {
-        EnumChildElements(child, [](FrameworkElement child) {
+        EnumChildElements(child, [size](FrameworkElement child) {
             auto className = winrt::get_class_name(child);
             if (className == L"SystemTray.ImageIconContent") {
                 auto containerGrid = FindChildByName(child, L"ContainerGrid")
@@ -252,6 +471,7 @@ void ApplyNotifyIconViewOverflowStyle(FrameworkElement notifyIconViewElement,
                 if (containerGrid) {
                     Wh_Log(L"Setting Padding=0 for ContainerGrid");
                     containerGrid.Padding(Thickness{});
+                    ApplyIconContentSize(containerGrid, size);
                 }
             } else {
                 Wh_Log(L"Unsupported class name %s of child",
@@ -263,16 +483,34 @@ void ApplyNotifyIconViewOverflowStyle(FrameworkElement notifyIconViewElement,
     }
 }
 
+// With a vertical tray, the width is the extent of the icon along the taskbar,
+// its height.
 void ApplyNotifyIconViewStyle(FrameworkElement notifyIconViewElement,
-                              int width) {
-    Wh_Log(L"Setting MinWidth=%d for NotifyIconView", width);
-    notifyIconViewElement.MinWidth(width);
+                              int width,
+                              int size,
+                              bool vertical = false) {
+    if (vertical) {
+        Wh_Log(L"Setting MinHeight=%d for NotifyIconView", width);
+        notifyIconViewElement.MinHeight(width);
+
+        // The icon fills its column, which can be narrower than the minimum
+        // width of the icon style.
+        if (g_unloading) {
+            notifyIconViewElement.as<DependencyObject>().ClearValue(
+                FrameworkElement::MinWidthProperty());
+        } else {
+            notifyIconViewElement.MinWidth(0);
+        }
+    } else {
+        Wh_Log(L"Setting MinWidth=%d for NotifyIconView", width);
+        notifyIconViewElement.MinWidth(width);
+    }
 
     FrameworkElement child = notifyIconViewElement;
     if ((child = FindChildByName(child, L"ContainerGrid")) &&
         (child = FindChildByName(child, L"ContentPresenter")) &&
         (child = FindChildByName(child, L"ContentGrid"))) {
-        EnumChildElements(child, [width](FrameworkElement child) {
+        EnumChildElements(child, [width, size](FrameworkElement child) {
             auto className = winrt::get_class_name(child);
             if (className == L"SystemTray.TextIconContent" ||
                 className == L"SystemTray.ImageIconContent") {
@@ -281,6 +519,7 @@ void ApplyNotifyIconViewStyle(FrameworkElement notifyIconViewElement,
                 if (containerGrid) {
                     Wh_Log(L"Setting Padding=0 for ContainerGrid");
                     containerGrid.Padding(Thickness{});
+                    ApplyIconContentSize(containerGrid, size);
                 }
             } else if (className == L"SystemTray.LanguageTextIconContent") {
                 child.Width(std::numeric_limits<double>::quiet_NaN());
@@ -303,15 +542,16 @@ void ApplyNotifyIconViewStyle(FrameworkElement notifyIconViewElement,
 
 void ApplyNotifyIconsStackPanelGridStyle(FrameworkElement stackPanel,
                                          int rows,
-                                         int width) {
+                                         int width,
+                                         int size) {
     double itemHeight = 0;
     if (rows > 1) {
         double stackPanelHeight = stackPanel.ActualHeight();
-        double gap = stackPanelHeight - 16 * rows;
+        double gap = stackPanelHeight - size * rows;
         double gapPerItem = std::fmax(gap, 0.0) / (rows + 1);
         // Force the gap to be an even number to prevent blurry icons.
         int gapPerItemEven = static_cast<int>(gapPerItem) / 2 * 2;
-        itemHeight = 16 + gapPerItemEven;
+        itemHeight = size + gapPerItemEven;
     }
 
     // Count children first for row-first arrangements.
@@ -391,7 +631,8 @@ void ApplyNotifyIconsStackPanelGridStyle(FrameworkElement stackPanel,
 void ApplyNotifyIconsStackPanelGridStyleOfIcon(
     FrameworkElement notifyIconViewElement,
     int rows,
-    int width) {
+    int width,
+    int size) {
     auto contentPresenter =
         Media::VisualTreeHelper::GetParent(notifyIconViewElement)
             .try_as<FrameworkElement>();
@@ -407,27 +648,215 @@ void ApplyNotifyIconsStackPanelGridStyleOfIcon(
         return;
     }
 
-    ApplyNotifyIconsStackPanelGridStyle(stackPanel, rows, width);
+    ApplyNotifyIconsStackPanelGridStyle(stackPanel, rows, width, size);
+}
+
+// A vertical tray which is wide enough arranges the icons in a wrap grid, with
+// rows of a fixed height, 44 by default.
+void ApplyNotifyIconsWrapGridStyle(Controls::WrapGrid wrapGrid, int width) {
+    int itemHeight = g_unloading ? 44 : width;
+    Wh_Log(L"Setting ItemHeight=%d for WrapGrid", itemHeight);
+    wrapGrid.ItemHeight(itemHeight);
+}
+
+void ApplyNotifyIconsWrapGridStyleOfIcon(FrameworkElement notifyIconViewElement,
+                                         int width) {
+    auto contentPresenter =
+        Media::VisualTreeHelper::GetParent(notifyIconViewElement)
+            .try_as<FrameworkElement>();
+    if (!contentPresenter) {
+        return;
+    }
+
+    auto wrapGrid = Media::VisualTreeHelper::GetParent(contentPresenter)
+                        .try_as<Controls::WrapGrid>();
+    if (!wrapGrid) {
+        return;
+    }
+
+    ApplyNotifyIconsWrapGridStyle(wrapGrid, width);
+}
+
+// The rows of a horizontal tray are the columns of a vertical one, as with a
+// tray which is rotated as a whole. The columns split the frame width. With a
+// single row, as many columns are used as fit an icon with 8 pixels of padding
+// on each side. That's 48 for the default icon width of 32, the width of the
+// vertical taskbar without labels.
+bool ApplyNotifyIconsWrapGridColumns(
+    Controls::ItemsControl notificationAreaIcons,
+    int rows,
+    int width,
+    int size) {
+    auto wrapGrid =
+        notificationAreaIcons.ItemsPanelRoot().try_as<Controls::WrapGrid>();
+    auto systemTrayFrame = FindParentByClassName(notificationAreaIcons,
+                                                 L"SystemTray.SystemTrayFrame");
+    if (!wrapGrid || !systemTrayFrame) {
+        return false;
+    }
+
+    double frameWidth = systemTrayFrame.Width();
+    if (!(frameWidth > 0)) {
+        return false;
+    }
+
+    int maxColumns;
+    if (rows > 1) {
+        // Columns narrower than an icon with the edge inset of the first and
+        // last columns would overlap.
+        maxColumns = std::min(rows, (int)(frameWidth / (size + 4)));
+    } else {
+        maxColumns = (int)(frameWidth / (width + 16));
+    }
+
+    int itemCount = notificationAreaIcons.Items().Size();
+    int columns = std::clamp(itemCount, 1, std::max(1, maxColumns));
+
+    double scale = 1;
+    if (auto xamlRoot = wrapGrid.XamlRoot()) {
+        scale = xamlRoot.RasterizationScale();
+    }
+
+    double itemWidth =
+        std::max(1.0, std::floor(frameWidth / columns * scale) / scale);
+
+    Wh_Log(L"Setting MaximumRowsOrColumns=%d, ItemWidth=%f for WrapGrid",
+           columns, itemWidth);
+    wrapGrid.MaximumRowsOrColumns(columns);
+    wrapGrid.ItemWidth(itemWidth);
+
+    return true;
+}
+
+// Like the taskbar, insets the first and last icons of each row from the frame
+// edges, but for the columns of the grid instead of the default ones.
+bool ApplyNotifyIconsWrapGridEdgePadding(Controls::ItemsControl itemsControl,
+                                         unsigned int itemCount) {
+    auto wrapGrid = itemsControl.ItemsPanelRoot().try_as<Controls::WrapGrid>();
+    auto systemTrayFrame =
+        FindParentByClassName(itemsControl, L"SystemTray.SystemTrayFrame");
+    if (!wrapGrid || !systemTrayFrame) {
+        return false;
+    }
+
+    double frameWidth = systemTrayFrame.Width();
+    double itemWidth = wrapGrid.ItemWidth();
+    int maximumColumns = wrapGrid.MaximumRowsOrColumns();
+    if (!(frameWidth > 0) || !(itemWidth > 0) || maximumColumns < 1) {
+        return false;
+    }
+
+    constexpr double kInset = 4;
+    unsigned int columns = maximumColumns;
+    unsigned int rows = (itemCount + columns - 1) / columns;
+    double leftover = std::max(frameWidth - itemWidth * columns, 0.0);
+
+    for (unsigned int i = 0; i < itemCount; i++) {
+        auto container = itemsControl.ContainerFromIndex(static_cast<int>(i));
+        if (!container) {
+            continue;
+        }
+
+        auto control = FindDescendant<Controls::Control>(container);
+        if (!control) {
+            continue;
+        }
+
+        unsigned int row = i / columns;
+        unsigned int column = i % columns;
+        unsigned int rowItemCount =
+            row == rows - 1 ? itemCount - row * columns : columns;
+
+        Thickness padding{};
+        if (column == 0) {
+            padding.Left = kInset;
+        }
+
+        if (column == rowItemCount - 1) {
+            double rowLeftover = rowItemCount == columns ? leftover : 0;
+            padding.Right = std::max(kInset - rowLeftover, 0.0);
+        }
+
+        control.Padding(padding);
+
+        // The content of icons with a background is inset with the background.
+        auto contentGrid = FindDescendantByName(control, L"ContentGrid");
+        if (!contentGrid) {
+            continue;
+        }
+
+        if (FindDescendantByName(control, L"BackgroundBorder")) {
+            contentGrid.Margin(padding);
+        } else {
+            contentGrid.as<DependencyObject>().ClearValue(
+                FrameworkElement::MarginProperty());
+        }
+    }
+
+    return true;
+}
+
+// The compact layout of a vertical tray, used when the taskbar doesn't show
+// labels, stacks the icons in a single column. For a grid, the icons get the
+// wrap grid of the detailed layout, and the rest of the compact layout is kept.
+// Returns whether the panel was changed.
+bool ApplyNotifyIconsCompactLayoutPanel(
+    FrameworkElement systemTrayFrameGrid,
+    Controls::ItemsControl notificationAreaIcons,
+    int rows) {
+    if (!IsCurrentVisualState(systemTrayFrameGrid, L"LayoutStates",
+                              L"VerticalCompactLayout")) {
+        return false;
+    }
+
+    // The panels which the layout states set.
+    auto resources = Application::Current().Resources();
+    auto compactPanel =
+        resources
+            .TryLookup(winrt::box_value(L"VerticalNotificationAreaIconsPanel"))
+            .try_as<Controls::ItemsPanelTemplate>();
+    auto detailedPanel =
+        resources
+            .TryLookup(winrt::box_value(L"DetailedNotificationAreaIconsPanel"))
+            .try_as<Controls::ItemsPanelTemplate>();
+    if (!compactPanel || !detailedPanel) {
+        Wh_Log(L"Notification area icons panel resources not found");
+        return false;
+    }
+
+    bool hasDetailedPanel = notificationAreaIcons.ItemsPanel() == detailedPanel;
+    if ((rows > 1) == hasDetailedPanel) {
+        return false;
+    }
+
+    Wh_Log(L"Setting %s panel for NotificationAreaIcons",
+           rows > 1 ? L"detailed" : L"compact");
+    notificationAreaIcons.ItemsPanel(rows > 1 ? detailedPanel : compactPanel);
+    return true;
 }
 
 bool ApplyNotifyIconsStyle(FrameworkElement notificationAreaIcons,
                            int rows,
-                           int width) {
-    FrameworkElement stackPanel = nullptr;
+                           int width,
+                           int size,
+                           bool vertical) {
+    FrameworkElement itemsPanel = nullptr;
 
     FrameworkElement child = notificationAreaIcons;
     if ((child = FindChildByClassName(
              child, L"Windows.UI.Xaml.Controls.ItemsPresenter")) &&
-        (child = FindChildByClassName(
-             child, L"Windows.UI.Xaml.Controls.StackPanel"))) {
-        stackPanel = child;
+        (child = EnumChildElements(child, [](FrameworkElement child) {
+             return !!child.try_as<Controls::Panel>();
+         }))) {
+        itemsPanel = child;
     }
 
-    if (!stackPanel) {
+    if (!itemsPanel) {
         return false;
     }
 
-    EnumChildElements(stackPanel, [width](FrameworkElement child) {
+    EnumChildElements(itemsPanel, [width, size,
+                                   vertical](FrameworkElement child) {
         auto childClassName = winrt::get_class_name(child);
         if (childClassName != L"Windows.UI.Xaml.Controls.ContentPresenter") {
             Wh_Log(L"Unsupported class name %s of child",
@@ -442,32 +871,49 @@ bool ApplyNotifyIconsStyle(FrameworkElement notificationAreaIcons,
             return false;
         }
 
-        ApplyNotifyIconViewStyle(notifyIconViewElement, width);
+        ApplyNotifyIconViewStyle(notifyIconViewElement, width, size, vertical);
         return false;
     });
 
-    ApplyNotifyIconsStackPanelGridStyle(stackPanel, rows, width);
+    if (!vertical) {
+        ApplyNotifyIconsStackPanelGridStyle(itemsPanel, rows, width, size);
+    } else if (auto wrapGrid = itemsPanel.try_as<Controls::WrapGrid>()) {
+        ApplyNotifyIconsWrapGridStyle(wrapGrid, width);
+
+        auto itemsControl =
+            notificationAreaIcons.try_as<Controls::ItemsControl>();
+        if (itemsControl &&
+            ApplyNotifyIconsWrapGridColumns(itemsControl, rows, width, size)) {
+            ApplyNotifyIconsWrapGridEdgePadding(itemsControl,
+                                                itemsControl.Items().Size());
+        }
+    }
 
     return true;
 }
 
 void ApplySystemTrayIconStyle(FrameworkElement systemTrayIconElement,
-                              int width) {
+                              int width,
+                              int size) {
     Wh_Log(L"Setting width %d for SystemTrayIcon", width);
 
-    FrameworkElement child = systemTrayIconElement;
-    if ((child = FindChildByName(child, L"ContainerGrid")) &&
-        (child = FindChildByName(child, L"ContentGrid")) &&
-        (child = FindChildByClassName(child, L"SystemTray.TextIconContent")) &&
+    FrameworkElement contentGrid = systemTrayIconElement;
+    if (!(contentGrid = FindChildByName(contentGrid, L"ContainerGrid")) ||
+        !(contentGrid = FindChildByName(contentGrid, L"ContentGrid"))) {
+        return;
+    }
+
+    FrameworkElement child = contentGrid;
+    if ((child = FindChildByClassName(child, L"SystemTray.TextIconContent")) &&
         (child = FindChildByName(child, L"ContainerGrid"))) {
         auto childControl = child.try_as<Controls::Grid>();
         if (childControl) {
             int newPadding = 4;
 
-            if (width > 32) {
-                newPadding = (8 + width - 32) / 2;
-            } else if (width < 24) {
-                newPadding = (8 + width - 24) / 2;
+            if (width > size + 16) {
+                newPadding = (8 + width - (size + 16)) / 2;
+            } else if (width < size + 8) {
+                newPadding = (8 + width - (size + 8)) / 2;
                 if (newPadding < 0) {
                     newPadding = 0;
                 }
@@ -479,11 +925,30 @@ void ApplySystemTrayIconStyle(FrameworkElement systemTrayIconElement,
                 .Right = static_cast<double>(newPadding),
             });
         }
+
+        ApplyIconContentSize(child, size);
+        return;
+    }
+
+    child = contentGrid;
+    if ((child =
+             FindChildByClassName(child, L"SystemTray.BatteryIconContent")) &&
+        (child = FindChildByName(child, L"ContainerGrid")) &&
+        (child = FindChildByName(child, L"BatteryStackPanel")) &&
+        (child = FindChildByName(child, L"BatteryGlyphGrid"))) {
+        EnumChildElements(child, [size](FrameworkElement child) {
+            if (auto textBlock = child.try_as<Controls::TextBlock>()) {
+                ApplyGlyphTextBlockSize(textBlock, size);
+            }
+
+            return false;
+        });
     }
 }
 
 bool ApplyControlCenterButtonStyle(FrameworkElement controlCenterButton,
-                                   int width) {
+                                   int width,
+                                   int size) {
     FrameworkElement stackPanel = nullptr;
 
     FrameworkElement child = controlCenterButton;
@@ -501,7 +966,7 @@ bool ApplyControlCenterButtonStyle(FrameworkElement controlCenterButton,
         return false;
     }
 
-    EnumChildElements(stackPanel, [width](FrameworkElement child) {
+    EnumChildElements(stackPanel, [width, size](FrameworkElement child) {
         auto childClassName = winrt::get_class_name(child);
         if (childClassName != L"Windows.UI.Xaml.Controls.ContentPresenter") {
             Wh_Log(L"Unsupported class name %s of child",
@@ -516,7 +981,7 @@ bool ApplyControlCenterButtonStyle(FrameworkElement controlCenterButton,
             return false;
         }
 
-        ApplySystemTrayIconStyle(systemTrayIconElement, width);
+        ApplySystemTrayIconStyle(systemTrayIconElement, width, size);
         return false;
     });
 
@@ -525,7 +990,8 @@ bool ApplyControlCenterButtonStyle(FrameworkElement controlCenterButton,
 
 bool ApplyIconStackStyle(PCWSTR containerName,
                          FrameworkElement container,
-                         int width) {
+                         int width,
+                         int size) {
     FrameworkElement stackPanel = nullptr;
 
     FrameworkElement child = container;
@@ -542,8 +1008,8 @@ bool ApplyIconStackStyle(PCWSTR containerName,
         return false;
     }
 
-    EnumChildElements(stackPanel, [containerName,
-                                   width](FrameworkElement child) {
+    EnumChildElements(stackPanel, [containerName, width,
+                                   size](FrameworkElement child) {
         auto childClassName = winrt::get_class_name(child);
         if (childClassName != L"Windows.UI.Xaml.Controls.ContentPresenter") {
             Wh_Log(L"Unsupported class name %s of child",
@@ -559,7 +1025,8 @@ bool ApplyIconStackStyle(PCWSTR containerName,
                 return false;
             }
 
-            ApplyNotifyIconViewStyle(systemTrayChevronIconViewElement, width);
+            ApplyNotifyIconViewStyle(systemTrayChevronIconViewElement, width,
+                                     size);
         } else {
             FrameworkElement systemTrayIconElement =
                 FindChildByName(child, L"SystemTrayIcon");
@@ -568,7 +1035,7 @@ bool ApplyIconStackStyle(PCWSTR containerName,
                 return false;
             }
 
-            ApplyNotifyIconViewStyle(systemTrayIconElement, width);
+            ApplyNotifyIconViewStyle(systemTrayIconElement, width, size);
         }
 
         return false;
@@ -577,12 +1044,48 @@ bool ApplyIconStackStyle(PCWSTR containerName,
     return true;
 }
 
-bool ApplyStyle(XamlRoot xamlRoot, int rows, int width) {
+// On newer builds, the XAML root content is the taskbar frame, and the tray
+// frame is an item of its repeater.
+FrameworkElement FindSystemTrayFrame(FrameworkElement xamlRootContent) {
+    if (winrt::get_class_name(xamlRootContent) != L"Taskbar.TaskbarFrame") {
+        return FindChildByClassName(xamlRootContent,
+                                    L"SystemTray.SystemTrayFrame");
+    }
+
+    FrameworkElement child = xamlRootContent;
+    if (!(child = FindChildByName(child, L"RootGrid")) ||
+        !(child = FindChildByName(child, L"TaskbarFrameRepeater"))) {
+        return nullptr;
+    }
+
+    FrameworkElement systemTrayFrame = nullptr;
+    EnumChildElements(child, [&systemTrayFrame](FrameworkElement item) {
+        if (winrt::get_class_name(item) != L"Taskbar.TaskbarExtensionElement") {
+            return false;
+        }
+
+        auto extensionElement = item.try_as<Controls::ContentControl>();
+        auto content =
+            extensionElement
+                ? extensionElement.Content().try_as<FrameworkElement>()
+                : nullptr;
+        if (!content ||
+            winrt::get_class_name(content) != L"SystemTray.SystemTrayFrame") {
+            return false;
+        }
+
+        systemTrayFrame = content;
+        return true;
+    });
+
+    return systemTrayFrame;
+}
+
+bool ApplyStyle(XamlRoot xamlRoot, int rows, int width, int size) {
     FrameworkElement systemTrayFrameGrid = nullptr;
 
     FrameworkElement child = xamlRoot.Content().try_as<FrameworkElement>();
-    if (child &&
-        (child = FindChildByClassName(child, L"SystemTray.SystemTrayFrame")) &&
+    if (child && (child = FindSystemTrayFrame(child)) &&
         (child = FindChildByName(child, L"SystemTrayFrameGrid"))) {
         systemTrayFrameGrid = child;
     }
@@ -591,20 +1094,37 @@ bool ApplyStyle(XamlRoot xamlRoot, int rows, int width) {
         return false;
     }
 
+    bool vertical = IsVerticalSystemTray(systemTrayFrameGrid);
+
     bool somethingSucceeded = false;
 
     FrameworkElement notificationAreaIcons =
         FindChildByName(systemTrayFrameGrid, L"NotificationAreaIcons");
     if (notificationAreaIcons) {
-        somethingSucceeded |=
-            ApplyNotifyIconsStyle(notificationAreaIcons, rows, width);
+        auto itemsControl =
+            notificationAreaIcons.try_as<Controls::ItemsControl>();
+        if (vertical && itemsControl &&
+            ApplyNotifyIconsCompactLayoutPanel(systemTrayFrameGrid,
+                                               itemsControl, rows)) {
+            // Creates the panel, which is styled below.
+            itemsControl.UpdateLayout();
+        }
+
+        somethingSucceeded |= ApplyNotifyIconsStyle(notificationAreaIcons, rows,
+                                                    width, size, vertical);
+    }
+
+    // The heights of the other icons in a vertical tray are set by the taskbar
+    // for each layout.
+    if (vertical) {
+        return somethingSucceeded;
     }
 
     FrameworkElement controlCenterButton =
         FindChildByName(systemTrayFrameGrid, L"ControlCenterButton");
     if (controlCenterButton) {
         somethingSucceeded |=
-            ApplyControlCenterButtonStyle(controlCenterButton, width);
+            ApplyControlCenterButtonStyle(controlCenterButton, width, size);
     }
 
     for (PCWSTR containerName : {
@@ -616,7 +1136,7 @@ bool ApplyStyle(XamlRoot xamlRoot, int rows, int width) {
             FindChildByName(systemTrayFrameGrid, containerName);
         if (container) {
             somethingSucceeded |=
-                ApplyIconStackStyle(containerName, container, width);
+                ApplyIconStackStyle(containerName, container, width, size);
         }
     }
 
@@ -630,6 +1150,11 @@ void* WINAPI IconView_IconView_Hook(void* pThis) {
 
     void* ret = IconView_IconView_Original(pThis);
 
+    // A handler registered while unloading could outlive the mod.
+    if (g_unloading) {
+        return ret;
+    }
+
     FrameworkElement iconView = nullptr;
     ((IUnknown**)pThis)[1]->QueryInterface(winrt::guid_of<FrameworkElement>(),
                                            winrt::put_abi(iconView));
@@ -637,8 +1162,8 @@ void* WINAPI IconView_IconView_Hook(void* pThis) {
         return ret;
     }
 
-    g_autoRevokerList.emplace_back();
-    auto autoRevokerIt = g_autoRevokerList.end();
+    g_autoRevokerList->emplace_back();
+    auto autoRevokerIt = g_autoRevokerList->end();
     --autoRevokerIt;
 
     *autoRevokerIt = iconView.Loaded(
@@ -647,7 +1172,7 @@ void* WINAPI IconView_IconView_Hook(void* pThis) {
                         RoutedEventArgs const& e) {
             Wh_Log(L">");
 
-            g_autoRevokerList.erase(autoRevokerIt);
+            g_autoRevokerList->erase(autoRevokerIt);
 
             auto iconView = sender.try_as<FrameworkElement>();
             if (!iconView) {
@@ -657,44 +1182,263 @@ void* WINAPI IconView_IconView_Hook(void* pThis) {
             auto className = winrt::get_class_name(iconView);
             Wh_Log(L"className: %s", className.c_str());
 
+            auto systemTrayFrameGrid =
+                FindParentByName(iconView, L"SystemTrayFrameGrid");
+            bool vertical = systemTrayFrameGrid &&
+                            IsVerticalSystemTray(systemTrayFrameGrid);
+
             if (className == L"SystemTray.NotifyIconView") {
                 if (IsChildOfElementByClassName(
                         iconView, L"SystemTray.NotificationAreaOverflow")) {
                     ApplyNotifyIconViewOverflowStyle(
-                        iconView, g_settings.overflowIconWidth);
+                        iconView, g_settings.overflowIconWidth,
+                        g_settings.overflowIconSize);
+                } else if (vertical) {
+                    ApplyNotifyIconViewStyle(
+                        iconView, g_settings.notificationIconWidth,
+                        g_settings.notificationIconSize, true);
+                    ApplyNotifyIconsWrapGridStyleOfIcon(
+                        iconView, g_settings.notificationIconWidth);
                 } else {
                     ApplyNotifyIconViewStyle(iconView,
-                                             g_settings.notificationIconWidth);
+                                             g_settings.notificationIconWidth,
+                                             g_settings.notificationIconSize);
 
                     int rows =
                         g_unloading ? 1 : g_settings.notificationIconRows;
                     if (rows > 1) {
                         ApplyNotifyIconsStackPanelGridStyleOfIcon(
-                            iconView, rows, g_settings.notificationIconWidth);
+                            iconView, rows, g_settings.notificationIconWidth,
+                            g_settings.notificationIconSize);
                     }
                 }
+            } else if (vertical) {
+                // Other icons of a vertical tray keep their size.
             } else if (className == L"SystemTray.IconView") {
                 if (iconView.Name() == L"SystemTrayIcon") {
                     if (IsChildOfElementByName(iconView,
                                                L"ControlCenterButton")) {
                         ApplySystemTrayIconStyle(
-                            iconView, g_settings.notificationIconWidth);
+                            iconView, g_settings.notificationIconWidth,
+                            g_settings.notificationIconSize);
                     } else if (IsChildOfElementByName(iconView, L"MainStack") ||
                                IsChildOfElementByName(iconView,
                                                       L"NonActivatableStack")) {
                         ApplyNotifyIconViewStyle(
-                            iconView, g_settings.notificationIconWidth);
+                            iconView, g_settings.notificationIconWidth,
+                            g_settings.notificationIconSize);
                     }
                 }
             } else if (className == L"SystemTray.ChevronIconView") {
                 if (IsChildOfElementByName(iconView, L"NotifyIconStack")) {
                     ApplyNotifyIconViewStyle(iconView,
-                                             g_settings.notificationIconWidth);
+                                             g_settings.notificationIconWidth,
+                                             g_settings.notificationIconSize);
                 }
             }
         });
 
     return ret;
+}
+
+// The layout in which a vertical tray has a single column of icons, each given
+// a minimum height whenever the layout is applied.
+constexpr int kSystemTrayLayoutModeVerticalCompact = 1;
+
+using NotifyIconView_ApplyLayoutMode_t = void(WINAPI*)(void* pThis,
+                                                       int layoutMode);
+NotifyIconView_ApplyLayoutMode_t NotifyIconView_ApplyLayoutMode_Original;
+void WINAPI NotifyIconView_ApplyLayoutMode_Hook(void* pThis, int layoutMode) {
+    Wh_Log(L"> %d", layoutMode);
+
+    NotifyIconView_ApplyLayoutMode_Original(pThis, layoutMode);
+
+    if (g_unloading || layoutMode != kSystemTrayLayoutModeVerticalCompact) {
+        return;
+    }
+
+    try {
+        FrameworkElement notifyIconView = nullptr;
+        ((IUnknown**)pThis)[1]->QueryInterface(
+            winrt::guid_of<FrameworkElement>(), winrt::put_abi(notifyIconView));
+        if (!notifyIconView ||
+            IsChildOfElementByClassName(
+                notifyIconView, L"SystemTray.NotificationAreaOverflow")) {
+            return;
+        }
+
+        Wh_Log(L"Setting MinHeight=%d for NotifyIconView",
+               g_settings.notificationIconWidth);
+        notifyIconView.MinHeight(g_settings.notificationIconWidth);
+
+        // The compact layout state sets its panel some time after the layout of
+        // the icons is updated, replacing the panel set for a grid. The icons
+        // apply their layout mode once they're moved to that panel, and the
+        // grid panel is set again after that.
+        if (g_settings.notificationIconRows <= 1) {
+            return;
+        }
+
+        auto notificationAreaIcons =
+            FindParentByName(notifyIconView, L"NotificationAreaIcons")
+                .try_as<Controls::ItemsControl>();
+        if (!notificationAreaIcons || notificationAreaIcons.ItemsPanelRoot()
+                                          .try_as<Controls::WrapGrid>()) {
+            return;
+        }
+
+        notificationAreaIcons.Dispatcher().TryRunAsync(
+            winrt::Windows::UI::Core::CoreDispatcherPriority::Normal,
+            [notificationAreaIconsWeak =
+                 winrt::make_weak(notificationAreaIcons)]() {
+                auto notificationAreaIcons = notificationAreaIconsWeak.get();
+                if (!notificationAreaIcons || g_unloading) {
+                    return;
+                }
+
+                try {
+                    int rows = g_settings.notificationIconRows;
+                    auto systemTrayFrameGrid = FindParentByName(
+                        notificationAreaIcons, L"SystemTrayFrameGrid");
+                    if (!systemTrayFrameGrid ||
+                        !ApplyNotifyIconsCompactLayoutPanel(
+                            systemTrayFrameGrid, notificationAreaIcons, rows)) {
+                        return;
+                    }
+
+                    // Creates the panel, which is styled below.
+                    notificationAreaIcons.UpdateLayout();
+                    ApplyNotifyIconsStyle(notificationAreaIcons, rows,
+                                          g_settings.notificationIconWidth,
+                                          g_settings.notificationIconSize,
+                                          /*vertical=*/true);
+                } catch (...) {
+                    HRESULT hr = winrt::to_hresult();
+                    Wh_Log(L"Error %08X", hr);
+                }
+            });
+    } catch (...) {
+        HRESULT hr = winrt::to_hresult();
+        Wh_Log(L"Error %08X", hr);
+    }
+}
+
+// Runs once the layout state is applied, and creates the panel of the icons,
+// which is set before. Sets the columns of the tray grids after, and schedules
+// the edge padding of the icons, which is applied after the columns are set.
+using SystemTrayFrame_UpdateNotificationAreaIconsLayout_t =
+    void(WINAPI*)(void* pThis);
+SystemTrayFrame_UpdateNotificationAreaIconsLayout_t
+    SystemTrayFrame_UpdateNotificationAreaIconsLayout_Original;
+void WINAPI
+SystemTrayFrame_UpdateNotificationAreaIconsLayout_Hook(void* pThis) {
+    Wh_Log(L">");
+
+    Controls::ItemsControl notificationAreaIcons = nullptr;
+
+    if (!g_unloading) {
+        try {
+            FrameworkElement systemTrayFrame = nullptr;
+            ((IUnknown**)pThis)[1]->QueryInterface(
+                winrt::guid_of<FrameworkElement>(),
+                winrt::put_abi(systemTrayFrame));
+
+            FrameworkElement systemTrayFrameGrid = nullptr;
+            if (systemTrayFrame) {
+                systemTrayFrameGrid =
+                    FindChildByName(systemTrayFrame, L"SystemTrayFrameGrid");
+            }
+
+            if (systemTrayFrameGrid) {
+                if (auto child = FindChildByName(systemTrayFrameGrid,
+                                                 L"NotificationAreaIcons")) {
+                    notificationAreaIcons =
+                        child.try_as<Controls::ItemsControl>();
+                }
+            }
+
+            if (notificationAreaIcons) {
+                ApplyNotifyIconsCompactLayoutPanel(
+                    systemTrayFrameGrid, notificationAreaIcons,
+                    g_settings.notificationIconRows);
+            }
+        } catch (...) {
+            HRESULT hr = winrt::to_hresult();
+            Wh_Log(L"Error %08X", hr);
+        }
+    }
+
+    SystemTrayFrame_UpdateNotificationAreaIconsLayout_Original(pThis);
+
+    if (g_unloading || !notificationAreaIcons) {
+        return;
+    }
+
+    try {
+        ApplyNotifyIconsWrapGridColumns(
+            notificationAreaIcons, g_settings.notificationIconRows,
+            g_settings.notificationIconWidth, g_settings.notificationIconSize);
+    } catch (...) {
+        HRESULT hr = winrt::to_hresult();
+        Wh_Log(L"Error %08X", hr);
+    }
+}
+
+using SystemTrayFrame_ApplyPositionAwareHorizontalPadding_t =
+    void(WINAPI*)(void* itemsControl, unsigned int itemCount);
+SystemTrayFrame_ApplyPositionAwareHorizontalPadding_t
+    SystemTrayFrame_ApplyPositionAwareHorizontalPadding_Original;
+void WINAPI SystemTrayFrame_ApplyPositionAwareHorizontalPadding_Hook(
+    void* itemsControl,
+    unsigned int itemCount) {
+    Wh_Log(L"> %u", itemCount);
+
+    if (!g_unloading) {
+        try {
+            Controls::ItemsControl itemsControlObject = nullptr;
+            winrt::copy_from_abi(itemsControlObject, *(void**)itemsControl);
+            if (itemsControlObject &&
+                itemsControlObject.Name() == L"NotificationAreaIcons" &&
+                ApplyNotifyIconsWrapGridEdgePadding(itemsControlObject,
+                                                    itemCount)) {
+                return;
+            }
+        } catch (...) {
+            HRESULT hr = winrt::to_hresult();
+            Wh_Log(L"Error %08X", hr);
+        }
+    }
+
+    SystemTrayFrame_ApplyPositionAwareHorizontalPadding_Original(itemsControl,
+                                                                 itemCount);
+}
+
+// The compact layout resets the padding of the icons, which are in a single
+// column. A grid of icons is padded like in the detailed layout instead.
+using SystemTrayFrame_ResetIconViewLocalPadding_t =
+    void(WINAPI*)(void* itemsControl);
+SystemTrayFrame_ResetIconViewLocalPadding_t
+    SystemTrayFrame_ResetIconViewLocalPadding_Original;
+void WINAPI SystemTrayFrame_ResetIconViewLocalPadding_Hook(void* itemsControl) {
+    Wh_Log(L">");
+
+    if (!g_unloading && g_settings.notificationIconRows > 1) {
+        try {
+            Controls::ItemsControl itemsControlObject = nullptr;
+            winrt::copy_from_abi(itemsControlObject, *(void**)itemsControl);
+            if (itemsControlObject &&
+                itemsControlObject.Name() == L"NotificationAreaIcons" &&
+                ApplyNotifyIconsWrapGridEdgePadding(
+                    itemsControlObject, itemsControlObject.Items().Size())) {
+                return;
+            }
+        } catch (...) {
+            HRESULT hr = winrt::to_hresult();
+            Wh_Log(L"Error %08X", hr);
+        }
+    }
+
+    SystemTrayFrame_ResetIconViewLocalPadding_Original(itemsControl);
 }
 
 void ApplyOverflowStyle(FrameworkElement overflowRootGrid) {
@@ -716,6 +1460,7 @@ void ApplyOverflowStyle(FrameworkElement overflowRootGrid) {
 
     int width = g_unloading ? 40 : g_settings.overflowIconWidth;
     int maxRows = g_unloading ? 5 : g_settings.overflowIconsPerRow;
+    int size = g_unloading ? kDefaultIconSize : g_settings.overflowIconSize;
     Wh_Log(
         L"Setting ItemWidth/ItemHeight=%d, MaximumRowsOrColumns=%d for "
         L"WrapGrid",
@@ -725,7 +1470,7 @@ void ApplyOverflowStyle(FrameworkElement overflowRootGrid) {
     wrapGrid.ItemHeight(width);
     wrapGrid.MaximumRowsOrColumns(maxRows);
 
-    EnumChildElements(wrapGrid, [width](FrameworkElement child) {
+    EnumChildElements(wrapGrid, [width, size](FrameworkElement child) {
         auto className = winrt::get_class_name(child);
         if (className != L"Windows.UI.Xaml.Controls.ContentPresenter") {
             Wh_Log(L"Unsupported class name %s of child", className.c_str());
@@ -735,7 +1480,7 @@ void ApplyOverflowStyle(FrameworkElement overflowRootGrid) {
         auto notifyIconView =
             FindChildByClassName(child, L"SystemTray.NotifyIconView");
         if (notifyIconView) {
-            ApplyNotifyIconViewOverflowStyle(notifyIconView, width);
+            ApplyNotifyIconViewOverflowStyle(notifyIconView, width, size);
         }
 
         return false;
@@ -783,7 +1528,8 @@ void WINAPI StackViewModel_UpdateIconIndexes_Hook(void* pThis) {
     if (rows > 1) {
         if (auto stackPanel = g_notificationAreaIconsStackPanel.get()) {
             ApplyNotifyIconsStackPanelGridStyle(
-                stackPanel, rows, g_settings.notificationIconWidth);
+                stackPanel, rows, g_settings.notificationIconWidth,
+                g_settings.notificationIconSize);
         }
     }
 }
@@ -823,7 +1569,7 @@ XamlRoot GetTaskbarXamlRoot(HWND hTaskbarWnd) {
         return nullptr;
     }
 
-    size_t taskbarElementIUnknownOffset = 0x48;
+    size_t taskbarElementIUnknownOffset = 0x10;
 
 #if defined(_M_X64)
     {
@@ -838,7 +1584,19 @@ XamlRoot GetTaskbarXamlRoot(HWND hTaskbarWnd) {
         }
     }
 #elif defined(_M_ARM64)
-    // Just use the default offset which will hopefully work in most cases.
+    {
+        // 7f2303d5 pacibsp
+        // fd7bbfa9 stp     fp, lr, [sp, #-0x10]!
+        // fd030091 mov     fp, sp
+        // 080c41f8 ldr     x8, [x0, #0x10]!
+        const DWORD* p = (const DWORD*)TaskbarHost_FrameHeight_Original;
+        if (p[0] == 0xD503237F && (p[1] & 0xFFC07FFF) == 0xA9807BFD &&
+            p[2] == 0x910003FD && (p[3] & 0xFFF00FE0) == 0xF8400C00) {
+            taskbarElementIUnknownOffset = (p[3] >> 12) & 0xFF;
+        } else {
+            Wh_Log(L"Unsupported TaskbarHost::FrameHeight");
+        }
+    }
 #else
 #error "Unsupported architecture"
 #endif
@@ -913,6 +1671,8 @@ bool RunFromWindowThread(HWND hWnd,
 void LoadSettings() {
     g_settings.notificationIconWidth =
         std::max(Wh_GetIntSetting(L"notificationIconWidth"), 1);
+    g_settings.notificationIconSize =
+        std::max(Wh_GetIntSetting(L"notificationIconSize"), 1);
     g_settings.notificationIconRows =
         std::max(Wh_GetIntSetting(L"notificationIconRows"), 1);
 
@@ -933,6 +1693,8 @@ void LoadSettings() {
 
     g_settings.overflowIconWidth =
         std::max(Wh_GetIntSetting(L"overflowIconWidth"), 1);
+    g_settings.overflowIconSize =
+        std::max(Wh_GetIntSetting(L"overflowIconSize"), 1);
     g_settings.overflowIconsPerRow =
         std::max(Wh_GetIntSetting(L"overflowIconsPerRow"), 1);
 }
@@ -942,6 +1704,8 @@ void ApplySettings() {
         HWND hTaskbarWnd;
         int rows;
         int width;
+        int size;
+        winrt::Windows::UI::Core::CoreDispatcher dispatcher{nullptr};
     };
 
     Wh_Log(L"Applying settings");
@@ -956,6 +1720,8 @@ void ApplySettings() {
         .hTaskbarWnd = hTaskbarWnd,
         .rows = g_unloading ? 1 : g_settings.notificationIconRows,
         .width = g_unloading ? 32 : g_settings.notificationIconWidth,
+        .size =
+            g_unloading ? kDefaultIconSize : g_settings.notificationIconSize,
     };
 
     RunFromWindowThread(
@@ -963,7 +1729,11 @@ void ApplySettings() {
         [](void* pParam) {
             ApplySettingsParam& param = *(ApplySettingsParam*)pParam;
 
-            g_autoRevokerList.clear();
+            g_autoRevokerList->clear();
+
+            if (g_unloading) {
+                RestoreGlyphTextBlocks();
+            }
 
             auto xamlRoot = GetTaskbarXamlRoot(param.hTaskbarWnd);
             if (!xamlRoot) {
@@ -971,7 +1741,13 @@ void ApplySettings() {
                 return;
             }
 
-            if (!ApplyStyle(xamlRoot, param.rows, param.width)) {
+            if (g_unloading) {
+                if (auto content = xamlRoot.Content()) {
+                    param.dispatcher = content.Dispatcher();
+                }
+            }
+
+            if (!ApplyStyle(xamlRoot, param.rows, param.width, param.size)) {
                 Wh_Log(L"ApplyStyle failed");
             }
 
@@ -980,10 +1756,26 @@ void ApplySettings() {
             }
         },
         &param);
+
+    // The callbacks queued by NotifyIconView_ApplyLayoutMode_Hook run mod code,
+    // and none are queued while unloading. They run at Normal priority, so all
+    // of them have run once a Low priority callback runs.
+    if (param.dispatcher) {
+        try {
+            param.dispatcher
+                .TryRunAsync(
+                    winrt::Windows::UI::Core::CoreDispatcherPriority::Low,
+                    [] {})
+                .get();
+        } catch (...) {
+            HRESULT hr = winrt::to_hresult();
+            Wh_Log(L"Error %08X", hr);
+        }
+    }
 }
 
 bool HookSystemTraySymbols(HMODULE module) {
-    // SystemTray.dll, Taskbar.View.dll
+    // SystemTray.dll, Taskbar.View.dll, ExplorerExtensions.dll
     WindhawkUtils::SYMBOL_HOOK symbolHooks[] = {
         {
             {LR"(public: __cdecl winrt::SystemTray::implementation::IconView::IconView(void))"},
@@ -999,6 +1791,30 @@ bool HookSystemTraySymbols(HMODULE module) {
             {LR"(private: void __cdecl winrt::SystemTray::implementation::StackViewModel::UpdateIconIndexes(void))"},
             &StackViewModel_UpdateIconIndexes_Original,
             StackViewModel_UpdateIconIndexes_Hook,
+        },
+        {
+            {LR"(private: void __cdecl winrt::SystemTray::implementation::NotifyIconView::ApplyLayoutMode(enum winrt::SystemTray::SystemTrayLayoutMode))"},
+            &NotifyIconView_ApplyLayoutMode_Original,
+            NotifyIconView_ApplyLayoutMode_Hook,
+            true,  // Only used with the native vertical taskbar.
+        },
+        {
+            {LR"(private: void __cdecl winrt::SystemTray::implementation::SystemTrayFrame::UpdateNotificationAreaIconsLayout(void))"},
+            &SystemTrayFrame_UpdateNotificationAreaIconsLayout_Original,
+            SystemTrayFrame_UpdateNotificationAreaIconsLayout_Hook,
+            true,  // Only used with the native vertical taskbar.
+        },
+        {
+            {LR"(private: static void __cdecl winrt::SystemTray::implementation::SystemTrayFrame::ApplyPositionAwareHorizontalPadding(struct winrt::Windows::UI::Xaml::Controls::ItemsControl const &,unsigned int))"},
+            &SystemTrayFrame_ApplyPositionAwareHorizontalPadding_Original,
+            SystemTrayFrame_ApplyPositionAwareHorizontalPadding_Hook,
+            true,  // Only used with the native vertical taskbar.
+        },
+        {
+            {LR"(private: static void __cdecl winrt::SystemTray::implementation::SystemTrayFrame::ResetIconViewLocalPadding(struct winrt::Windows::UI::Xaml::Controls::ItemsControl const &))"},
+            &SystemTrayFrame_ResetIconViewLocalPadding_Original,
+            SystemTrayFrame_ResetIconViewLocalPadding_Hook,
+            true,  // Only used with the native vertical taskbar.
         },
     };
 
@@ -1133,9 +1949,9 @@ BOOL Wh_ModInit() {
         auto pKernelBaseLoadLibraryExW =
             (decltype(&LoadLibraryExW))GetProcAddress(kernelBaseModule,
                                                       "LoadLibraryExW");
-        WindhawkUtils::Wh_SetFunctionHookT(pKernelBaseLoadLibraryExW,
-                                           LoadLibraryExW_Hook,
-                                           &LoadLibraryExW_Original);
+        WindhawkUtils::SetFunctionHook(pKernelBaseLoadLibraryExW,
+                                       LoadLibraryExW_Hook,
+                                       &LoadLibraryExW_Original);
     }
 
     if (!HookTaskbarDllSymbols()) {

@@ -74,6 +74,7 @@ taskbar.
 
 #include <dwmapi.h>
 #include <psapi.h>
+#include <sddl.h>
 
 #include <winrt/base.h>
 
@@ -102,7 +103,6 @@ enum class WinVersion {
     Unsupported,
     Win10,
     Win11,
-    Win11_24H2,
 };
 
 WinVersion g_winVersion;
@@ -113,6 +113,7 @@ std::atomic<bool> g_explorerPatcherInitialized;
 
 bool g_wasAutoHideProcessed;
 bool g_wasAutoHideDisabled;
+bool g_autoHideBarVerified;
 std::mutex g_winEventHookThreadMutex;
 std::atomic<HANDLE> g_winEventHookThread;
 std::unordered_map<void*, HWND> g_taskbarsKeptShown;
@@ -129,6 +130,11 @@ enum {
     kTrayPrivateSettingAutoHideSet = 4,
 };
 
+// Posted by TrayUI::_AutoHideCollision when the taskbar can't register as the
+// auto-hide bar for its screen edge. The handler turns auto-hide off and shows
+// a "toolbar is already hidden" message box.
+constexpr UINT kTrayAutoHideCollisionMessage = WM_USER + 0x153;
+
 constexpr WCHAR kCanHideTaskbarEligibilityProp[] =
     L"Windhawk_CanHideTaskbar_" WH_MOD_ID;
 
@@ -137,6 +143,9 @@ const HANDLE kCanHideTaskbarEligible = (HANDLE)2;
 
 constexpr WCHAR kUpdateTaskbarStatePendingTickCount[] =
     L"Windhawk_UpdateTaskbarStatePendingTickCount_" WH_MOD_ID;
+
+static const UINT g_taskbarCreatedMsg =
+    RegisterWindowMessage(L"TaskbarCreated");
 
 static const UINT g_getTaskbarRectRegisteredMsg =
     RegisterWindowMessage(L"Windhawk_GetTaskbarRect_" WH_MOD_ID);
@@ -319,6 +328,34 @@ bool GetTaskbarRectForMonitor(HMONITOR monitor, RECT* rect) {
     SendMessage(hTaskbarWnd, g_getTaskbarRectRegisteredMsg, (WPARAM)monitor,
                 (LPARAM)rect);
     return true;
+}
+
+// The auto-hide setting is per user, but the mod storage is shared by all
+// users.
+std::wstring GetWasAutoHideDisabledValueName() {
+    std::wstring valueName = L"wasAutoHideDisabled";
+
+    HANDLE hToken;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hToken)) {
+        struct {
+            TOKEN_USER tokenUser;
+            BYTE sid[SECURITY_MAX_SID_SIZE];
+        } tokenUserBuffer;
+        DWORD size;
+        PWSTR sidString;
+        if (GetTokenInformation(hToken, TokenUser, &tokenUserBuffer,
+                                sizeof(tokenUserBuffer), &size) &&
+            ConvertSidToStringSid(tokenUserBuffer.tokenUser.User.Sid,
+                                  &sidString)) {
+            valueName += L"_";
+            valueName += sidString;
+            LocalFree(sidString);
+        }
+
+        CloseHandle(hToken);
+    }
+
+    return valueName;
 }
 
 // https://gist.github.com/m417z/451dfc2dad88d7ba88ed1814779a26b4
@@ -588,6 +625,17 @@ bool CanHideTaskbarForWindow(HWND hWnd,
 }
 
 bool ShouldKeepTaskbarShown(HWND hTaskbarWnd, HMONITOR monitor) {
+    // The taskbar might hold a monitor that was just disconnected.
+    MONITORINFO monitorInfo{
+        .cbSize = sizeof(MONITORINFO),
+    };
+    if (!GetMonitorInfo(monitor, &monitorInfo)) {
+        Wh_Log(L"Stale monitor %p for taskbar %08X", monitor,
+               (DWORD)(DWORD_PTR)hTaskbarWnd);
+        monitor = MonitorFromWindow(hTaskbarWnd, MONITOR_DEFAULTTONEAREST);
+        GetMonitorInfo(monitor, &monitorInfo);
+    }
+
     if (g_settings.primaryMonitorOnly &&
         monitor != MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY)) {
         return false;
@@ -612,11 +660,6 @@ bool ShouldKeepTaskbarShown(HWND hTaskbarWnd, HMONITOR monitor) {
 
         return true;
     }
-
-    MONITORINFO monitorInfo{
-        .cbSize = sizeof(MONITORINFO),
-    };
-    GetMonitorInfo(monitor, &monitorInfo);
 
     RECT taskbarRect{};
     GetTaskbarRectForMonitor(monitor, &taskbarRect);
@@ -849,6 +892,48 @@ using CSecondaryTray__Unhide_t = void(WINAPI*)(void* pThis,
                                                int unhideRequest);
 CSecondaryTray__Unhide_t CSecondaryTray__Unhide_Original;
 
+// Explorer stores the auto-hide bar of each edge by monitor handle, and display
+// changes can leave the edge without an owner, or with another taskbar as a
+// stale owner. Returns whether the taskbar is registered.
+bool EnsureAutoHideBarRegistered(HWND hTaskbarWnd, HMONITOR monitor) {
+    MONITORINFO monitorInfo{
+        .cbSize = sizeof(MONITORINFO),
+    };
+    if (!GetMonitorInfo(monitor, &monitorInfo)) {
+        return false;
+    }
+
+    APPBARDATA appBarData{
+        .cbSize = sizeof(APPBARDATA),
+    };
+    if (!SHAppBarMessage(ABM_GETTASKBARPOS, &appBarData)) {
+        return false;
+    }
+
+    appBarData.hWnd = hTaskbarWnd;
+    appBarData.rc = monitorInfo.rcMonitor;
+
+    // The returned window might already be destroyed.
+    HWND hOwnerWnd = (HWND)SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &appBarData);
+    if (hOwnerWnd == hTaskbarWnd) {
+        return true;
+    }
+
+    if (IsWindow(hOwnerWnd) && !IsTaskbarWindow(hOwnerWnd)) {
+        return false;
+    }
+
+    Wh_Log(L"Registering taskbar %08X as the auto-hide bar, was %08X",
+           (DWORD)(DWORD_PTR)hTaskbarWnd, (DWORD)(DWORD_PTR)hOwnerWnd);
+
+    // Registering fails if the edge has an owner. Unregistering removes the
+    // owner even if it's another window.
+    appBarData.lParam = FALSE;
+    SHAppBarMessage(ABM_SETAUTOHIDEBAREX, &appBarData);
+    appBarData.lParam = TRUE;
+    return SHAppBarMessage(ABM_SETAUTOHIDEBAREX, &appBarData);
+}
+
 using TrayUI_WndProc_t = LRESULT(WINAPI*)(void* pThis,
                                           HWND hWnd,
                                           UINT Msg,
@@ -864,12 +949,13 @@ LRESULT WINAPI TrayUI_WndProc_Hook(void* pThis,
                                    bool* flag) {
     if (Msg == WM_NCCREATE) {
         Wh_Log(L"WM_NCCREATE: %08X", (DWORD)(ULONG_PTR)hWnd);
-        AdjustTaskbar(hWnd);
     } else if (Msg == WM_NCDESTROY) {
         Wh_Log(L"WM_NCDESTROY: %08X", (DWORD)(ULONG_PTR)hWnd);
         g_taskbarsKeptShown.erase(
             QueryViaVtableBackwards(pThis, TrayUI_vftable_IInspectable));
         g_taskbarToViewCoordinator.erase(hWnd);
+    } else if (g_taskbarCreatedMsg && Msg == g_taskbarCreatedMsg) {
+        AdjustTaskbar(hWnd);
     } else if (Msg == kHandleTrayPrivateSettingMessage) {
         // Prevent auto-hide from being disabled while the mod is loaded.
         if ((DWORD)wParam == 4) {
@@ -878,6 +964,15 @@ LRESULT WINAPI TrayUI_WndProc_Hook(void* pThis,
                 return 0;
             }
         }
+    } else if (Msg == kTrayAutoHideCollisionMessage) {
+        // Keep auto-hide on while the mod is loaded, and don't show the message
+        // box each time turning it on fails.
+        g_autoHideBarVerified = false;
+        return 0;
+    } else if (Msg == WM_WINDOWPOSCHANGING) {
+        // Display changes, which can drop the auto-hide bar registration,
+        // position the taskbar.
+        g_autoHideBarVerified = false;
     } else if (Msg == g_getTaskbarRectRegisteredMsg) {
         HMONITOR monitor = (HMONITOR)wParam;
         RECT* rect = (RECT*)lParam;
@@ -891,18 +986,38 @@ LRESULT WINAPI TrayUI_WndProc_Hook(void* pThis,
             SetRectEmpty(rect);
         }
     } else if (Msg == g_updateTaskbarStateRegisteredMsg) {
+        bool isAutoHideEnabled =
+            SendMessage(hWnd, kHandleTrayPrivateSettingMessage,
+                        kTrayPrivateSettingAutoHideGet, 0);
+
         if (!g_wasAutoHideProcessed) {
             g_wasAutoHideProcessed = true;
-            g_wasAutoHideDisabled =
-                !SendMessage(hWnd, kHandleTrayPrivateSettingMessage,
-                             kTrayPrivateSettingAutoHideGet, 0);
-            if (g_wasAutoHideDisabled) {
-                SendMessage(hWnd, kHandleTrayPrivateSettingMessage,
-                            kTrayPrivateSettingAutoHideSet, TRUE);
+
+            // The persisted value survives explorer restarts, after which the
+            // auto-hide setting reflects the mod's change rather than the
+            // user's original choice.
+            std::wstring valueName = GetWasAutoHideDisabledValueName();
+            int wasAutoHideDisabled = Wh_GetIntValue(valueName.c_str(), -1);
+            if (wasAutoHideDisabled == -1) {
+                g_wasAutoHideDisabled = !isAutoHideEnabled;
+                Wh_SetIntValue(valueName.c_str(), g_wasAutoHideDisabled);
+            } else {
+                g_wasAutoHideDisabled = wasAutoHideDisabled;
             }
         }
 
         HMONITOR monitor = TrayUI_GetStuckMonitor_Original(pThis);
+
+        // Explorer turns auto-hide off if the taskbar can't register as the
+        // auto-hide bar for its edge on creation, so check on each update.
+        if (!isAutoHideEnabled) {
+            Wh_Log(L"Turning auto-hide on");
+            SendMessage(hWnd, kHandleTrayPrivateSettingMessage,
+                        kTrayPrivateSettingAutoHideSet, TRUE);
+        } else if (!g_autoHideBarVerified) {
+            g_autoHideBarVerified = EnsureAutoHideBarRegistered(hWnd, monitor);
+        }
+
         bool keepShown = ShouldKeepTaskbarShown(hWnd, monitor);
 
         void* pTrayUI_IInspectable =
@@ -951,11 +1066,12 @@ LRESULT WINAPI CSecondaryTray_v_WndProc_Hook(void* pThis,
                                              LPARAM lParam) {
     if (Msg == WM_NCCREATE) {
         Wh_Log(L"WM_NCCREATE: %08X", (DWORD)(ULONG_PTR)hWnd);
-        AdjustTaskbar(hWnd);
     } else if (Msg == WM_NCDESTROY) {
         Wh_Log(L"WM_NCDESTROY: %08X", (DWORD)(ULONG_PTR)hWnd);
         g_taskbarsKeptShown.erase(pThis);
         g_taskbarToViewCoordinator.erase(hWnd);
+    } else if (g_taskbarCreatedMsg && Msg == g_taskbarCreatedMsg) {
+        AdjustTaskbar(hWnd);
     } else if (Msg == g_updateTaskbarStateRegisteredMsg) {
         void* pCSecondaryTray_ISecondaryTray =
             QueryViaVtable(pThis, CSecondaryTray_vftable_ISecondaryTray);
@@ -1181,6 +1297,11 @@ DWORD WINAPI WinEventHookThread(LPVOID lpThreadParameter) {
         UnhookWinEvent(winSystemEventHook1);
     }
 
+    if (g_pendingEventsTimer) {
+        KillTimer(nullptr, g_pendingEventsTimer);
+        g_pendingEventsTimer = 0;
+    }
+
     g_multitaskingViewHwnd = nullptr;
     g_altTabViewHwnd = nullptr;
 
@@ -1260,7 +1381,9 @@ VS_FIXEDFILEINFO* GetModuleVersionInfo(HMODULE hModule, UINT* puPtrLen) {
     return (VS_FIXEDFILEINFO*)pFixedFileInfo;
 }
 
-WinVersion GetExplorerVersion() {
+WinVersion GetExplorerVersion(bool* hasWin10Taskbar) {
+    *hasWin10Taskbar = false;
+
     VS_FIXEDFILEINFO* fixedFileInfo = GetModuleVersionInfo(nullptr, nullptr);
     if (!fixedFileInfo) {
         return WinVersion::Unsupported;
@@ -1275,12 +1398,12 @@ WinVersion GetExplorerVersion() {
 
     switch (major) {
         case 10:
+            // explorer.exe includes the Win10 taskbar before this build.
+            *hasWin10Taskbar = build < 26100 || (build == 26100 && qfe < 1301);
             if (build < 22000) {
                 return WinVersion::Win10;
-            } else if (build < 26100) {
-                return WinVersion::Win11;
             } else {
-                return WinVersion::Win11_24H2;
+                return WinVersion::Win11;
             }
             break;
     }
@@ -1575,15 +1698,14 @@ BOOL Wh_ModInit() {
             (GetWindowBand_t)GetProcAddress(hUser32Module, "GetWindowBand");
     }
 
-    g_winVersion = GetExplorerVersion();
+    bool hasWin10Taskbar;
+    g_winVersion = GetExplorerVersion(&hasWin10Taskbar);
     if (g_winVersion == WinVersion::Unsupported) {
         Wh_Log(L"Unsupported Windows version");
         return FALSE;
     }
 
     if (g_settings.oldTaskbarOnWin11) {
-        bool hasWin10Taskbar = g_winVersion < WinVersion::Win11_24H2;
-
         if (g_winVersion >= WinVersion::Win11) {
             g_winVersion = WinVersion::Win10;
         }
@@ -1618,9 +1740,9 @@ BOOL Wh_ModInit() {
     HMODULE kernelBaseModule = GetModuleHandle(L"kernelbase.dll");
     auto pKernelBaseLoadLibraryExW = (decltype(&LoadLibraryExW))GetProcAddress(
         kernelBaseModule, "LoadLibraryExW");
-    WindhawkUtils::Wh_SetFunctionHookT(pKernelBaseLoadLibraryExW,
-                                       LoadLibraryExW_Hook,
-                                       &LoadLibraryExW_Original);
+    WindhawkUtils::SetFunctionHook(pKernelBaseLoadLibraryExW,
+                                   LoadLibraryExW_Hook,
+                                   &LoadLibraryExW_Original);
 
     g_initialized = true;
 
@@ -1675,11 +1797,15 @@ void Wh_ModUninit() {
         g_winEventHookThread = nullptr;
     }
 
-    if (g_wasAutoHideDisabled) {
+    if (g_wasAutoHideProcessed) {
         HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd();
         if (hTaskbarWnd) {
-            SendMessage(hTaskbarWnd, kHandleTrayPrivateSettingMessage,
-                        kTrayPrivateSettingAutoHideSet, FALSE);
+            if (g_wasAutoHideDisabled) {
+                SendMessage(hTaskbarWnd, kHandleTrayPrivateSettingMessage,
+                            kTrayPrivateSettingAutoHideSet, FALSE);
+            }
+
+            Wh_DeleteValue(GetWasAutoHideDisabledValueName().c_str());
         }
     }
 }

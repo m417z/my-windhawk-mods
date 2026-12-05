@@ -2,7 +2,7 @@
 // @id              taskbar-button-scroll
 // @name            Taskbar minimize/restore on scroll
 // @description     Minimize/restore by scrolling the mouse wheel over taskbar buttons and thumbnail previews
-// @version         1.1.3
+// @version         1.1.4
 // @author          m417z
 // @github          https://github.com/m417z
 // @twitter         https://twitter.com/m417z
@@ -88,7 +88,6 @@ enum class WinVersion {
     Unsupported,
     Win10,
     Win11,
-    Win11_24H2,
 };
 
 WinVersion g_winVersion;
@@ -1082,13 +1081,13 @@ bool HookTaskbarViewDllSymbols(HMODULE module) {
         FlyoutFrame_OnPointerWheelChanged_Original !=
             TaskListButton_OnPointerWheelChanged_Original;
 
-    WindhawkUtils::Wh_SetFunctionHookT(
+    WindhawkUtils::SetFunctionHook(
         TaskListButton_OnPointerWheelChanged_Original,
         TaskListButton_OnPointerWheelChanged_Hook,
         &TaskListButton_OnPointerWheelChanged_Original);
 
     if (hookFlyoutFrame_OnPointerWheelChanged_Original) {
-        WindhawkUtils::Wh_SetFunctionHookT(
+        WindhawkUtils::SetFunctionHook(
             FlyoutFrame_OnPointerWheelChanged_Original,
             FlyoutFrame_OnPointerWheelChanged_Hook,
             &FlyoutFrame_OnPointerWheelChanged_Original);
@@ -1214,11 +1213,13 @@ bool HookTaskbarSymbols() {
             {LR"(public: virtual long __cdecl CTaskListWnd::DismissHoverUI(int))"},
             &CTaskListWnd_DismissHoverUI_Original,
             CTaskListWnd_DismissHoverUI_Hook,
+            true,  // Classic thumbs, removed in or near 10.0.26100.8544.
         },
         {
             {LR"(public: virtual int __cdecl CTaskListThumbnailWnd::ThumbIndexFromPoint(struct tagPOINT const &)const )"},
             &CTaskListThumbnailWnd_ThumbIndexFromPoint_Original,
             CTaskListThumbnailWnd_ThumbIndexFromPoint_Hook,
+            true,  // Classic thumbs, removed in or near 10.0.26100.8544.
         },
         {
             {LR"(protected: virtual __int64 __cdecl CTaskListWnd::v_WndProc(struct HWND__ *,unsigned int,unsigned __int64,__int64))"},
@@ -1228,15 +1229,20 @@ bool HookTaskbarSymbols() {
         {
             {LR"(private: void __cdecl CTaskListThumbnailWnd::_HandleContextMenu(struct tagPOINT,int))"},
             &CTaskListThumbnailWnd__HandleContextMenu_Original,
+            nullptr,
+            true,  // Classic thumbs, removed in or near 10.0.26100.8544.
         },
         {
             {LR"(private: void __cdecl CTaskListThumbnailWnd::_RefreshThumbnail(int))"},
             &CTaskListThumbnailWnd__RefreshThumbnail_Original,
+            nullptr,
+            true,  // Classic thumbs, removed in or near 10.0.26100.8544.
         },
         {
             {LR"(private: virtual __int64 __cdecl CTaskListThumbnailWnd::v_WndProc(struct HWND__ *,unsigned int,unsigned __int64,__int64))"},
             &CTaskListThumbnailWnd_v_WndProc_Original,
             CTaskListThumbnailWnd_v_WndProc_Hook,
+            true,  // Classic thumbs, removed in or near 10.0.26100.8544.
         },
         // For offsets:
         {
@@ -1266,6 +1272,30 @@ bool HookTaskbarSymbols() {
 
     if (!HookSymbols(module, symbolHooks, ARRAYSIZE(symbolHooks))) {
         Wh_Log(L"HookSymbols failed");
+        return false;
+    }
+
+    bool hasAllClassicThumbnailsHooks =
+        CTaskListWnd_DismissHoverUI_Original &&
+        CTaskListThumbnailWnd_ThumbIndexFromPoint_Original &&
+        CTaskListThumbnailWnd__HandleContextMenu_Original &&
+        CTaskListThumbnailWnd__RefreshThumbnail_Original &&
+        CTaskListThumbnailWnd_v_WndProc_Original;
+
+    bool hasNoClassicThumbnailsHooks =
+        !CTaskListWnd_DismissHoverUI_Original &&
+        !CTaskListThumbnailWnd_ThumbIndexFromPoint_Original &&
+        !CTaskListThumbnailWnd__HandleContextMenu_Original &&
+        !CTaskListThumbnailWnd__RefreshThumbnail_Original &&
+        !CTaskListThumbnailWnd_v_WndProc_Original;
+
+    if (!hasAllClassicThumbnailsHooks && !hasNoClassicThumbnailsHooks) {
+        Wh_Log(L"Some classic thumbnail hooks are missing (%p, %p, %p, %p, %p)",
+               CTaskListWnd_DismissHoverUI_Original,
+               CTaskListThumbnailWnd_ThumbIndexFromPoint_Original,
+               CTaskListThumbnailWnd__HandleContextMenu_Original,
+               CTaskListThumbnailWnd__RefreshThumbnail_Original,
+               CTaskListThumbnailWnd_v_WndProc_Original);
         return false;
     }
 
@@ -1299,7 +1329,9 @@ VS_FIXEDFILEINFO* GetModuleVersionInfo(HMODULE hModule, UINT* puPtrLen) {
     return (VS_FIXEDFILEINFO*)pFixedFileInfo;
 }
 
-WinVersion GetExplorerVersion() {
+WinVersion GetExplorerVersion(bool* hasWin10Taskbar) {
+    *hasWin10Taskbar = false;
+
     VS_FIXEDFILEINFO* fixedFileInfo = GetModuleVersionInfo(nullptr, nullptr);
     if (!fixedFileInfo) {
         return WinVersion::Unsupported;
@@ -1314,12 +1346,12 @@ WinVersion GetExplorerVersion() {
 
     switch (major) {
         case 10:
+            // explorer.exe includes the Win10 taskbar before this build.
+            *hasWin10Taskbar = build < 26100 || (build == 26100 && qfe < 1301);
             if (build < 22000) {
                 return WinVersion::Win10;
-            } else if (build < 26100) {
-                return WinVersion::Win11;
             } else {
-                return WinVersion::Win11_24H2;
+                return WinVersion::Win11;
             }
             break;
     }
@@ -1507,15 +1539,14 @@ BOOL Wh_ModInit() {
 
     LoadSettings();
 
-    g_winVersion = GetExplorerVersion();
+    bool hasWin10Taskbar;
+    g_winVersion = GetExplorerVersion(&hasWin10Taskbar);
     if (g_winVersion == WinVersion::Unsupported) {
         Wh_Log(L"Unsupported Windows version");
         return FALSE;
     }
 
     if (g_settings.oldTaskbarOnWin11) {
-        bool hasWin10Taskbar = g_winVersion < WinVersion::Win11_24H2;
-
         if (g_winVersion >= WinVersion::Win11) {
             g_winVersion = WinVersion::Win10;
         }
@@ -1550,9 +1581,9 @@ BOOL Wh_ModInit() {
     HMODULE kernelBaseModule = GetModuleHandle(L"kernelbase.dll");
     auto pKernelBaseLoadLibraryExW = (decltype(&LoadLibraryExW))GetProcAddress(
         kernelBaseModule, "LoadLibraryExW");
-    WindhawkUtils::Wh_SetFunctionHookT(pKernelBaseLoadLibraryExW,
-                                       LoadLibraryExW_Hook,
-                                       &LoadLibraryExW_Original);
+    WindhawkUtils::SetFunctionHook(pKernelBaseLoadLibraryExW,
+                                   LoadLibraryExW_Hook,
+                                   &LoadLibraryExW_Original);
 
     HMODULE dwmapiModule =
         LoadLibraryEx(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);

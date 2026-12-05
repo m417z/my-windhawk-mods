@@ -1,8 +1,8 @@
 // ==WindhawkMod==
 // @id              taskbar-thumbnails
 // @name            Disable Taskbar Thumbnails
-// @description     Disable taskbar thumbnails on hover, or replace them with a list
-// @version         1.1.4
+// @description     Disable taskbar thumbnail and virtual desktop switcher hover flyouts, or replace thumbnails with a list
+// @version         1.2.1
 // @author          m417z
 // @github          https://github.com/m417z
 // @twitter         https://twitter.com/m417z
@@ -36,16 +36,23 @@ check out [7+ Taskbar Tweaker](https://tweaker.ramensoftware.com/).
 // ==WindhawkModSettings==
 /*
 - mode: disabled
-  $name: Preview on hover
+  $name: Preview on hover or click
   $options:
-  - disabled: Disabled
+  - disabled: Disable on hover, thumbnails on click
+  - listOnClick: Disable on hover, list on click
   - list: List
   - thumbnails: Thumbnails
+- noVirtualDesktopSwitcherHover: false
+  $name: Disable virtual desktop switcher on hover
+  $description: >-
+    Disables the virtual desktop switcher flyout that appears when hovering
+    over the Task View button on the taskbar. Only works on Windows 11 with
+    the new taskbar.
 - noTooltips: false
   $name: Disable tooltips on hover
   $description: >-
     Only works for classic thumbnail previews, not for the new Windows 11
-    implementation of thumbnail previews
+    implementation of thumbnail previews.
 - oldTaskbarOnWin11: false
   $name: Customize the old taskbar on Windows 11
   $description: >-
@@ -62,12 +69,14 @@ check out [7+ Taskbar Tweaker](https://tweaker.ramensoftware.com/).
 
 enum class Mode {
     disabled,
+    listOnClick,
     list,
     thumbnails,
 };
 
 struct {
     Mode mode;
+    bool noVirtualDesktopSwitcherHover;
     bool noTooltips;
     bool oldTaskbarOnWin11;
 } g_settings;
@@ -76,7 +85,6 @@ enum class WinVersion {
     Unsupported,
     Win10,
     Win11,
-    Win11_24H2,
 };
 
 WinVersion g_winVersion;
@@ -96,9 +104,64 @@ struct HoverFlyoutWindowState {
 
 HoverFlyoutWindowState g_hoverFlyoutWindow;
 
+using GetWindowBand_t = BOOL(WINAPI*)(HWND hWnd, PDWORD pdwBand);
+GetWindowBand_t pGetWindowBand;
+
+// Detects the virtual desktop switcher flyout shown when hovering over the Task
+// View button on the taskbar.
+bool IsVirtualDesktopSwitcherHoverWindow(HWND hWnd) {
+    // Must be in the current process (explorer.exe).
+    DWORD dwProcessId = 0;
+    DWORD dwThreadId = GetWindowThreadProcessId(hWnd, &dwProcessId);
+    if (!dwThreadId || dwProcessId != GetCurrentProcessId()) {
+        return false;
+    }
+
+    WCHAR className[64];
+    if (!GetClassName(hWnd, className, ARRAYSIZE(className)) ||
+        _wcsicmp(className, L"XamlExplorerHostIslandWindow") != 0) {
+        return false;
+    }
+
+    // The Alt+Tab window uses band ZBID_SYSTEM_TOOLS, the Win+Tab window uses
+    // band ZBID_IMMERSIVE_APPCHROME, the virtual desktop switcher uses band
+    // ZBID_IMMERSIVE_EDGY.
+    constexpr DWORD ZBID_IMMERSIVE_EDGY = 7;
+
+    DWORD band = 0;
+    if (!pGetWindowBand || !pGetWindowBand(hWnd, &band) ||
+        band != ZBID_IMMERSIVE_EDGY) {
+        return false;
+    }
+
+    // Check thread description for "MultitaskingView".
+    HANDLE hThread =
+        OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, dwThreadId);
+    if (!hThread) {
+        return false;
+    }
+
+    bool isMultitaskingView = false;
+    PWSTR description = nullptr;
+    if (SUCCEEDED(GetThreadDescription(hThread, &description)) && description) {
+        isMultitaskingView = wcscmp(description, L"MultitaskingView") == 0;
+        LocalFree(description);
+    }
+
+    CloseHandle(hThread);
+    return isMultitaskingView;
+}
+
 using ShowWindow_t = decltype(&ShowWindow);
 ShowWindow_t ShowWindow_Original;
 BOOL WINAPI ShowWindow_Hook(HWND hWnd, int nCmdShow) {
+    if (g_settings.noVirtualDesktopSwitcherHover && nCmdShow != SW_HIDE &&
+        IsVirtualDesktopSwitcherHoverWindow(hWnd)) {
+        Wh_Log(L"> %08X - %d (virtual desktop switcher)",
+               (DWORD)(DWORD_PTR)hWnd, nCmdShow);
+        return TRUE;
+    }
+
     if (g_showTaskListButtonHoverFlyoutThreadId == GetCurrentThreadId() &&
         !g_inTransitionToFlyoutVisibleStickyState) {
         Wh_Log(L"> %08X - %d", (DWORD)(DWORD_PTR)hWnd, nCmdShow);
@@ -151,7 +214,8 @@ HoverFlyoutModel_TransitionToFlyoutVisibleStickyState_Hook(void* pThis,
                                                            void* param1) {
     Wh_Log(L">");
 
-    if (g_settings.mode != Mode::disabled) {
+    if (g_settings.mode != Mode::disabled &&
+        g_settings.mode != Mode::listOnClick) {
         HoverFlyoutModel_TransitionToFlyoutVisibleStickyState_Original(pThis,
                                                                        param1);
         return;
@@ -178,8 +242,13 @@ HoverFlyoutModel_TransitionToFlyoutVisibleStickyState_Hook(void* pThis,
     g_hoverFlyoutWindow = {};
 }
 
-using HoverFlyoutController_ShowTaskListButtonHoverFlyout_t = void(
-    WINAPI*)(void* pThis, void* param1, void* param2, int param3, int param4);
+using HoverFlyoutController_ShowTaskListButtonHoverFlyout_t =
+    void(WINAPI*)(void* pThis,
+                  void* param1,
+                  void* param2,
+                  int param3,
+                  int param4,
+                  bool param5);
 HoverFlyoutController_ShowTaskListButtonHoverFlyout_t
     HoverFlyoutController_ShowTaskListButtonHoverFlyout_Original;
 void WINAPI
@@ -187,43 +256,73 @@ HoverFlyoutController_ShowTaskListButtonHoverFlyout_Hook(void* pThis,
                                                          void* param1,
                                                          void* param2,
                                                          int param3,
-                                                         int param4) {
+                                                         int param4,
+                                                         bool param5) {
     Wh_Log(L">");
 
-    if (g_settings.mode != Mode::disabled) {
+    if (g_settings.mode != Mode::disabled &&
+        g_settings.mode != Mode::listOnClick) {
         HoverFlyoutController_ShowTaskListButtonHoverFlyout_Original(
-            pThis, param1, param2, param3, param4);
+            pThis, param1, param2, param3, param4, param5);
         return;
     }
 
     g_showTaskListButtonHoverFlyoutThreadId = GetCurrentThreadId();
 
     HoverFlyoutController_ShowTaskListButtonHoverFlyout_Original(
-        pThis, param1, param2, param3, param4);
+        pThis, param1, param2, param3, param4, param5);
 
     g_showTaskListButtonHoverFlyoutThreadId = 0;
 }
 
-using HoverFlyoutController_ShowTaskListButtonHoverFlyout_Old1_t =
-    void(WINAPI*)(void* pThis, void* param1, void* param2, int param3);
+using HoverFlyoutController_ShowTaskListButtonHoverFlyout_Old1_t = void(
+    WINAPI*)(void* pThis, void* param1, void* param2, int param3, int param4);
 HoverFlyoutController_ShowTaskListButtonHoverFlyout_Old1_t
     HoverFlyoutController_ShowTaskListButtonHoverFlyout_Old1_Original;
 void WINAPI
 HoverFlyoutController_ShowTaskListButtonHoverFlyout_Old1_Hook(void* pThis,
                                                               void* param1,
                                                               void* param2,
-                                                              int param3) {
+                                                              int param3,
+                                                              int param4) {
     Wh_Log(L">");
 
-    if (g_settings.mode != Mode::disabled) {
+    if (g_settings.mode != Mode::disabled &&
+        g_settings.mode != Mode::listOnClick) {
         HoverFlyoutController_ShowTaskListButtonHoverFlyout_Old1_Original(
-            pThis, param1, param2, param3);
+            pThis, param1, param2, param3, param4);
         return;
     }
 
     g_showTaskListButtonHoverFlyoutThreadId = GetCurrentThreadId();
 
     HoverFlyoutController_ShowTaskListButtonHoverFlyout_Old1_Original(
+        pThis, param1, param2, param3, param4);
+
+    g_showTaskListButtonHoverFlyoutThreadId = 0;
+}
+
+using HoverFlyoutController_ShowTaskListButtonHoverFlyout_Old2_t =
+    void(WINAPI*)(void* pThis, void* param1, void* param2, int param3);
+HoverFlyoutController_ShowTaskListButtonHoverFlyout_Old2_t
+    HoverFlyoutController_ShowTaskListButtonHoverFlyout_Old2_Original;
+void WINAPI
+HoverFlyoutController_ShowTaskListButtonHoverFlyout_Old2_Hook(void* pThis,
+                                                              void* param1,
+                                                              void* param2,
+                                                              int param3) {
+    Wh_Log(L">");
+
+    if (g_settings.mode != Mode::disabled &&
+        g_settings.mode != Mode::listOnClick) {
+        HoverFlyoutController_ShowTaskListButtonHoverFlyout_Old2_Original(
+            pThis, param1, param2, param3);
+        return;
+    }
+
+    g_showTaskListButtonHoverFlyoutThreadId = GetCurrentThreadId();
+
+    HoverFlyoutController_ShowTaskListButtonHoverFlyout_Old2_Original(
         pThis, param1, param2, param3);
 
     g_showTaskListButtonHoverFlyoutThreadId = 0;
@@ -237,7 +336,7 @@ bool WINAPI FlyoutFrame_CanFitAndUpdateScaleFactor_Hook(void* pThis,
                                                         void* param1) {
     Wh_Log(L">");
 
-    if (g_settings.mode == Mode::list) {
+    if (g_settings.mode == Mode::list || g_settings.mode == Mode::listOnClick) {
         return false;
     }
 
@@ -258,7 +357,8 @@ HRESULT WINAPI CTaskListWnd__DisplayExtendedUI_Hook(void* pThis,
     Wh_Log(L"> %x", flags);
 
     bool persistent = flags & 2;
-    if (!persistent && g_settings.mode == Mode::disabled) {
+    if (!persistent && (g_settings.mode == Mode::disabled ||
+                        g_settings.mode == Mode::listOnClick)) {
         return S_OK;
     }
 
@@ -280,7 +380,7 @@ BOOL WINAPI CTaskListThumbnailWnd__CanShowThumbnails_Hook(void* pThis,
                                                           int param3) {
     Wh_Log(L">");
 
-    if (g_settings.mode == Mode::list) {
+    if (g_settings.mode == Mode::list || g_settings.mode == Mode::listOnClick) {
         return FALSE;
     }
 
@@ -312,16 +412,23 @@ bool HookTaskbarViewDllSymbols(HMODULE module) {
             true,  // New XAML thumbnails, enabled in late Windows 11 24H2.
         },
         {
-            {LR"(private: void __cdecl winrt::Taskbar::implementation::HoverFlyoutController::ShowTaskListButtonHoverFlyout(class std::vector<struct winrt::weak_ref<struct winrt::Windows::UI::Xaml::FrameworkElement>,class std::allocator<struct winrt::weak_ref<struct winrt::Windows::UI::Xaml::FrameworkElement> > >,struct winrt::Windows::Foundation::Collections::IVector<struct winrt::Windows::Foundation::IInspectable> const &,enum winrt::WindowsUdk::UI::Shell::InputDeviceKind,enum winrt::WindowsUdk::UI::Shell::TaskbarFlyoutKind))"},
+            {LR"(private: void __cdecl winrt::Taskbar::implementation::HoverFlyoutController::ShowTaskListButtonHoverFlyout(class std::vector<struct winrt::weak_ref<struct winrt::Windows::UI::Xaml::FrameworkElement>,class std::allocator<struct winrt::weak_ref<struct winrt::Windows::UI::Xaml::FrameworkElement> > >,struct winrt::Windows::Foundation::Collections::IVector<struct winrt::Windows::Foundation::IInspectable> const &,enum winrt::WindowsUdk::UI::Shell::InputDeviceKind,enum winrt::WindowsUdk::UI::Shell::TaskbarFlyoutKind,bool))"},
             &HoverFlyoutController_ShowTaskListButtonHoverFlyout_Original,
             HoverFlyoutController_ShowTaskListButtonHoverFlyout_Hook,
             true,  // New XAML thumbnails, enabled in late Windows 11 24H2.
         },
         {
-            // Pre-KB5053656 (March 27, 2025):
-            {LR"(private: void __cdecl winrt::Taskbar::implementation::HoverFlyoutController::ShowTaskListButtonHoverFlyout(class std::vector<struct winrt::weak_ref<struct winrt::Windows::UI::Xaml::FrameworkElement>,class std::allocator<struct winrt::weak_ref<struct winrt::Windows::UI::Xaml::FrameworkElement> > >,struct winrt::Windows::Foundation::Collections::IVector<struct winrt::Windows::Foundation::IInspectable> const &,enum winrt::WindowsUdk::UI::Shell::InputDeviceKind))"},
+            // Pre-KB5132057:
+            {LR"(private: void __cdecl winrt::Taskbar::implementation::HoverFlyoutController::ShowTaskListButtonHoverFlyout(class std::vector<struct winrt::weak_ref<struct winrt::Windows::UI::Xaml::FrameworkElement>,class std::allocator<struct winrt::weak_ref<struct winrt::Windows::UI::Xaml::FrameworkElement> > >,struct winrt::Windows::Foundation::Collections::IVector<struct winrt::Windows::Foundation::IInspectable> const &,enum winrt::WindowsUdk::UI::Shell::InputDeviceKind,enum winrt::WindowsUdk::UI::Shell::TaskbarFlyoutKind))"},
             &HoverFlyoutController_ShowTaskListButtonHoverFlyout_Old1_Original,
             HoverFlyoutController_ShowTaskListButtonHoverFlyout_Old1_Hook,
+            true,  // New XAML thumbnails, enabled in late Windows 11 24H2.
+        },
+        {
+            // Pre-KB5053656 (March 27, 2025):
+            {LR"(private: void __cdecl winrt::Taskbar::implementation::HoverFlyoutController::ShowTaskListButtonHoverFlyout(class std::vector<struct winrt::weak_ref<struct winrt::Windows::UI::Xaml::FrameworkElement>,class std::allocator<struct winrt::weak_ref<struct winrt::Windows::UI::Xaml::FrameworkElement> > >,struct winrt::Windows::Foundation::Collections::IVector<struct winrt::Windows::Foundation::IInspectable> const &,enum winrt::WindowsUdk::UI::Shell::InputDeviceKind))"},
+            &HoverFlyoutController_ShowTaskListButtonHoverFlyout_Old2_Original,
+            HoverFlyoutController_ShowTaskListButtonHoverFlyout_Old2_Hook,
             true,  // New XAML thumbnails, enabled in late Windows 11 24H2.
         },
         {
@@ -380,16 +487,19 @@ bool HookTaskbarSymbols() {
             {LR"(protected: long __cdecl CTaskListWnd::_DisplayExtendedUI(struct ITaskBtnGroup *,int,unsigned long,int))"},
             &CTaskListWnd__DisplayExtendedUI_Original,
             CTaskListWnd__DisplayExtendedUI_Hook,
+            true,  // Removed in 10.0.26100.8313.
         },
         {
             {LR"(private: int __cdecl CTaskListThumbnailWnd::_CanShowThumbnails(class CDPA<struct ITaskThumbnail,class CTContainer_PolicyUnOwned<struct ITaskThumbnail> > const *,int,int))"},
             &CTaskListThumbnailWnd__CanShowThumbnails_Original,
             CTaskListThumbnailWnd__CanShowThumbnails_Hook,
+            true,  // In case it's removed in the future.
         },
         {
             {LR"(protected: void __cdecl CTaskListWnd::_ShowToolTip(enum ShowToolTipFlags))"},
             &CTaskListWnd__ShowToolTip_Original,
             CTaskListWnd__ShowToolTip_Hook,
+            true,  // Removed in 10.0.26100.8313.
         },
     };
 
@@ -428,7 +538,9 @@ VS_FIXEDFILEINFO* GetModuleVersionInfo(HMODULE hModule, UINT* puPtrLen) {
     return (VS_FIXEDFILEINFO*)pFixedFileInfo;
 }
 
-WinVersion GetExplorerVersion() {
+WinVersion GetExplorerVersion(bool* hasWin10Taskbar) {
+    *hasWin10Taskbar = false;
+
     VS_FIXEDFILEINFO* fixedFileInfo = GetModuleVersionInfo(nullptr, nullptr);
     if (!fixedFileInfo) {
         return WinVersion::Unsupported;
@@ -443,12 +555,12 @@ WinVersion GetExplorerVersion() {
 
     switch (major) {
         case 10:
+            // explorer.exe includes the Win10 taskbar before this build.
+            *hasWin10Taskbar = build < 26100 || (build == 26100 && qfe < 1301);
             if (build < 22000) {
                 return WinVersion::Win10;
-            } else if (build < 26100) {
-                return WinVersion::Win11;
             } else {
-                return WinVersion::Win11_24H2;
+                return WinVersion::Win11;
             }
             break;
     }
@@ -588,12 +700,17 @@ HMODULE WINAPI LoadLibraryExW_Hook(LPCWSTR lpLibFileName,
 void LoadSettings() {
     PCWSTR mode = Wh_GetStringSetting(L"mode");
     g_settings.mode = Mode::disabled;
-    if (wcscmp(mode, L"list") == 0) {
+    if (wcscmp(mode, L"listOnClick") == 0) {
+        g_settings.mode = Mode::listOnClick;
+    } else if (wcscmp(mode, L"list") == 0) {
         g_settings.mode = Mode::list;
     } else if (wcscmp(mode, L"thumbnails") == 0) {
         g_settings.mode = Mode::thumbnails;
     }
     Wh_FreeStringSetting(mode);
+
+    g_settings.noVirtualDesktopSwitcherHover =
+        Wh_GetIntSetting(L"noVirtualDesktopSwitcherHover");
 
     g_settings.noTooltips = Wh_GetIntSetting(L"noTooltips");
 
@@ -605,15 +722,14 @@ BOOL Wh_ModInit() {
 
     LoadSettings();
 
-    g_winVersion = GetExplorerVersion();
+    bool hasWin10Taskbar;
+    g_winVersion = GetExplorerVersion(&hasWin10Taskbar);
     if (g_winVersion == WinVersion::Unsupported) {
         Wh_Log(L"Unsupported Windows version");
         return FALSE;
     }
 
     if (g_settings.oldTaskbarOnWin11) {
-        bool hasWin10Taskbar = g_winVersion < WinVersion::Win11_24H2;
-
         if (g_winVersion >= WinVersion::Win11) {
             g_winVersion = WinVersion::Win10;
         }
@@ -641,13 +757,18 @@ BOOL Wh_ModInit() {
             return FALSE;
         }
 
-        WindhawkUtils::Wh_SetFunctionHookT(
+        WindhawkUtils::SetFunctionHook(
             (ShowWindow_t)GetProcAddress(win32u, "NtUserShowWindow"),
             ShowWindow_Hook, &ShowWindow_Original);
 
-        WindhawkUtils::Wh_SetFunctionHookT(
+        WindhawkUtils::SetFunctionHook(
             (EnableWindow_t)GetProcAddress(win32u, "NtUserEnableWindow"),
             EnableWindow_Hook, &EnableWindow_Original);
+
+        if (HMODULE user32 = GetModuleHandle(L"user32.dll")) {
+            pGetWindowBand =
+                (GetWindowBand_t)GetProcAddress(user32, "GetWindowBand");
+        }
     } else {
         if (!HookTaskbarSymbols()) {
             return FALSE;
@@ -662,9 +783,9 @@ BOOL Wh_ModInit() {
     HMODULE kernelBaseModule = GetModuleHandle(L"kernelbase.dll");
     auto pKernelBaseLoadLibraryExW = (decltype(&LoadLibraryExW))GetProcAddress(
         kernelBaseModule, "LoadLibraryExW");
-    WindhawkUtils::Wh_SetFunctionHookT(pKernelBaseLoadLibraryExW,
-                                       LoadLibraryExW_Hook,
-                                       &LoadLibraryExW_Original);
+    WindhawkUtils::SetFunctionHook(pKernelBaseLoadLibraryExW,
+                                   LoadLibraryExW_Hook,
+                                   &LoadLibraryExW_Original);
 
     g_initialized = true;
 

@@ -2,7 +2,7 @@
 // @id              taskbar-thumbnail-reorder
 // @name            Taskbar Thumbnail Reorder
 // @description     Reorder taskbar thumbnails with the left mouse button
-// @version         1.1.3
+// @version         1.1.5
 // @author          m417z
 // @github          https://github.com/m417z
 // @twitter         https://twitter.com/m417z
@@ -29,14 +29,6 @@ Reorder taskbar thumbnails with the left mouse button.
 Only Windows 10 64-bit and Windows 11 are supported. For older Windows versions
 check out [7+ Taskbar Tweaker](https://tweaker.ramensoftware.com/).
 
-## Known limitations
-
-* When the new thumbnail previews implementation in Windows 11 is used, and when
-  labels are shown, each reordering operation causes the thumbnail previews to
-  be closed. This seems to be a bug in Windows 11, it also happens when closing
-  items with the x button or via middle click. I couldn't find a workaround,
-  hopefully it will be fixed by Microsoft in one of the next updates.
-
 ![demonstration](https://i.imgur.com/wGGe2RS.gif)
 */
 // ==/WindhawkModReadme==
@@ -58,6 +50,7 @@ check out [7+ Taskbar Tweaker](https://tweaker.ramensoftware.com/).
 
 #include <atomic>
 #include <functional>
+#include <optional>
 #include <vector>
 
 #undef GetCurrentTime
@@ -67,6 +60,12 @@ check out [7+ Taskbar Tweaker](https://tweaker.ramensoftware.com/).
 #include <winrt/Windows.UI.Xaml.Automation.h>
 #include <winrt/Windows.UI.Xaml.Input.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
+
+// The taskbar thumbnails use a WinUI 2 (MUX) ItemsRepeater built on top of
+// system XAML. Pull in its projection to enumerate the realized items
+// (ItemsSourceView / TryGetElement).
+#define WH_WINRT_WINUI2
+#include <winrt/Microsoft.UI.Xaml.Controls.h>
 
 using namespace winrt::Windows::UI::Xaml;
 
@@ -78,7 +77,6 @@ enum class WinVersion {
     Unsupported,
     Win10,
     Win11,
-    Win11_24H2,
 };
 
 WinVersion g_winVersion;
@@ -86,6 +84,9 @@ WinVersion g_winVersion;
 std::atomic<bool> g_taskbarViewDllLoaded;
 std::atomic<bool> g_initialized;
 std::atomic<bool> g_explorerPatcherInitialized;
+
+bool g_noClassicThumbnails;
+bool g_hasThumbnailAnimations;
 
 int g_thumbDraggedIndex = -1;
 bool g_thumbDragDone;
@@ -230,7 +231,8 @@ bool MoveTaskInTaskList(HWND hMMTaskListWnd,
                         void* lpMMTaskListLongPtr,
                         void* taskGroup,
                         void* taskItemFrom,
-                        void* taskItemTo) {
+                        void* taskItemTo,
+                        const std::vector<void*>& taskItemsToReposition) {
     void* taskBtnGroup = CTaskListWnd__GetTBGroupFromGroup(lpMMTaskListLongPtr,
                                                            taskGroup, nullptr);
     if (!taskBtnGroup) {
@@ -297,18 +299,26 @@ bool MoveTaskInTaskList(HWND hMMTaskListWnd,
             SendMessage(hThumbnailWnd, WM_SETREDRAW, FALSE, 0);
         }
 
-        g_taskItemFilterDisallowAll = true;
-
         void* pThis_ITaskListUI = QueryViaVtable(
             lpMMTaskListLongPtr, CTaskListWnd_vftable_ITaskListUI);
 
-        CTaskListWnd_TaskInclusionChanged(pThis_ITaskListUI, taskGroup,
-                                          taskItemFrom);
+        // Reposition every task item that shifted because of the move. Each
+        // item is first removed from its old slot, with the filter disallowing
+        // all items, and then re-added at its new slot. The dragged item is not
+        // part of this set, so its "Pressed" visual state is preserved.
+        g_taskItemFilterDisallowAll = true;
+
+        for (void* taskItem : taskItemsToReposition) {
+            CTaskListWnd_TaskInclusionChanged(pThis_ITaskListUI, taskGroup,
+                                              taskItem);
+        }
 
         g_taskItemFilterDisallowAll = false;
 
-        CTaskListWnd_TaskInclusionChanged(pThis_ITaskListUI, taskGroup,
-                                          taskItemFrom);
+        for (void* taskItem : taskItemsToReposition) {
+            CTaskListWnd_TaskInclusionChanged(pThis_ITaskListUI, taskGroup,
+                                              taskItem);
+        }
 
         if (hThumbnailWnd) {
             SendMessage(hThumbnailWnd, WM_SETREDRAW, TRUE, 0);
@@ -351,7 +361,10 @@ HDPA GetTaskItemsArray(void* taskGroup) {
     return (HDPA)((void**)taskGroup)[offset];
 }
 
-bool MoveTaskInGroup(void* taskGroup, void* taskItemFrom, void* taskItemTo) {
+bool MoveTaskInGroup(void* taskGroup,
+                     void* taskItemFrom,
+                     void* taskItemTo,
+                     const std::vector<void*>& taskItemsToReposition) {
     HDPA taskItemsArray = GetTaskItemsArray(taskGroup);
     if (!taskItemsArray) {
         return false;
@@ -394,8 +407,9 @@ bool MoveTaskInGroup(void* taskGroup, void* taskItemFrom, void* taskItemTo) {
     }
     taskItems[indexTo] = taskItemTemp;
 
-    auto taskbarEnumProc = [taskGroup, taskItemFrom, taskItemTo](
-                               HWND hMMTaskbarWnd, bool secondary) {
+    auto taskbarEnumProc = [taskGroup, taskItemFrom, taskItemTo,
+                            &taskItemsToReposition](HWND hMMTaskbarWnd,
+                                                    bool secondary) {
         HWND hMMTaskSwWnd;
         if (!secondary) {
             hMMTaskSwWnd = (HWND)GetProp(hMMTaskbarWnd, L"TaskbandHWND");
@@ -417,7 +431,8 @@ bool MoveTaskInGroup(void* taskGroup, void* taskItemFrom, void* taskItemTo) {
         void* lpMMTaskListLongPtr = (void*)GetWindowLongPtr(hMMTaskListWnd, 0);
 
         if (!MoveTaskInTaskList(hMMTaskListWnd, lpMMTaskListLongPtr, taskGroup,
-                                taskItemFrom, taskItemTo)) {
+                                taskItemFrom, taskItemTo,
+                                taskItemsToReposition)) {
             Wh_Log(L"Failed to move task item in taskbar %08X",
                    (DWORD)(DWORD_PTR)hMMTaskListWnd);
         }
@@ -468,9 +483,26 @@ bool MoveItemsFromThumbnail(void* lpMMThumbnailLongPtr,
         return false;
     }
 
+    // Collect, in thumbnail order, the task items that shift because of the
+    // move: from the thumbnail past the source up to and including the target.
+    // The dragged source thumbnail is excluded so its drag state is preserved
+    // (see MoveTaskInTaskList).
+    std::vector<void*> taskItemsToReposition;
+    int step = indexFrom < indexTo ? 1 : -1;
+    for (int i = indexFrom + step; i != indexTo + step; i += step) {
+        void* taskItem =
+            CTaskListThumbnailWnd__GetTaskItem(lpMMThumbnailLongPtr, i);
+        if (!taskItem) {
+            Wh_Log(L"Failed to get task item");
+            return false;
+        }
+
+        taskItemsToReposition.push_back(taskItem);
+    }
+
     if (!MoveTaskInGroup(
             CTaskListThumbnailWnd_GetTaskGroup(lpMMThumbnailLongPtr),
-            taskItemFrom, taskItemTo)) {
+            taskItemFrom, taskItemTo, taskItemsToReposition)) {
         Wh_Log(L"Failed to move task item");
         return false;
     }
@@ -488,14 +520,18 @@ LRESULT WINAPI CTaskListThumbnailWnd_v_WndProc_Hook(void* pThis,
                                                     UINT Msg,
                                                     WPARAM wParam,
                                                     LPARAM lParam) {
-    LRESULT result = 0;
-    bool processed = false;
-
     auto OriginalProc = [pThis](HWND hWnd, UINT Msg, WPARAM wParam,
                                 LPARAM lParam) {
         return CTaskListThumbnailWnd_v_WndProc_Original(pThis, hWnd, Msg,
                                                         wParam, lParam);
     };
+
+    if (g_noClassicThumbnails) {
+        return OriginalProc(hWnd, Msg, wParam, lParam);
+    }
+
+    LRESULT result = 0;
+    bool processed = false;
 
     switch (Msg) {
         case WM_LBUTTONDOWN:
@@ -573,6 +609,27 @@ LRESULT WINAPI CTaskListThumbnailWnd_v_WndProc_Hook(void* pThis,
     return result;
 }
 
+void AddTaskItemThumbnailMapping(
+    winrt::Windows::Foundation::IInspectable thumbnail,
+    void* taskGroup,
+    void* taskItem) {
+    // Delete stale mapping items.
+    std::erase_if(g_thumbnailTaskItemMapping, [&](const auto& item) {
+        auto thumbnailIter = item.thumbnail.get();
+        if (!thumbnailIter || thumbnailIter == thumbnail) {
+            return true;
+        }
+
+        if (item.taskGroup == taskGroup && item.taskItem == taskItem) {
+            return true;
+        }
+
+        return false;
+    });
+
+    g_thumbnailTaskItemMapping.push_back({thumbnail, taskGroup, taskItem});
+}
+
 using TaskItemThumbnail_TaskItemThumbnail_t = void*(WINAPI*)(void* param1,
                                                              void* param2,
                                                              void* taskGroup,
@@ -603,8 +660,39 @@ void* WINAPI TaskItemThumbnail_TaskItemThumbnail_Hook(void* param1,
             winrt::guid_of<winrt::Windows::Foundation::IInspectable>(),
             winrt::put_abi(obj));
 
-    g_thumbnailTaskItemMapping.push_back(
-        ThumbnailTaskItemMapping{obj, taskGroup, taskItem});
+    AddTaskItemThumbnailMapping(obj, taskGroup, taskItem);
+
+    return result;
+}
+
+using TaskItemThumbnail_TaskItemThumbnail_2_t = void*(WINAPI*)(void* param1,
+                                                               void* param2,
+                                                               void* taskGroup,
+                                                               void* taskItem,
+                                                               void* taskListUi,
+                                                               void* param6,
+                                                               bool param7);
+TaskItemThumbnail_TaskItemThumbnail_2_t
+    TaskItemThumbnail_TaskItemThumbnail_2_Original;
+void* WINAPI TaskItemThumbnail_TaskItemThumbnail_2_Hook(void* param1,
+                                                        void* param2,
+                                                        void* taskGroup,
+                                                        void* taskItem,
+                                                        void* taskListUi,
+                                                        void* param6,
+                                                        bool param7) {
+    Wh_Log(L">");
+
+    void* result = TaskItemThumbnail_TaskItemThumbnail_2_Original(
+        param1, param2, taskGroup, taskItem, taskListUi, param6, param7);
+
+    winrt::Windows::Foundation::IInspectable obj = nullptr;
+    ((IUnknown*)result + 2)
+        ->QueryInterface(
+            winrt::guid_of<winrt::Windows::Foundation::IInspectable>(),
+            winrt::put_abi(obj));
+
+    AddTaskItemThumbnailMapping(obj, taskGroup, taskItem);
 
     return result;
 }
@@ -726,38 +814,42 @@ void MoveItemsFromXAMLThumbnail(int indexFrom, int indexTo) {
         return;
     }
 
+    // Maps a thumbnail's ABI pointer to its task item and task group.
+    auto lookupTaskItem = [](void* thumbnailPtr, void** taskItem,
+                             void** taskGroup) -> bool {
+        for (const auto& iter : g_thumbnailTaskItemMapping) {
+            auto thumbnail = iter.thumbnail.get();
+            if (!thumbnail) {
+                continue;
+            }
+
+            if (winrt::get_abi(thumbnail) == thumbnailPtr) {
+                *taskItem = iter.taskItem;
+                *taskGroup = iter.taskGroup;
+                return true;
+            }
+        }
+
+        return false;
+    };
+
     winrt::com_ptr<IUnknown> from;
     TaskItemThumbnail_GetAt_Original(&thumbnailsPtr, from.put_void(),
                                      indexFrom);
 
+    void* taskItemFrom = nullptr;
+    void* taskGroupFrom = nullptr;
+    if (!lookupTaskItem(from.get(), &taskItemFrom, &taskGroupFrom)) {
+        Wh_Log(L"Task item/group not found");
+        return;
+    }
+
     winrt::com_ptr<IUnknown> to;
     TaskItemThumbnail_GetAt_Original(&thumbnailsPtr, to.put_void(), indexTo);
 
-    void* taskItemFrom = nullptr;
-    void* taskGroupFrom = nullptr;
     void* taskItemTo = nullptr;
     void* taskGroupTo = nullptr;
-
-    for (const auto& iter : g_thumbnailTaskItemMapping) {
-        auto thumbnail = iter.thumbnail.get();
-        if (!thumbnail) {
-            continue;
-        }
-
-        void* thumbnailPtr = winrt::get_abi(thumbnail);
-
-        if (thumbnailPtr == from.get()) {
-            taskItemFrom = iter.taskItem;
-            taskGroupFrom = iter.taskGroup;
-        }
-
-        if (thumbnailPtr == to.get()) {
-            taskItemTo = iter.taskItem;
-            taskGroupTo = iter.taskGroup;
-        }
-    }
-
-    if (!taskItemFrom || !taskGroupFrom || !taskItemTo || !taskGroupTo) {
+    if (!lookupTaskItem(to.get(), &taskItemTo, &taskGroupTo)) {
         Wh_Log(L"Task item/group not found");
         return;
     }
@@ -767,7 +859,34 @@ void MoveItemsFromXAMLThumbnail(int indexFrom, int indexTo) {
         return;
     }
 
-    if (!MoveTaskInGroup(taskGroupFrom, taskItemFrom, taskItemTo)) {
+    // Collect, in thumbnail order, the task items that shift because of the
+    // move: from the thumbnail past the source up to and including the target.
+    // The dragged source thumbnail is excluded so its "Pressed" state is
+    // preserved (see MoveTaskInTaskList).
+    std::vector<void*> taskItemsToReposition;
+    int step = indexFrom < indexTo ? 1 : -1;
+    for (int i = indexFrom + step; i != indexTo + step; i += step) {
+        winrt::com_ptr<IUnknown> thumbnail;
+        TaskItemThumbnail_GetAt_Original(&thumbnailsPtr, thumbnail.put_void(),
+                                         i);
+
+        void* taskItem = nullptr;
+        void* taskGroup = nullptr;
+        if (!lookupTaskItem(thumbnail.get(), &taskItem, &taskGroup)) {
+            Wh_Log(L"Task item/group not found");
+            return;
+        }
+
+        if (taskGroup != taskGroupFrom) {
+            Wh_Log(L"Task group differs");
+            return;
+        }
+
+        taskItemsToReposition.push_back(taskItem);
+    }
+
+    if (!MoveTaskInGroup(taskGroupFrom, taskItemFrom, taskItemTo,
+                         taskItemsToReposition)) {
         Wh_Log(L"Failed to move task item");
         return;
     }
@@ -831,6 +950,14 @@ int WINAPI TaskItemThumbnailList_OnPointerMoved_Hook(void* pThis, void* pArgs) {
         return original();
     }
 
+    auto repeater =
+        taskItemThumbnailListRepeater
+            .try_as<winrt::Microsoft::UI::Xaml::Controls::ItemsRepeater>();
+    if (!repeater) {
+        Wh_Log(L"Not an ItemsRepeater");
+        return original();
+    }
+
     Input::PointerRoutedEventArgs args = nullptr;
     ((IUnknown*)pArgs)
         ->QueryInterface(winrt::guid_of<Input::PointerRoutedEventArgs>(),
@@ -839,62 +966,107 @@ int WINAPI TaskItemThumbnailList_OnPointerMoved_Hook(void* pThis, void* pArgs) {
         return original();
     }
 
-    int positionPressed = 0;
-    int positionHovered = 0;
+    // Enumerate the repeater's realized items by index instead of walking the
+    // visual tree. TryGetElement only returns live items, so ghost elements
+    // (e.g. an item being animated out after a reorder) are excluded, and the
+    // index is authoritative - unlike AutomationProperties.PositionInSet, which
+    // is maintained by the automation peer and isn't refreshed on reorder.
+    int indexPressed = -1;
+    int indexHovered = -1;
 
-    EnumChildElements(
-        taskItemThumbnailListRepeater,
-        [&args, &positionPressed, &positionHovered](FrameworkElement child) {
-            auto className = winrt::get_class_name(child);
-            if (className != L"Taskbar.TaskItemThumbnailView") {
-                Wh_Log(L"Unexpected element of class %s", className.c_str());
-                return true;
-            }
+    auto itemsSourceView = repeater.ItemsSourceView();
+    int count = itemsSourceView ? itemsSourceView.Count() : 0;
 
-            auto grid =
-                FindChildByClassName(child, L"Windows.UI.Xaml.Controls.Grid");
-            if (!grid) {
-                Wh_Log(L"Element has no grid child");
-                return true;
-            }
+    for (int index = 0; index < count; index++) {
+        auto element = repeater.TryGetElement(index);
+        if (!element) {
+            // Not realized (virtualized away).
+            continue;
+        }
 
-            if (positionPressed == 0) {
-                VisualState currentState = nullptr;
+        auto child = element.try_as<FrameworkElement>();
+        if (!child) {
+            continue;
+        }
 
-                for (const auto& v :
-                     VisualStateManager::GetVisualStateGroups(grid)) {
-                    if (v.Name() == L"CommonStates") {
-                        currentState = v.CurrentState();
-                        break;
-                    }
+        auto className = winrt::get_class_name(child);
+        if (className != L"Taskbar.TaskItemThumbnailView") {
+            Wh_Log(L"Unexpected element of class %s", className.c_str());
+            continue;
+        }
+
+        auto grid =
+            FindChildByClassName(child, L"Windows.UI.Xaml.Controls.Grid");
+        if (!grid) {
+            Wh_Log(L"Element has no grid child");
+            continue;
+        }
+
+        if (indexPressed == -1) {
+            VisualState currentState = nullptr;
+
+            for (const auto& v :
+                 VisualStateManager::GetVisualStateGroups(grid)) {
+                if (v.Name() == L"CommonStates") {
+                    currentState = v.CurrentState();
+                    break;
                 }
+            }
 
-                if (currentState) {
-                    auto currentStateName = currentState.Name();
-                    if (currentStateName == L"Pressed" ||
-                        currentStateName == L"RequestingAttentionPressed") {
-                        positionPressed =
-                            Automation::AutomationProperties::GetPositionInSet(
-                                child);
-                    }
+            if (currentState) {
+                auto currentStateName = currentState.Name();
+                if (currentStateName == L"Pressed" ||
+                    currentStateName == L"RequestingAttentionPressed") {
+                    indexPressed = index;
+                    Wh_Log(L"Pressed thumbnail at index %d: %s", indexPressed,
+                           Automation::AutomationProperties::GetName(child)
+                               .c_str());
                 }
             }
+        }
 
-            if (positionHovered == 0 && IsPointerInsideElement(child, args)) {
-                positionHovered =
-                    Automation::AutomationProperties::GetPositionInSet(child);
-            }
+        if (indexHovered == -1 && IsPointerInsideElement(child, args)) {
+            indexHovered = index;
+            Wh_Log(L"Hovered thumbnail at index %d: %s", indexHovered,
+                   Automation::AutomationProperties::GetName(child).c_str());
+        }
 
-            return positionPressed != 0 && positionHovered != 0;
-        });
+        if (indexPressed != -1 && indexHovered != -1) {
+            break;
+        }
+    }
 
-    if (positionPressed != 0 && positionHovered != 0 &&
-        positionPressed != positionHovered) {
+    if (indexPressed != -1 && indexHovered != -1 &&
+        indexPressed != indexHovered) {
         g_reorderingXamlThumbnails = true;
-        MoveItemsFromXAMLThumbnail(positionPressed - 1, positionHovered - 1);
+        MoveItemsFromXAMLThumbnail(indexPressed, indexHovered);
     }
 
     return original();
+}
+
+using FlyoutFrame_UpdateFlyoutPosition_t = void(WINAPI*)(void* pThis);
+FlyoutFrame_UpdateFlyoutPosition_t FlyoutFrame_UpdateFlyoutPosition_Original;
+void WINAPI FlyoutFrame_UpdateFlyoutPosition_Hook(void* pThis) {
+    // Newer builds where thumbnail animations are enabled don't need this
+    // workaround.
+    if (g_hasThumbnailAnimations) {
+        FlyoutFrame_UpdateFlyoutPosition_Original(pThis);
+        return;
+    }
+
+    // Skip the call entirely until the reorder completes. Otherwise, if labels
+    // are shown, the thumbnail flyout moves off-screen and disappears. That
+    // seems to be a Windows bug, happens with middle-click too.
+    if (g_reorderingXamlThumbnails) {
+        if (GetCapture()) {
+            return;
+        }
+
+        g_reorderingXamlThumbnails = false;
+    }
+
+    FlyoutFrame_UpdateFlyoutPosition_Original(pThis);
 }
 
 using DPA_GetPtr_t = decltype(&DPA_GetPtr);
@@ -930,6 +1102,8 @@ bool HookTaskbarSymbols() {
             {
                 {LR"(public: virtual int __cdecl CTaskListThumbnailWnd::GetHoverIndex(void)const )"},
                 &CTaskListThumbnailWnd_GetHoverIndex,
+                nullptr,
+                true,  // Classic thumbs, removed in or near 10.0.26100.8544.
             },
             {
                 {
@@ -940,14 +1114,20 @@ bool HookTaskbarSymbols() {
                     LR"(private: struct ITaskItem * __cdecl CTaskListThumbnailWnd::_GetTaskItem(int))",
                 },
                 &CTaskListThumbnailWnd__GetTaskItem,
+                nullptr,
+                true,  // Classic thumbs, removed in or near 10.0.26100.8544.
             },
             {
                 {LR"(public: virtual struct ITaskGroup * __cdecl CTaskListThumbnailWnd::GetTaskGroup(void)const )"},
                 &CTaskListThumbnailWnd_GetTaskGroup,
+                nullptr,
+                true,  // Classic thumbs, removed in or near 10.0.26100.8544.
             },
             {
                 {LR"(public: virtual void __cdecl CTaskListThumbnailWnd::TaskReordered(struct ITaskItem *))"},
                 &CTaskListThumbnailWnd_TaskReordered,
+                nullptr,
+                true,  // Classic thumbs, removed in or near 10.0.26100.8544.
             },
             {
                 {LR"(public: virtual int __cdecl CTaskGroup::GetNumItems(void))"},
@@ -978,11 +1158,20 @@ bool HookTaskbarSymbols() {
                 {LR"(private: virtual __int64 __cdecl CTaskListThumbnailWnd::v_WndProc(struct HWND__ *,unsigned int,unsigned __int64,__int64))"},
                 &CTaskListThumbnailWnd_v_WndProc_Original,
                 CTaskListThumbnailWnd_v_WndProc_Hook,
+                true,  // Classic thumbs, removed in or near 10.0.26100.8544.
             },
             {
+                // An older variant, see the newer variant below.
                 {LR"(public: __cdecl winrt::WindowsUdk::UI::Shell::implementation::TaskItemThumbnail::TaskItemThumbnail(struct winrt::WindowsUdk::UI::Shell::TaskItem const &,struct ITaskGroup *,struct ITaskItem *,struct ITaskListUI *,struct IWICImagingFactory *,struct ITaskListAcc *,bool))"},
                 &TaskItemThumbnail_TaskItemThumbnail_Original,
                 TaskItemThumbnail_TaskItemThumbnail_Hook,
+                true,  // New XAML thumbnails, enabled in late Windows 11 24H2.
+            },
+            {
+                // A newer variant seen in Windows 11 version 10.0.26100.8328.
+                {LR"(public: __cdecl winrt::WindowsUdk::UI::Shell::implementation::TaskItemThumbnail::TaskItemThumbnail(struct winrt::WindowsUdk::UI::Shell::TaskItem const &,struct ITaskGroup *,struct ITaskItem *,struct ITaskListUI *,struct IWICImagingFactory *,bool))"},
+                &TaskItemThumbnail_TaskItemThumbnail_2_Original,
+                TaskItemThumbnail_TaskItemThumbnail_2_Hook,
                 true,  // New XAML thumbnails, enabled in late Windows 11 24H2.
             },
             {
@@ -1016,6 +1205,14 @@ bool HookTaskbarSymbols() {
         return false;
     }
 
+    if (!CTaskListThumbnailWnd_GetHoverIndex ||
+        !CTaskListThumbnailWnd__GetTaskItem ||
+        !CTaskListThumbnailWnd_GetTaskGroup ||
+        !CTaskListThumbnailWnd_TaskReordered ||
+        !CTaskListThumbnailWnd_v_WndProc_Original) {
+        g_noClassicThumbnails = true;
+    }
+
     return true;
 }
 
@@ -1032,6 +1229,12 @@ bool HookTaskbarViewDllSymbols(HMODULE module) {
             {LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::Taskbar::implementation::TaskItemThumbnailList,struct winrt::Windows::UI::Xaml::Controls::IControlOverrides>::OnPointerMoved(void *))"},
             &TaskItemThumbnailList_OnPointerMoved_Original,
             TaskItemThumbnailList_OnPointerMoved_Hook,
+            true,  // New XAML thumbnails, enabled in late Windows 11 24H2.
+        },
+        {
+            {LR"(private: void __cdecl winrt::Taskbar::implementation::FlyoutFrame::UpdateFlyoutPosition(void))"},
+            &FlyoutFrame_UpdateFlyoutPosition_Original,
+            FlyoutFrame_UpdateFlyoutPosition_Hook,
             true,  // New XAML thumbnails, enabled in late Windows 11 24H2.
         },
     };
@@ -1092,7 +1295,9 @@ VS_FIXEDFILEINFO* GetModuleVersionInfo(HMODULE hModule, UINT* puPtrLen) {
     return (VS_FIXEDFILEINFO*)pFixedFileInfo;
 }
 
-WinVersion GetExplorerVersion() {
+WinVersion GetExplorerVersion(bool* hasWin10Taskbar) {
+    *hasWin10Taskbar = false;
+
     VS_FIXEDFILEINFO* fixedFileInfo = GetModuleVersionInfo(nullptr, nullptr);
     if (!fixedFileInfo) {
         return WinVersion::Unsupported;
@@ -1107,12 +1312,12 @@ WinVersion GetExplorerVersion() {
 
     switch (major) {
         case 10:
+            // explorer.exe includes the Win10 taskbar before this build.
+            *hasWin10Taskbar = build < 26100 || (build == 26100 && qfe < 1301);
             if (build < 22000) {
                 return WinVersion::Win10;
-            } else if (build < 26100) {
-                return WinVersion::Win11;
             } else {
-                return WinVersion::Win11_24H2;
+                return WinVersion::Win11;
             }
             break;
     }
@@ -1197,8 +1402,14 @@ bool HookExplorerPatcherSymbols(HMODULE explorerPatcherModule) {
 
     if (!succeeded) {
         Wh_Log(L"HookExplorerPatcherSymbols failed");
-    } else if (g_initialized) {
-        Wh_ApplyHookOperations();
+    } else {
+        // ExplorerPatcher's taskbar has classic thumbnails even if taskbar.dll
+        // doesn't.
+        g_noClassicThumbnails = false;
+
+        if (g_initialized) {
+            Wh_ApplyHookOperations();
+        }
     }
 
     return succeeded;
@@ -1270,20 +1481,78 @@ void LoadSettings() {
     g_settings.oldTaskbarOnWin11 = Wh_GetIntSetting(L"oldTaskbarOnWin11");
 }
 
+std::optional<bool> IsOsFeatureEnabled(UINT32 featureId) {
+    enum FEATURE_ENABLED_STATE {
+        FEATURE_ENABLED_STATE_DEFAULT = 0,
+        FEATURE_ENABLED_STATE_DISABLED = 1,
+        FEATURE_ENABLED_STATE_ENABLED = 2,
+    };
+
+#pragma pack(push, 1)
+    struct RTL_FEATURE_CONFIGURATION {
+        unsigned int featureId;
+        unsigned __int32 group : 4;
+        FEATURE_ENABLED_STATE enabledState : 2;
+        unsigned __int32 enabledStateOptions : 1;
+        unsigned __int32 unused1 : 1;
+        unsigned __int32 variant : 6;
+        unsigned __int32 variantPayloadKind : 2;
+        unsigned __int32 unused2 : 16;
+        unsigned int payload;
+    };
+#pragma pack(pop)
+
+    using RtlQueryFeatureConfiguration_t =
+        int(NTAPI*)(UINT32, int, INT64*, RTL_FEATURE_CONFIGURATION*);
+    static RtlQueryFeatureConfiguration_t pRtlQueryFeatureConfiguration = []() {
+        HMODULE hNtDll = GetModuleHandle(L"ntdll.dll");
+        return hNtDll ? (RtlQueryFeatureConfiguration_t)GetProcAddress(
+                            hNtDll, "RtlQueryFeatureConfiguration")
+                      : nullptr;
+    }();
+
+    if (!pRtlQueryFeatureConfiguration) {
+        Wh_Log(L"RtlQueryFeatureConfiguration not found");
+        return std::nullopt;
+    }
+
+    RTL_FEATURE_CONFIGURATION feature = {0};
+    INT64 changeStamp = 0;
+    HRESULT hr =
+        pRtlQueryFeatureConfiguration(featureId, 1, &changeStamp, &feature);
+    if (SUCCEEDED(hr)) {
+        Wh_Log(L"RtlQueryFeatureConfiguration result for %u: %d", featureId,
+               feature.enabledState);
+
+        switch (feature.enabledState) {
+            case FEATURE_ENABLED_STATE_DISABLED:
+                return false;
+            case FEATURE_ENABLED_STATE_ENABLED:
+                return true;
+            case FEATURE_ENABLED_STATE_DEFAULT:
+                return std::nullopt;
+        }
+    } else {
+        Wh_Log(L"RtlQueryFeatureConfiguration error for %u: %08X", featureId,
+               hr);
+    }
+
+    return std::nullopt;
+}
+
 BOOL Wh_ModInit() {
     Wh_Log(L">");
 
     LoadSettings();
 
-    g_winVersion = GetExplorerVersion();
+    bool hasWin10Taskbar;
+    g_winVersion = GetExplorerVersion(&hasWin10Taskbar);
     if (g_winVersion == WinVersion::Unsupported) {
         Wh_Log(L"Unsupported Windows version");
         return FALSE;
     }
 
     if (g_settings.oldTaskbarOnWin11) {
-        bool hasWin10Taskbar = g_winVersion < WinVersion::Win11_24H2;
-
         if (g_winVersion >= WinVersion::Win11) {
             g_winVersion = WinVersion::Win10;
         }
@@ -1304,6 +1573,13 @@ BOOL Wh_ModInit() {
         } else {
             Wh_Log(L"Taskbar view module not loaded yet");
         }
+
+        constexpr UINT kThumbnailAnimations = 60511437;
+        if (g_noClassicThumbnails &&
+            IsOsFeatureEnabled(kThumbnailAnimations).value_or(true)) {
+            g_hasThumbnailAnimations = true;
+            Wh_Log(L"Thumbnail animations are enabled");
+        }
     } else {
         if (!HookTaskbarSymbols()) {
             return FALSE;
@@ -1318,12 +1594,12 @@ BOOL Wh_ModInit() {
     HMODULE kernelBaseModule = GetModuleHandle(L"kernelbase.dll");
     auto pKernelBaseLoadLibraryExW = (decltype(&LoadLibraryExW))GetProcAddress(
         kernelBaseModule, "LoadLibraryExW");
-    WindhawkUtils::Wh_SetFunctionHookT(pKernelBaseLoadLibraryExW,
-                                       LoadLibraryExW_Hook,
-                                       &LoadLibraryExW_Original);
+    WindhawkUtils::SetFunctionHook(pKernelBaseLoadLibraryExW,
+                                   LoadLibraryExW_Hook,
+                                   &LoadLibraryExW_Original);
 
-    WindhawkUtils::Wh_SetFunctionHookT(DPA_GetPtr, DPA_GetPtr_Hook,
-                                       &DPA_GetPtr_Original);
+    WindhawkUtils::SetFunctionHook(DPA_GetPtr, DPA_GetPtr_Hook,
+                                   &DPA_GetPtr_Original);
 
     g_initialized = true;
 
