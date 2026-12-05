@@ -499,7 +499,7 @@ void PollRazerHeadsets(PollContext& ctx);     // Razer BlackShark V3 / V2 Pro (2
 void PollRazerKrakenV3Pro(PollContext& ctx);  // Razer Kraken V3 Pro (dongle's virtual COM port)
 void PollHyperX(PollContext& ctx);
 void PollLogitechG735(PollContext& ctx);      // Logitech G735 (046D:0AD8)
-void PollLogitechCenturion(PollContext& ctx); // Logitech G PRO X 2 / G522 / ASTRO A20 X (Centurion)
+void PollLogitechCenturion(PollContext& ctx); // Logitech G PRO X 2 / X 3 / G522 / ASTRO A20 X (Centurion)
 void PollLogitechG321(PollContext& ctx);      // Logitech G321 LIGHTSPEED
 void PollAstro(PollContext& ctx);             // ASTRO / Logitech A50 and A20 headsets
 void PollLogitech(PollContext& ctx);
@@ -7629,14 +7629,15 @@ void PollLogitech(PollContext& ctx) { wb_driver_logitech::PollLogitech(ctx); }
 
 
 namespace wb_driver_logitech_centurion {
-// Logitech G PRO X 2 LIGHTSPEED (046D:0AF7), G522 LIGHTSPEED (046D:0B18) and ASTRO A20 X (046D:0B35)
-// headsets over their 2.4 GHz receivers.
+// Logitech G PRO X 2 LIGHTSPEED (046D:0AF7), G PRO X 3 LIGHTSPEED (046D:0B45), G522 LIGHTSPEED
+// (046D:0B18) and ASTRO A20 X (046D:0B35) headsets over their 2.4 GHz receivers.
 //
 // Not HID++ on FF43: Logitech's "Centurion" transport on the vendor collection FFA0:0001, 64-byte
-// output / input report 51 (G522 and A20 X: prefix 50 23). Protocol as documented by HeadsetControl
-// (GPL-3.0, lib/devices/logitech_gpro_x2_lightspeed.hpp, logitech_g522_lightspeed.hpp,
-// logitech_astro_a20x.hpp and protocols/logitech_centurion_protocol.hpp), Solaar (its PRO X 2 device dump),
-// HaloBattery (MIT, providers/logitech_centurion.py, confirmed on hardware in its issue #103).
+// output / input report 51 (PRO X 3, G522 and A20 X: prefix 50 23). Protocol as documented by
+// HeadsetControl (GPL-3.0, lib/devices/logitech_gpro_x2_lightspeed.hpp, logitech_gpro_x3_lightspeed.hpp,
+// logitech_g522_lightspeed.hpp, logitech_astro_a20x.hpp and protocols/logitech_centurion_protocol.hpp),
+// Solaar (its PRO X 2 device dump), HaloBattery (MIT, providers/logitech_centurion.py, confirmed on
+// hardware in its issue #103).
 //
 //   frame   <prefix> LL 00 <payload>                 LL = payload length + 1
 //   direct  payload <feature index> <function | 01> <params>; the reply echoes the index, data at 2
@@ -7648,7 +7649,7 @@ namespace wb_driver_logitech_centurion {
 // Root (index 0) function 0 with feature 0003 gives the receiver's bridge index; through the bridge,
 // Root function 0 with 0104 gives the headset's battery feature index; its function 0 answers
 // [level %] [..] [state], state 1 / 2 = charging, 3 = charged. PRO X 2 firmware without 0104 gets
-// HeadsetControl's fixed request 51 08 00 03 1A 00 03 00 04 0A instead (never sent to the G522 / A20 X).
+// HeadsetControl's fixed request 51 08 00 03 1A 00 03 00 04 0A instead (never sent to the other models).
 // Only these reads are sent; no setting is changed. Untested here.
 namespace {
 
@@ -7664,6 +7665,7 @@ struct Model {
 
 const Model kModels[] = {
     { 0x0AF7, { 0x51 }, L"Logitech G PRO X 2 LIGHTSPEED", true },
+    { 0x0B45, { 0x50, 0x23 }, L"Logitech G PRO X 3 LIGHTSPEED", false },
     { 0x0B18, { 0x50, 0x23 }, L"Logitech G522 LIGHTSPEED", false },
     { 0x0B35, { 0x50, 0x23 }, L"Logitech ASTRO A20 X", false },
 };
