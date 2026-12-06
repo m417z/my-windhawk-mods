@@ -767,6 +767,13 @@ std::optional<RECT> GetStartButtonBoundsWorker(HWND hTaskbarWnd) {
         return std::nullopt;
     }
 
+    // Empty while the button is out of view, e.g. while an auto-hidden taskbar
+    // is hidden.
+    if (IsRectEmpty(&boundingRect)) {
+        Wh_Log(L"StartButton bounding rectangle is empty");
+        return std::nullopt;
+    }
+
     Wh_Log(L"StartButton bounds: %d,%d,%d,%d", boundingRect.left,
            boundingRect.top, boundingRect.right, boundingRect.bottom);
 
@@ -789,6 +796,29 @@ std::optional<RECT> GetStartButtonBounds(HWND hTaskbarWnd) {
     return future.get();
 }
 
+// The primary taskbar keeps a hidden "Start" window at the position of its
+// Start button, which also stays in place while an auto-hidden taskbar is
+// hidden. Secondary taskbars don't keep theirs in sync with the button.
+std::optional<RECT> GetStartWindowBounds(HWND hTaskbarWnd) {
+    WCHAR szClassName[32];
+    if (GetClassName(hTaskbarWnd, szClassName, ARRAYSIZE(szClassName)) == 0 ||
+        _wcsicmp(szClassName, L"Shell_TrayWnd") != 0) {
+        return std::nullopt;
+    }
+
+    HWND hStartWnd = FindWindowEx(hTaskbarWnd, nullptr, L"Start", nullptr);
+    RECT rc;
+    if (!hStartWnd || !GetWindowRect(hStartWnd, &rc) || IsRectEmpty(&rc)) {
+        Wh_Log(L"Failed to get Start window bounds");
+        return std::nullopt;
+    }
+
+    Wh_Log(L"Start window bounds: %d,%d,%d,%d", rc.left, rc.top, rc.right,
+           rc.bottom);
+
+    return rc;
+}
+
 std::optional<RECT> GetStartButtonBoundsForMonitor(HMONITOR monitor) {
     HWND hTaskbarWnd = GetTaskbarForMonitor(monitor);
     if (!hTaskbarWnd) {
@@ -797,7 +827,10 @@ std::optional<RECT> GetStartButtonBoundsForMonitor(HMONITOR monitor) {
 
     auto boundingRect = GetStartButtonBounds(hTaskbarWnd);
     if (!boundingRect) {
-        return std::nullopt;
+        boundingRect = GetStartWindowBounds(hTaskbarWnd);
+        if (!boundingRect) {
+            return std::nullopt;
+        }
     }
 
     UINT monitorDpiX = 96;
