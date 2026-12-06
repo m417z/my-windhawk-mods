@@ -317,6 +317,7 @@ The resource lookup order then becomes:
   - Minecraft Ender Dragon|themes/icons/Wasiabbas4pk/Minecraft%20Ender%20Dragon.zip: 'Minecraft Ender Dragon (by WasiXGamer, credit: dalps/minecraft11)'
   - Minecraft Shulker (Blue)|themes/icons/Wasiabbas4pk/Minecraft%20Shulker%28Blue%29.zip: 'Minecraft Shulker (Blue) (by WasiXGamer, credit: dalps/minecraft11)'
   - Minecraft Shulker (Black)|themes/icons/Wasiabbas4pk/Minecraft%20Shulker%28Black%29.zip: 'Minecraft Shulker (Black) (by WasiXGamer, credit: dalps/minecraft11)'
+  - Neon Tech|themes/icons/JRAltd/Neon%20Tech.zip: Neon Tech (by JRAltd_Inc)
 - disableThumbnails: false
   $name: Disable folder thumbnails
   $description: >-
