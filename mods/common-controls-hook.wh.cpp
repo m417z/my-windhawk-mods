@@ -190,10 +190,15 @@ class ActCtxGuard {
 // parent's activation context, so activating ours for them is unnecessary, and
 // it also avoids churning the activation stack for the many child controls a
 // window creates.
+//
+// Message-only windows are skipped too. They have no UI, but a window keeps the
+// context it was created with, so user32 would activate ours around each of
+// their messages. Many are framework dispatchers (e.g. CoreMessaging in UWP
+// processes) that run unrelated code, where an unbalanced activation is fatal.
 typedef HWND(WINAPI* CreateWindowExW_t)(DWORD dwExStyle, LPCWSTR lpClassName, LPCWSTR lpWindowName, DWORD dwStyle, int X, int Y, int nWidth, int nHeight, HWND hWndParent, HMENU hMenu, HINSTANCE hInstance, LPVOID lpParam);
 CreateWindowExW_t CreateWindowExW_orig;
 HWND WINAPI CreateWindowExW_hook(DWORD dwExStyle, LPCWSTR lpClassName, LPCWSTR lpWindowName, DWORD dwStyle, int X, int Y, int nWidth, int nHeight, HWND hWndParent, HMENU hMenu, HINSTANCE hInstance, LPVOID lpParam) {
-    if (dwStyle & WS_CHILD) {
+    if ((dwStyle & WS_CHILD) || hWndParent == HWND_MESSAGE) {
         return CreateWindowExW_orig(dwExStyle, lpClassName, lpWindowName, dwStyle, X, Y, nWidth, nHeight, hWndParent, hMenu, hInstance, lpParam);
     }
 
@@ -204,7 +209,7 @@ HWND WINAPI CreateWindowExW_hook(DWORD dwExStyle, LPCWSTR lpClassName, LPCWSTR l
 typedef HWND(WINAPI* CreateWindowExA_t)(DWORD dwExStyle, LPCSTR lpClassName, LPCSTR lpWindowName, DWORD dwStyle, int X, int Y, int nWidth, int nHeight, HWND hWndParent, HMENU hMenu, HINSTANCE hInstance, LPVOID lpParam);
 CreateWindowExA_t CreateWindowExA_orig;
 HWND WINAPI CreateWindowExA_hook(DWORD dwExStyle, LPCSTR lpClassName, LPCSTR lpWindowName, DWORD dwStyle, int X, int Y, int nWidth, int nHeight, HWND hWndParent, HMENU hMenu, HINSTANCE hInstance, LPVOID lpParam) {
-    if (dwStyle & WS_CHILD) {
+    if ((dwStyle & WS_CHILD) || hWndParent == HWND_MESSAGE) {
         return CreateWindowExA_orig(dwExStyle, lpClassName, lpWindowName, dwStyle, X, Y, nWidth, nHeight, hWndParent, hMenu, hInstance, lpParam);
     }
 
