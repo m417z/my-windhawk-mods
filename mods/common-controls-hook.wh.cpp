@@ -85,6 +85,10 @@ std::wstring GetActiveVersionedClassName(PCWSTR className) {
     return std::wstring(name);
 }
 
+#ifndef ACTCTX_EMPTY
+#define ACTCTX_EMPTY ((HANDLE)(LONG_PTR)-3)
+#endif
+
 bool InitActCtx() {
     // shell32.dll ships the Common Controls v6 manifest as resource 124, and
     // it's already loaded in GUI processes, so we can build the activation
@@ -100,9 +104,16 @@ bool InitActCtx() {
         ACTCTX_FLAG_RESOURCE_NAME_VALID | ACTCTX_FLAG_HMODULE_VALID;
     actCtx.lpResourceName = MAKEINTRESOURCEW(124);
     actCtx.hModule = hShell32;
-    g_hActCtx = CreateActCtxW(&actCtx);
+    HANDLE hActCtx = CreateActCtxW(&actCtx);
 
-    return g_hActCtx != INVALID_HANDLE_VALUE;
+    // In processes with limited fusion support, such as UWP apps, CreateActCtx
+    // succeeds without creating the context and returns ACTCTX_EMPTY.
+    if (hActCtx == INVALID_HANDLE_VALUE || hActCtx == ACTCTX_EMPTY) {
+        return false;
+    }
+
+    g_hActCtx = hActCtx;
+    return true;
 }
 
 // Set once the versioned v6 class name below has been captured. Lets the guard
