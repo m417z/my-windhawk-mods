@@ -11169,6 +11169,7 @@ using namespace std::string_view_literals;
 #include <winrt/Windows.UI.Core.h>
 #include <winrt/Windows.UI.Text.h>
 #include <winrt/Windows.UI.ViewManagement.h>
+#include <winrt/Windows.UI.Xaml.Automation.Peers.h>
 #include <winrt/Windows.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Data.h>
@@ -20183,6 +20184,108 @@ void OnSeparatePinnedWrapperKeyDown(Controls::Grid const& wrapper,
     }
 }
 
+// The wrapper Grid of an AllAppsGrid restructured by
+// EnsureSeparatePinnedScrollViewer, or null.
+Controls::Grid GetSeparatePinnedWrapper(UIElement const& allAppsGrid) {
+    if (Media::VisualTreeHelper::GetChildrenCount(allAppsGrid) == 0) {
+        return nullptr;
+    }
+
+    auto border = Media::VisualTreeHelper::GetChild(allAppsGrid, 0)
+                      .try_as<Controls::Border>();
+    auto wrapper = border ? border.Child().try_as<Controls::Grid>() : nullptr;
+    if (!wrapper || wrapper.Name() != kSeparatePinnedWrapperName) {
+        return nullptr;
+    }
+
+    return wrapper;
+}
+
+using AutomationPeer_GetChildrenCore_t =
+    HRESULT(STDMETHODCALLTYPE*)(void* pThis, void** result);
+AutomationPeer_GetChildrenCore_t
+    ListViewBaseAutomationPeer_GetChildrenCore_Original;
+HRESULT STDMETHODCALLTYPE
+ListViewBaseAutomationPeer_GetChildrenCore_Hook(void* pThis, void** result) {
+    HRESULT hr =
+        ListViewBaseAutomationPeer_GetChildrenCore_Original(pThis, result);
+    if (FAILED(hr) || !result || !*result) {
+        return hr;
+    }
+
+    // Like Tab, UI Automation only gets the header, items and footer of a
+    // ListViewBase, so in the AllAppsGrid the pinned ScrollViewer is added
+    // before the apps list, as when the pinned items are in its header. It's
+    // also the parent XAML finds for the pinned items.
+    try {
+        wf::IInspectable peerObject;
+        winrt::copy_from_abi(peerObject, pThis);
+        auto peer =
+            peerObject
+                .try_as<Automation::Peers::FrameworkElementAutomationPeer>();
+        auto owner = peer ? peer.Owner() : nullptr;
+        auto wrapper = owner ? GetSeparatePinnedWrapper(owner) : nullptr;
+        if (!wrapper) {
+            return hr;
+        }
+
+        auto [pinnedScroll, appsScroll] =
+            GetSeparatePinnedScrollViewers(wrapper);
+        if (!pinnedScroll || pinnedScroll.Visibility() != Visibility::Visible) {
+            return hr;
+        }
+
+        auto pinnedPeer = Automation::Peers::FrameworkElementAutomationPeer::
+            CreatePeerForElement(pinnedScroll);
+        if (!pinnedPeer) {
+            return hr;
+        }
+
+        wf::Collections::IVector<Automation::Peers::AutomationPeer> children;
+        winrt::copy_from_abi(children, *result);
+        children.InsertAt(0, pinnedPeer);
+    } catch (...) {
+        Wh_Log(L"SeparatePinnedScroll automation error %08X",
+               winrt::to_hresult());
+    }
+
+    return hr;
+}
+
+void HookListViewBaseAutomationPeerGetChildrenCore(
+    UIElement const& listViewBase) {
+    static bool hooked;
+    if (hooked) {
+        return;
+    }
+
+    hooked = true;
+
+    try {
+        auto peer = Automation::Peers::FrameworkElementAutomationPeer::
+            CreatePeerForElement(listViewBase);
+        if (!peer) {
+            return;
+        }
+
+        auto overrides = peer.as<Automation::Peers::IAutomationPeerOverrides>();
+        // After IInspectable: GetPatternCore, GetAcceleratorKeyCore,
+        // GetAccessKeyCore, GetAutomationControlTypeCore, GetAutomationIdCore,
+        // GetBoundingRectangleCore, GetChildrenCore.
+        auto vtable = *static_cast<void***>(winrt::get_abi(overrides));
+        if (Wh_SetFunctionHook(
+                vtable[12],
+                (void*)ListViewBaseAutomationPeer_GetChildrenCore_Hook,
+                (void**)&ListViewBaseAutomationPeer_GetChildrenCore_Original)) {
+            Wh_ApplyHookOperations();
+        } else {
+            Wh_Log(L"Failed to hook ListViewBaseAutomationPeer");
+        }
+    } catch (winrt::hresult_error const& ex) {
+        Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+    }
+}
+
 // Styling an element can force a synchronous layout pass. When the mod moves a
 // live subtree, XAML reports each of its elements while putting the subtree
 // back, and a layout pass then arranges list panels whose items aren't back
@@ -20330,6 +20433,7 @@ void HandleSeparatePinnedScroll(FrameworkElement element) {
                                                                     args);
                                  }
                              })});
+                    HookListViewBaseAutomationPeerGetChildrenCore(allAppsGrid);
                 }
 
                 MoveElementToPinnedContent(element, contentGrid);
