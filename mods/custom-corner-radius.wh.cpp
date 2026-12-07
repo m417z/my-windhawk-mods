@@ -131,19 +131,16 @@ and make sure that `dwm.exe` is in the list.
 #include <dwmapi.h>
 #include <propsys.h>
 #include <winevt.h>
-#include <winrt/base.h>
 #include <winternl.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <limits>
-#include <mutex>
-#include <shared_mutex>
 #include <string>
 #include <string_view>
-#include <unordered_map>
-#include <unordered_set>
+#include <utility>
+#include <vector>
 
 // PKEY_AppUserModel_ID from propkey.h, inlined to avoid <initguid.h> emitting
 // every shell property key GUID into .rdata.
@@ -153,6 +150,60 @@ constexpr PROPERTYKEY kPkeyAppUserModelId = {
      0x4b39,
      {0xa8, 0xd0, 0xe1, 0xd4, 0x2d, 0xe1, 0xd5, 0xf3}},
     5,
+};
+
+template <typename T>
+class ComPtr {
+   public:
+    ComPtr() = default;
+    ~ComPtr() { Reset(); }
+    ComPtr(const ComPtr&) = delete;
+    ComPtr& operator=(const ComPtr&) = delete;
+    ComPtr(ComPtr&& o) noexcept : m_ptr(std::exchange(o.m_ptr, nullptr)) {}
+    ComPtr& operator=(ComPtr&& o) noexcept {
+        if (this != &o) {
+            Reset();
+            m_ptr = std::exchange(o.m_ptr, nullptr);
+        }
+        return *this;
+    }
+
+    T* Get() const { return m_ptr; }
+    T* operator->() const { return m_ptr; }
+    explicit operator bool() const { return m_ptr != nullptr; }
+    T** Put() {
+        Reset();
+        return &m_ptr;
+    }
+    void** PutVoid() { return reinterpret_cast<void**>(Put()); }
+    T* Detach() { return std::exchange(m_ptr, nullptr); }
+    void Reset() {
+        if (m_ptr) {
+            m_ptr->Release();
+            m_ptr = nullptr;
+        }
+    }
+
+   private:
+    T* m_ptr = nullptr;
+};
+
+struct SrwSharedLock {
+    SRWLOCK& lock;
+    explicit SrwSharedLock(SRWLOCK& l) : lock(l) { AcquireSRWLockShared(&lock); }
+    ~SrwSharedLock() { ReleaseSRWLockShared(&lock); }
+    SrwSharedLock(const SrwSharedLock&) = delete;
+    SrwSharedLock& operator=(const SrwSharedLock&) = delete;
+};
+
+struct SrwExclusiveLock {
+    SRWLOCK& lock;
+    explicit SrwExclusiveLock(SRWLOCK& l) : lock(l) {
+        AcquireSRWLockExclusive(&lock);
+    }
+    ~SrwExclusiveLock() { ReleaseSRWLockExclusive(&lock); }
+    SrwExclusiveLock(const SrwExclusiveLock&) = delete;
+    SrwExclusiveLock& operator=(const SrwExclusiveLock&) = delete;
 };
 
 enum class RoundMaximizedAndSnapped {
@@ -179,12 +230,13 @@ struct {
     float smallRadius;
     float tooltipRadius;
     RoundMaximizedAndSnapped roundMaximizedAndSnapped;
-    std::unordered_set<std::wstring> excludedPrograms;
+    std::vector<std::wstring> excludedPrograms;
 } g_settings;
 
 // Guards `g_settings.excludedPrograms`, which DWM reads while the settings are
 // being reloaded.
-std::shared_mutex g_excludedProgramsMutex;
+SRWLOCK g_excludedProgramsLock = SRWLOCK_INIT;
+std::atomic<bool> g_hasExcludedPrograms{false};
 
 using GetWindowData_t = void*(WINAPI*)(void* pThis);
 GetWindowData_t GetWindowData_Original;
@@ -445,9 +497,9 @@ std::wstring GetWindowAppId(HWND hWnd) {
         return result;
     }
 
-    IPropertyStore* propertyStore;
-    HRESULT hr =
-        pSHGetPropertyStoreForWindow(hWnd, IID_PPV_ARGS(&propertyStore));
+    ComPtr<IPropertyStore> propertyStore;
+    HRESULT hr = pSHGetPropertyStoreForWindow(
+        hWnd, __uuidof(IPropertyStore), propertyStore.PutVoid());
     if (FAILED(hr)) {
         Wh_Log(L"SHGetPropertyStoreForWindow failed for hwnd=%p: %08X", hWnd,
                hr);
@@ -466,7 +518,6 @@ std::wstring GetWindowAppId(HWND hWnd) {
         Wh_Log(L"GetValue failed for hwnd=%p: %08X", hWnd, hr);
     }
 
-    propertyStore->Release();
     return result;
 }
 
@@ -474,6 +525,15 @@ void MakeUpper(std::wstring* str) {
     LCMapStringEx(LOCALE_NAME_USER_DEFAULT, LCMAP_UPPERCASE, str->data(),
                   static_cast<int>(str->length()), str->data(),
                   static_cast<int>(str->length()), nullptr, nullptr, 0);
+}
+
+bool ContainsExcluded(std::wstring_view target) {
+    if (target.empty()) {
+        return false;
+    }
+    auto it = std::lower_bound(g_settings.excludedPrograms.begin(),
+                               g_settings.excludedPrograms.end(), target);
+    return it != g_settings.excludedPrograms.end() && *it == target;
 }
 
 bool IsWindowExcluded(HWND hWnd) {
@@ -493,7 +553,7 @@ bool IsWindowExcluded(HWND hWnd) {
     }
 
     if (!processPathUpper.empty()) {
-        if (g_settings.excludedPrograms.contains(processPathUpper)) {
+        if (ContainsExcluded(processPathUpper)) {
             Wh_Log(L"hwnd=%p excluded by path: %s", hWnd,
                    processPathUpper.c_str());
             return true;
@@ -501,12 +561,12 @@ bool IsWindowExcluded(HWND hWnd) {
 
         size_t fileNamePos = processPathUpper.rfind(L'\\');
         if (fileNamePos != std::wstring::npos) {
-            std::wstring fileNameUpper =
-                processPathUpper.substr(fileNamePos + 1);
-            if (!fileNameUpper.empty() &&
-                g_settings.excludedPrograms.contains(fileNameUpper)) {
-                Wh_Log(L"hwnd=%p excluded by file name: %s", hWnd,
-                       fileNameUpper.c_str());
+            std::wstring_view fileNameUpper =
+                std::wstring_view(processPathUpper).substr(fileNamePos + 1);
+            if (ContainsExcluded(fileNameUpper)) {
+                Wh_Log(L"hwnd=%p excluded by file name: %.*s", hWnd,
+                       static_cast<int>(fileNameUpper.size()),
+                       fileNameUpper.data());
                 return true;
             }
         }
@@ -514,8 +574,7 @@ bool IsWindowExcluded(HWND hWnd) {
 
     std::wstring appIdUpper = GetWindowAppId(hWnd);
     MakeUpper(&appIdUpper);
-    if (!appIdUpper.empty() &&
-        g_settings.excludedPrograms.contains(appIdUpper)) {
+    if (ContainsExcluded(appIdUpper)) {
         Wh_Log(L"hwnd=%p excluded by app id: %s", hWnd, appIdUpper.c_str());
         return true;
     }
@@ -548,9 +607,13 @@ bool IsWindowExcludedCached(HWND hWnd) {
 // Windows whose HWND can't be recovered are never excluded, same as the other
 // HWND-based checks.
 bool IsTopLevelWindowExcluded(void* pThis) {
+    if (!g_hasExcludedPrograms.load(std::memory_order_relaxed)) {
+        return false;
+    }
+
     // Held until the verdict is cached, so that one based on the previous
     // exclusions can't be stored after they're replaced and the cache cleared.
-    std::shared_lock lock(g_excludedProgramsMutex);
+    SrwSharedLock lock(g_excludedProgramsLock);
 
     if (g_settings.excludedPrograms.empty()) {
         return false;
@@ -646,27 +709,51 @@ CornerRadiusDeltas CornerRadiusDeltasForDpi(int dpi) {
 // Deltas for the content clip of each CWindowBorder, keyed by the border. The
 // clip is rebuilt on every resize from just the border's stored radius and
 // DPI, so the deltas are kept from when its parameters were set.
-std::mutex g_borderCornerRadiusDeltasMutex;
-std::unordered_map<void*, CornerRadiusDeltas> g_borderCornerRadiusDeltas;
+SRWLOCK g_borderCornerRadiusDeltasLock = SRWLOCK_INIT;
+std::atomic<bool> g_hasBorderDeltas{false};
+std::vector<std::pair<void*, CornerRadiusDeltas>> g_borderCornerRadiusDeltas;
 
 void SetBorderCornerRadiusDeltas(void* border,
                                  const CornerRadiusDeltas* deltas) {
-    std::lock_guard lock(g_borderCornerRadiusDeltasMutex);
+    if (!deltas && !g_hasBorderDeltas.load(std::memory_order_relaxed)) {
+        return;
+    }
+
+    SrwExclusiveLock lock(g_borderCornerRadiusDeltasLock);
+    for (size_t i = 0; i < g_borderCornerRadiusDeltas.size(); i++) {
+        if (g_borderCornerRadiusDeltas[i].first == border) {
+            if (deltas) {
+                g_borderCornerRadiusDeltas[i].second = *deltas;
+            } else {
+                g_borderCornerRadiusDeltas[i] =
+                    g_borderCornerRadiusDeltas.back();
+                g_borderCornerRadiusDeltas.pop_back();
+                g_hasBorderDeltas.store(!g_borderCornerRadiusDeltas.empty(),
+                                        std::memory_order_relaxed);
+            }
+            return;
+        }
+    }
+
     if (deltas) {
-        g_borderCornerRadiusDeltas[border] = *deltas;
-    } else {
-        g_borderCornerRadiusDeltas.erase(border);
+        g_borderCornerRadiusDeltas.emplace_back(border, *deltas);
+        g_hasBorderDeltas.store(true, std::memory_order_relaxed);
     }
 }
 
 bool GetBorderCornerRadiusDeltas(void* border, CornerRadiusDeltas* deltas) {
-    std::lock_guard lock(g_borderCornerRadiusDeltasMutex);
-    auto it = g_borderCornerRadiusDeltas.find(border);
-    if (it == g_borderCornerRadiusDeltas.end()) {
+    if (!g_hasBorderDeltas.load(std::memory_order_relaxed)) {
         return false;
     }
-    *deltas = it->second;
-    return true;
+
+    SrwSharedLock lock(g_borderCornerRadiusDeltasLock);
+    for (const auto& entry : g_borderCornerRadiusDeltas) {
+        if (entry.first == border) {
+            *deltas = entry.second;
+            return true;
+        }
+    }
+    return false;
 }
 
 using CWindowBorder_Destructor_t = void(WINAPI*)(void* pThis);
@@ -749,14 +836,14 @@ HRESULT CreateAdjustedRoundedRectangleGeometry(ID2D1Factory* factory,
         radii[i] = std::min(AdjustedCornerRadius(radius, i), maxRadius);
     }
 
-    winrt::com_ptr<ID2D1PathGeometry> path;
-    HRESULT hr = factory->CreatePathGeometry(path.put());
+    ComPtr<ID2D1PathGeometry> path;
+    HRESULT hr = factory->CreatePathGeometry(path.Put());
     if (FAILED(hr)) {
         return hr;
     }
 
-    winrt::com_ptr<ID2D1GeometrySink> sink;
-    hr = path->Open(sink.put());
+    ComPtr<ID2D1GeometrySink> sink;
+    hr = path->Open(sink.Put());
     if (FAILED(hr)) {
         return hr;
     }
@@ -787,7 +874,7 @@ HRESULT CreateAdjustedRoundedRectangleGeometry(ID2D1Factory* factory,
         return hr;
     }
 
-    *geometry = path.detach();
+    *geometry = path.Detach();
     return S_OK;
 }
 
@@ -801,13 +888,13 @@ void FillRoundedRectangleWithDeltas(FillRoundedRectangle_t original,
                                     ID2D1Brush* brush) {
     if (g_cornerRadiusDeltas) {
         Wh_Log(L"> %f", rect->radiusX);
-        winrt::com_ptr<ID2D1Factory> factory;
-        pThis->GetFactory(factory.put());
-        winrt::com_ptr<ID2D1PathGeometry> geometry;
+        ComPtr<ID2D1Factory> factory;
+        pThis->GetFactory(factory.Put());
+        ComPtr<ID2D1PathGeometry> geometry;
         HRESULT hr = CreateAdjustedRoundedRectangleGeometry(
-            factory.get(), rect->rect, rect->radiusX, geometry.put());
+            factory.Get(), rect->rect, rect->radiusX, geometry.Put());
         if (SUCCEEDED(hr)) {
-            pThis->FillGeometry(geometry.get(), brush);
+            pThis->FillGeometry(geometry.Get(), brush);
             return;
         }
         Wh_Log(L"Failed: %08X", hr);
@@ -847,14 +934,14 @@ CreateRoundedRectangleGeometry_Hook(ID2D1Factory* pThis,
                                     ID2D1RoundedRectangleGeometry** geometry) {
     if (g_cornerRadiusDeltas) {
         Wh_Log(L"> %f", rect->radiusX);
-        winrt::com_ptr<ID2D1PathGeometry> path;
+        ComPtr<ID2D1PathGeometry> path;
         HRESULT hr = CreateAdjustedRoundedRectangleGeometry(
-            pThis, rect->rect, rect->radiusX, path.put());
+            pThis, rect->rect, rect->radiusX, path.Put());
         if (SUCCEEDED(hr)) {
             // The border code only combines the result with another geometry
             // and releases it, which any ID2D1Geometry supports.
             *geometry =
-                reinterpret_cast<ID2D1RoundedRectangleGeometry*>(path.detach());
+                reinterpret_cast<ID2D1RoundedRectangleGeometry*>(path.Detach());
             return S_OK;
         }
         Wh_Log(L"Failed: %08X", hr);
@@ -903,36 +990,43 @@ struct D2DFunctions {
 // null driver is enough to get a device context of the same class as the one
 // DWM draws the border surface with.
 bool ResolveD2DFunctions(D2DFunctions* functions) {
-    winrt::com_ptr<ID2D1Factory1> factory;
+    ComPtr<ID2D1Factory1> factory;
     HRESULT hr =
         D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,
-                          __uuidof(ID2D1Factory1), nullptr, factory.put_void());
+                          __uuidof(ID2D1Factory1), nullptr, factory.PutVoid());
     if (FAILED(hr)) {
         Wh_Log(L"D2D1CreateFactory failed: %08X", hr);
         return false;
     }
 
-    winrt::com_ptr<ID3D11Device> d3dDevice;
+    ComPtr<ID3D11Device> d3dDevice;
     hr =
         D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_NULL, nullptr,
                           D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
-                          D3D11_SDK_VERSION, d3dDevice.put(), nullptr, nullptr);
+                          D3D11_SDK_VERSION, d3dDevice.Put(), nullptr, nullptr);
     if (FAILED(hr)) {
         Wh_Log(L"D3D11CreateDevice failed: %08X", hr);
         return false;
     }
 
-    winrt::com_ptr<ID2D1Device> d2dDevice;
-    hr = factory->CreateDevice(d3dDevice.try_as<IDXGIDevice>().get(),
-                               d2dDevice.put());
+    ComPtr<IDXGIDevice> dxgiDevice;
+    hr = d3dDevice->QueryInterface(__uuidof(IDXGIDevice),
+                                   dxgiDevice.PutVoid());
+    if (FAILED(hr)) {
+        Wh_Log(L"QueryInterface(IDXGIDevice) failed: %08X", hr);
+        return false;
+    }
+
+    ComPtr<ID2D1Device> d2dDevice;
+    hr = factory->CreateDevice(dxgiDevice.Get(), d2dDevice.Put());
     if (FAILED(hr)) {
         Wh_Log(L"CreateDevice failed: %08X", hr);
         return false;
     }
 
-    winrt::com_ptr<ID2D1DeviceContext> deviceContext;
+    ComPtr<ID2D1DeviceContext> deviceContext;
     hr = d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-                                        deviceContext.put());
+                                        deviceContext.Put());
     if (FAILED(hr)) {
         Wh_Log(L"CreateDeviceContext failed: %08X", hr);
         return false;
@@ -943,13 +1037,13 @@ bool ResolveD2DFunctions(D2DFunctions* functions) {
         D2D1_BITMAP_OPTIONS_TARGET,
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
                           D2D1_ALPHA_MODE_PREMULTIPLIED));
-    winrt::com_ptr<ID2D1Bitmap1> bitmap;
-    winrt::com_ptr<ID2D1BitmapRenderTarget> bitmapTarget;
+    ComPtr<ID2D1Bitmap1> bitmap;
+    ComPtr<ID2D1BitmapRenderTarget> bitmapTarget;
     hr = deviceContext->CreateBitmap(D2D1::SizeU(1, 1), nullptr, 0,
-                                     &bitmapProperties, bitmap.put());
+                                     &bitmapProperties, bitmap.Put());
     if (SUCCEEDED(hr)) {
-        deviceContext->SetTarget(bitmap.get());
-        hr = deviceContext->CreateCompatibleRenderTarget(bitmapTarget.put());
+        deviceContext->SetTarget(bitmap.Get());
+        hr = deviceContext->CreateCompatibleRenderTarget(bitmapTarget.Put());
     }
     if (FAILED(hr)) {
         Wh_Log(L"Bitmap render target creation failed: %08X", hr);
@@ -963,12 +1057,12 @@ bool ResolveD2DFunctions(D2DFunctions* functions) {
     };
 
     functions->createRoundedRectangleGeometry =
-        vtableEntry(factory.get(), kCreateRoundedRectangleGeometrySlot);
+        vtableEntry(factory.Get(), kCreateRoundedRectangleGeometrySlot);
     functions->fillRoundedRectangle =
-        vtableEntry(deviceContext.get(), kFillRoundedRectangleSlot);
+        vtableEntry(deviceContext.Get(), kFillRoundedRectangleSlot);
     functions->bitmapTargetFillRoundedRectangle =
         bitmapTarget
-            ? vtableEntry(bitmapTarget.get(), kFillRoundedRectangleSlot)
+            ? vtableEntry(bitmapTarget.Get(), kFillRoundedRectangleSlot)
             : nullptr;
     return true;
 }
@@ -1426,7 +1520,7 @@ void LoadSettings() {
     }
     Wh_FreeStringSetting(roundMaximizedAndSnapped);
 
-    std::unordered_set<std::wstring> excludedPrograms;
+    std::vector<std::wstring> excludedPrograms;
 
     for (int i = 0;; i++) {
         PCWSTR program = Wh_GetStringSetting(L"excludedPrograms[%d]", i);
@@ -1438,7 +1532,7 @@ void LoadSettings() {
 
             Wh_Log(L"Excluded program: [%s]", programUpper.c_str());
 
-            excludedPrograms.insert(std::move(programUpper));
+            excludedPrograms.push_back(std::move(programUpper));
         }
 
         Wh_FreeStringSetting(program);
@@ -1448,8 +1542,15 @@ void LoadSettings() {
         }
     }
 
-    std::unique_lock lock(g_excludedProgramsMutex);
+    std::sort(excludedPrograms.begin(), excludedPrograms.end());
+    excludedPrograms.erase(
+        std::unique(excludedPrograms.begin(), excludedPrograms.end()),
+        excludedPrograms.end());
+
+    SrwExclusiveLock lock(g_excludedProgramsLock);
     g_settings.excludedPrograms = std::move(excludedPrograms);
+    g_hasExcludedPrograms.store(!g_settings.excludedPrograms.empty(),
+                                std::memory_order_relaxed);
 }
 
 // Returns true if at least two Dwminit warnings (Level=3) were logged in the
