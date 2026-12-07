@@ -114,12 +114,15 @@ devices twice.
   Controller, GameSir Cyclone Pro), Google Fast Pair earbud details, the
   HeadsetControl integration, BatteryHub's optional auto-detection of shared
   protocol families, and drivers that query many products of a shared vendor ID
-  or haven't been reviewed for the mod yet (e.g. Keychron mice, Jabra, 8BitDo,
-  NuPhy, Royal Kludge, most VGN devices).
+  or haven't been reviewed for the mod yet (e.g. other Keychron mice, Jabra,
+  8BitDo, NuPhy, Royal Kludge, most VGN devices).
 - Some headsets that BatteryHub reads through HeadsetControl are read by the
   mod itself: Logitech G PRO X 3 LIGHTSPEED and G930, Lenovo Wireless VoIP
   Headset, FIFINE HT6, and SteelSeries Arctis 7P, Arctis 9 (later revision)
   and Arctis Nova 7P V2.
+- Keychron mice on the Link-KM receiver (3434:D026), such as the M5, are read
+  by the mod itself and shown as "Keychron mouse". BatteryHub reads that
+  receiver only for the Nape Pro trackball.
 - Some devices are asked less often: the Razer BlackShark V3 / V3 X rate limit
   (one query per 5 minutes) also counts failed queries, and the ATK Z87
   receiver is asked every 10 minutes, also after a failed query.
@@ -259,6 +262,8 @@ The dedicated host follows the official Windhawk "Mods as tools" example.
 //  * Headsets that upstream reads only through HeadsetControl are read with its protocols: Logitech G PRO X 3
 //    LIGHTSPEED (in logitech_centurion) and G930, Lenovo Wireless VoIP Headset, FIFINE HT6, and the
 //    SteelSeries Arctis 7P (12D5), Arctis 9 (12C4) and Arctis Nova 7P V2 (2298).
+//  * Keychron mice on the Link-KM receiver 3434:D026 are read with the B3 06 request that upstream sends on the
+//    Type-C Link-KM (D029); upstream reads D026 only for the Nape Pro.
 //  * logitech_g435_0adf only runs when enabled in the settings. It sets the dongle's remote mode back after a
 //    read, reads a headset that answered at most every 10 minutes and only while its audio is in use, uses
 //    minchiki/g435-hub's voltage curve and infers charging like logitech_g435_0acb.
@@ -507,6 +512,7 @@ void PollPulsar(PollContext& ctx);            // Pulsar X2 V3 and other Sonix-ba
 void PollAtkBitmouse(PollContext& ctx);       // ATK / VXE NearLink and 8K Nano dongles
 void PollHub5565Headsets(PollContext& ctx);   // MCHOSE X9 / V9 Turbo+, ATK N9 V2, VXE V1, Havit H2039BG headsets
 void PollKysona(PollContext& ctx);            // also Pulsar, ATK / VXE, Hitscan Hyperlight, HECATE, HATOR
+void PollKeychron(PollContext& ctx);          // Keychron mice on the Link-KM receiver (3434:D026)
 void PollCherry(PollContext& ctx);            // CHERRY MX 3.0S Wireless, CHERRY XTRFY
 void PollCrociris(PollContext& ctx);          // CROCIRIS X7 series mice (36F9:AA20)
 void PollArbiter(PollContext& ctx);           // Arbiter Studio Akitsu (373E, before LAMZU)
@@ -6951,6 +6957,46 @@ void PollJbl(PollContext& ctx) {
 }
 
 void PollJbl(PollContext& ctx) { wb_driver_jbl::PollJbl(ctx); }
+namespace wb_driver_keychron {
+// Keychron mice on the Link-KM 2.4 GHz receiver (3434:D026), e.g. the M5, with the request upstream's keychron
+// driver sends on the Type-C Link-KM (3434:D029). Keychron Launcher's "8k" protocol on the vendor collection
+// FFC1:0001, numbered 64-byte reports:
+//   request  B3 06 00 ...      the mouse's base info (read only)
+//   reply    B4 06 ... [20]    bits 0..6 = level %, bit 7 = charging
+// Checked on an M5 (1K) in windhawk-mods#8421, and matches the D026 exchange documented by HaloBattery
+// (providers/keychron.py) and recorded by ImperaLuna/Nova. While the mouse sleeps or uses its cable or
+// Bluetooth, the receiver answers B6 E4 instead. The reply doesn't name the model; the receiver's slot
+// request (B5 03), which upstream uses for that, isn't checked on D026.
+void PollKeychron(PollContext& ctx) {
+    constexpr USHORT kVid = 0x3434, kLinkKm = 0xD026;
+    if (ctx.IsClaimed(kVid, kLinkKm)) return;
+    auto colls = ctx.Find(kVid, kLinkKm, [](const HidColl& c) {
+        return c.page() == 0xFFC1 && c.usage() == 0x0001 && c.inLen() == 64 && c.outLen() == 64;
+    });
+    if (colls.empty()) return;
+    ctx.Claim(kVid, kLinkKm);
+    HidDev d;
+    if (!d.Open(*colls[0])) return;
+    DeviceStatus s;
+    s.key = L"keychron:" + Hex4(kLinkKm);
+    s.name = L"Keychron mouse";
+    s.kind = DeviceKind::Mouse;
+    s.via = L"2.4 GHz receiver";
+    s.graceSec = 1800;
+    bool answered = AskHid(d, { 0xB3, 0x06 }, 600, [&](const std::vector<BYTE>& r) {
+        if (r.size() < 21 || r[0] != 0xB4 || r[1] != 0x06) return false;
+        int level = r[20] & 0x7F;
+        if (level < 1 || level > 100) return false;
+        s.percent = level;
+        s.charging = (r[20] & 0x80) != 0;
+        return true;
+    });
+    if (answered) ctx.out.push_back(s);
+}
+
+}
+
+void PollKeychron(PollContext& ctx) { wb_driver_keychron::PollKeychron(ctx); }
 namespace wb_driver_kysona {
 // Kysona, Pulsar and ATK / VXE wireless mice (VID 3554, ATK dongles 373B), G-Wolves models on this protocol
 // (VID 33E4, e.g. Fenrir Asym) and the original Hitscan
@@ -14333,6 +14379,8 @@ std::vector<DeviceStatus> PollAllDevices(HANDLE stopEvent) {
     PollHub5565Headsets(ctx);
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollKysona(ctx);
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
+    PollKeychron(ctx);
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollCherry(ctx);
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
