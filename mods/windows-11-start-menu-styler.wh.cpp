@@ -11169,6 +11169,7 @@ using namespace std::string_view_literals;
 #include <winrt/Windows.UI.Core.h>
 #include <winrt/Windows.UI.Text.h>
 #include <winrt/Windows.UI.ViewManagement.h>
+#include <winrt/Windows.UI.Xaml.Automation.Peers.h>
 #include <winrt/Windows.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Data.h>
@@ -19417,6 +19418,7 @@ constexpr WCHAR kSeparatePinnedContentName[] = L"SideBySidePinnedContent";
 // Wh_ModSettingsChanged path uses this to undo the tree mutation when the
 // user disables the setting at runtime.
 struct SeparatePinnedScrollEntry {
+    winrt::weak_ref<FrameworkElement> allAppsGrid;
     winrt::weak_ref<Controls::Border> border;
     winrt::weak_ref<Controls::Grid> sourceTopLevelHeader;
     // The index each moved element had among the TopLevelHeader children,
@@ -20308,7 +20310,8 @@ void HandleSeparatePinnedScroll(FrameworkElement element) {
                                   });
                     auto wrapper = border.Child().as<Controls::Grid>();
                     g_separatePinnedScrollEntries->push_back(
-                        {winrt::make_weak(border),
+                        {winrt::make_weak(allAppsGrid),
+                         winrt::make_weak(border),
                          winrt::make_weak(topLevelHeader),
                          GetSeparatePinnedScrollTargetIndexes(topLevelHeader),
                          Input::FocusManager::GettingFocus(
@@ -20330,6 +20333,9 @@ void HandleSeparatePinnedScroll(FrameworkElement element) {
                                                                     args);
                                  }
                              })});
+                    void EnsureSeparatePinnedAutomationHook(
+                        FrameworkElement const& allAppsGrid);
+                    EnsureSeparatePinnedAutomationHook(allAppsGrid);
                 }
 
                 MoveElementToPinnedContent(element, contentGrid);
@@ -20340,6 +20346,154 @@ void HandleSeparatePinnedScroll(FrameworkElement element) {
         });
 
     TrackSeparatePinnedScrollAction(std::move(action));
+}
+
+using GetChildrenCore_t = int32_t(WINAPI*)(void* pThis, void** result);
+GetChildrenCore_t GridViewAutomationPeer_GetChildrenCore_Original;
+std::atomic<bool> g_separatePinnedAutomationHookInstalled = false;
+
+void CollectSeparatePinnedChildPeers(
+    DependencyObject const& root,
+    std::vector<Automation::Peers::AutomationPeer>& out) {
+    int count = Media::VisualTreeHelper::GetChildrenCount(root);
+    for (int i = 0; i < count; i++) {
+        auto child = Media::VisualTreeHelper::GetChild(root, i);
+        auto uiElement = child.try_as<UIElement>();
+        if (!uiElement || uiElement.Visibility() != Visibility::Visible) {
+            continue;
+        }
+        if (auto peer =
+                Automation::Peers::FrameworkElementAutomationPeer::
+                    CreatePeerForElement(uiElement)) {
+            out.push_back(std::move(peer));
+        } else {
+            CollectSeparatePinnedChildPeers(child, out);
+        }
+    }
+}
+
+// GridViewAutomationPeer only exposes its header, items, and footer, so
+// reparenting the pinned controls into SideBySidePinnedScrollViewer hides them
+// from UI Automation (ElementFromPoint, Narrator, screen readers). Hooking
+// IAutomationPeerOverrides::GetChildrenCore (vtable slot 12) for the
+// restructured AllAppsGrid prepends the visible child peers from
+// SideBySidePinnedContent.
+int32_t WINAPI GridViewAutomationPeer_GetChildrenCore_Hook(void* pThis,
+                                                           void** result) {
+    int32_t hr =
+        GridViewAutomationPeer_GetChildrenCore_Original(pThis, result);
+    if (FAILED(hr) || !result) {
+        return hr;
+    }
+    if (!g_separatePinnedScrollEntries ||
+        g_separatePinnedScrollEntries->empty()) {
+        return hr;
+    }
+    try {
+        wf::IInspectable insp{nullptr};
+        winrt::copy_from_abi(insp, pThis);
+        auto fePeer =
+            insp.try_as<Automation::Peers::FrameworkElementAutomationPeer>();
+        auto owner = fePeer ? fePeer.Owner() : nullptr;
+        if (!owner) {
+            return hr;
+        }
+
+        Controls::Grid wrapper{nullptr};
+        for (auto const& entry : *g_separatePinnedScrollEntries) {
+            if (entry.allAppsGrid.get() == owner) {
+                if (auto border = entry.border.get()) {
+                    wrapper = border.Child().try_as<Controls::Grid>();
+                }
+                break;
+            }
+        }
+        if (!wrapper || wrapper.Name() != kSeparatePinnedWrapperName) {
+            return hr;
+        }
+
+        auto [pinnedScroll, appsScroll] =
+            GetSeparatePinnedScrollViewers(wrapper);
+        if (!pinnedScroll) {
+            return hr;
+        }
+
+        auto pinnedScrollViewer = pinnedScroll.try_as<Controls::ScrollViewer>();
+        if (!pinnedScrollViewer ||
+            pinnedScrollViewer.Visibility() != Visibility::Visible) {
+            return hr;
+        }
+        auto contentGrid = pinnedScrollViewer.Content().try_as<Controls::Grid>();
+        if (!contentGrid || contentGrid.Visibility() != Visibility::Visible) {
+            return hr;
+        }
+
+        std::vector<Automation::Peers::AutomationPeer> toPrepend;
+        CollectSeparatePinnedChildPeers(contentGrid, toPrepend);
+        if (toPrepend.empty()) {
+            return hr;
+        }
+
+        winrt::Windows::Foundation::Collections::IVector<
+            Automation::Peers::AutomationPeer>
+            children{nullptr};
+        if (*result) {
+            winrt::copy_from_abi(children, *result);
+        } else {
+            auto newVec = winrt::single_threaded_vector<
+                Automation::Peers::AutomationPeer>();
+            children = newVec;
+            *result = winrt::detach_abi(newVec);
+        }
+
+        uint32_t insertAt = 0;
+        for (auto const& peer : toPrepend) {
+            uint32_t existingIdx = 0;
+            if (!children.IndexOf(peer, existingIdx)) {
+                children.InsertAt(insertAt++, peer);
+            }
+        }
+    } catch (winrt::hresult_error const& ex) {
+        Wh_Log(L"SeparatePinnedScroll UIA error %08X: %s", ex.code(),
+               ex.message().c_str());
+    }
+    return hr;
+}
+
+void EnsureSeparatePinnedAutomationHook(FrameworkElement const& allAppsGrid) {
+    bool expected = false;
+    if (!g_separatePinnedAutomationHookInstalled.compare_exchange_strong(
+            expected, true)) {
+        return;
+    }
+    try {
+        auto peer =
+            Automation::Peers::FrameworkElementAutomationPeer::
+                CreatePeerForElement(allAppsGrid);
+        auto overrides =
+            peer ? peer.try_as<Automation::Peers::IAutomationPeerOverrides>()
+                 : nullptr;
+        if (!overrides) {
+            g_separatePinnedAutomationHookInstalled = false;
+            return;
+        }
+        void** vtable = *reinterpret_cast<void***>(winrt::get_abi(overrides));
+        void* pGetChildrenCore = vtable[12];
+        if (!Wh_SetFunctionHook(
+                pGetChildrenCore,
+                (void*)GridViewAutomationPeer_GetChildrenCore_Hook,
+                (void**)&GridViewAutomationPeer_GetChildrenCore_Original) ||
+            !Wh_ApplyHookOperations()) {
+            g_separatePinnedAutomationHookInstalled = false;
+            Wh_Log(L"Failed to hook GridViewAutomationPeer::GetChildrenCore");
+        } else {
+            Wh_Log(L"Hooked GridViewAutomationPeer::GetChildrenCore for separate pinned scroll");
+        }
+    } catch (winrt::hresult_error const& ex) {
+        g_separatePinnedAutomationHookInstalled = false;
+        Wh_Log(L"SeparatePinnedScroll UIA hook error %08X: %s", ex.code(),
+               ex.message().c_str());
+    }
 }
 
 // The elements whose styles wait for their first measure, see
