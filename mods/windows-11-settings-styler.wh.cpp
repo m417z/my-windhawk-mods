@@ -5327,7 +5327,10 @@ XamlBlurBrush::XamlBlurBrush(UIElement element,
                              std::optional<float> noiseDensity,
                              std::optional<winrt::Windows::UI::Color> fallbackColor,
                              winrt::hstring fallbackThemeResourceKey) :
-    m_compositor(wuxh::ElementCompositionPreview::GetElementVisual(element)
+    // A temporary element provides the compositor: a hand-off visual on
+    // `element` stops a MenuFlyoutPresenter from receiving pointer input.
+    m_compositor(wuxh::ElementCompositionPreview::GetElementVisual(
+                     Controls::Canvas())
                      .Compositor()),
     m_hostBackdrop(hostBackdrop),
     m_blurAmount(blurAmount),
