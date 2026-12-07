@@ -9,7 +9,6 @@
 // @homepage        https://m417z.com/
 // @include         dwm.exe
 // @architecture    x86-64
-// @compilerOptions -lole32 -lwevtapi -ld2d1 -ld3d11
 // ==/WindhawkMod==
 
 // Source code is published under The GNU General Public License v3.0.
@@ -205,6 +204,18 @@ struct SrwExclusiveLock {
     SrwExclusiveLock(const SrwExclusiveLock&) = delete;
     SrwExclusiveLock& operator=(const SrwExclusiveLock&) = delete;
 };
+
+template <typename Fn>
+Fn ResolveSystemProc(PCWSTR dllName, PCSTR procName) {
+    HMODULE mod = GetModuleHandleW(dllName);
+    if (!mod) {
+        mod = LoadLibraryExW(dllName, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+    if (!mod) {
+        return nullptr;
+    }
+    return reinterpret_cast<Fn>(GetProcAddress(mod, procName));
+}
 
 enum class RoundMaximizedAndSnapped {
     none,
@@ -410,12 +421,9 @@ std::wstring GetProcessImageNtPath(DWORD processId) {
     using NtQuerySystemInformation_t =
         LONG(NTAPI*)(ULONG systemInformationClass, PVOID systemInformation,
                      ULONG systemInformationLength, PULONG returnLength);
-    static NtQuerySystemInformation_t pNtQuerySystemInformation = []() {
-        HMODULE ntdll = GetModuleHandle(L"ntdll.dll");
-        return ntdll ? (NtQuerySystemInformation_t)GetProcAddress(
-                           ntdll, "NtQuerySystemInformation")
-                     : nullptr;
-    }();
+    static auto pNtQuerySystemInformation =
+        ResolveSystemProc<NtQuerySystemInformation_t>(
+            L"ntdll.dll", "NtQuerySystemInformation");
     if (!pNtQuerySystemInformation) {
         return std::wstring{};
     }
@@ -482,13 +490,9 @@ std::wstring NtPathToDosPath(const std::wstring& ntPath) {
 std::wstring GetWindowAppId(HWND hWnd) {
     using SHGetPropertyStoreForWindow_t =
         HRESULT(WINAPI*)(HWND hwnd, REFIID riid, void** ppv);
-    static SHGetPropertyStoreForWindow_t pSHGetPropertyStoreForWindow = []() {
-        HMODULE shell32 = LoadLibraryEx(L"shell32.dll", nullptr,
-                                        LOAD_LIBRARY_SEARCH_SYSTEM32);
-        return shell32 ? (SHGetPropertyStoreForWindow_t)GetProcAddress(
-                             shell32, "SHGetPropertyStoreForWindow")
-                       : nullptr;
-    }();
+    static auto pSHGetPropertyStoreForWindow =
+        ResolveSystemProc<SHGetPropertyStoreForWindow_t>(
+            L"shell32.dll", "SHGetPropertyStoreForWindow");
 
     std::wstring result;
 
@@ -513,7 +517,13 @@ std::wstring GetWindowAppId(HWND hWnd) {
         if (pv.vt == VT_LPWSTR && pv.pwszVal) {
             result = pv.pwszVal;
         }
-        PropVariantClear(&pv);
+        using PropVariantClear_t = HRESULT(WINAPI*)(PROPVARIANT* pvar);
+        static auto pPropVariantClear =
+            ResolveSystemProc<PropVariantClear_t>(L"ole32.dll",
+                                                  "PropVariantClear");
+        if (pPropVariantClear) {
+            pPropVariantClear(&pv);
+        }
     } else {
         Wh_Log(L"GetValue failed for hwnd=%p: %08X", hWnd, hr);
     }
@@ -990,20 +1000,44 @@ struct D2DFunctions {
 // null driver is enough to get a device context of the same class as the one
 // DWM draws the border surface with.
 bool ResolveD2DFunctions(D2DFunctions* functions) {
+    using D2D1CreateFactory_t =
+        HRESULT(WINAPI*)(D2D1_FACTORY_TYPE factoryType, REFIID riid,
+                         CONST D2D1_FACTORY_OPTIONS* pFactoryOptions,
+                         void** ppIFactory);
+    static auto pD2D1CreateFactory =
+        ResolveSystemProc<D2D1CreateFactory_t>(L"d2d1.dll", "D2D1CreateFactory");
+    if (!pD2D1CreateFactory) {
+        Wh_Log(L"Failed to resolve D2D1CreateFactory");
+        return false;
+    }
+
     ComPtr<ID2D1Factory1> factory;
-    HRESULT hr =
-        D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,
-                          __uuidof(ID2D1Factory1), nullptr, factory.PutVoid());
+    HRESULT hr = pD2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                                    __uuidof(ID2D1Factory1), nullptr,
+                                    factory.PutVoid());
     if (FAILED(hr)) {
         Wh_Log(L"D2D1CreateFactory failed: %08X", hr);
         return false;
     }
 
+    using D3D11CreateDevice_t = HRESULT(WINAPI*)(
+        IDXGIAdapter* pAdapter, D3D_DRIVER_TYPE DriverType, HMODULE Software,
+        UINT Flags, CONST D3D_FEATURE_LEVEL* pFeatureLevels, UINT FeatureLevels,
+        UINT SDKVersion, ID3D11Device** ppDevice,
+        D3D_FEATURE_LEVEL* pFeatureLevel, ID3D11DeviceContext** ppImmediateContext);
+    static auto pD3D11CreateDevice =
+        ResolveSystemProc<D3D11CreateDevice_t>(L"d3d11.dll",
+                                               "D3D11CreateDevice");
+    if (!pD3D11CreateDevice) {
+        Wh_Log(L"Failed to resolve D3D11CreateDevice");
+        return false;
+    }
+
     ComPtr<ID3D11Device> d3dDevice;
-    hr =
-        D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_NULL, nullptr,
-                          D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
-                          D3D11_SDK_VERSION, d3dDevice.Put(), nullptr, nullptr);
+    hr = pD3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_NULL, nullptr,
+                            D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
+                            D3D11_SDK_VERSION, d3dDevice.Put(), nullptr,
+                            nullptr);
     if (FAILED(hr)) {
         Wh_Log(L"D3D11CreateDevice failed: %08X", hr);
         return false;
@@ -1558,14 +1592,32 @@ void LoadSettings() {
 // it crashes and is restarted by the session manager, so repeated warnings are
 // a strong signal that something in the desktop pipeline is unstable.
 bool HasMultipleDwminitWarningsInLastMinute() {
+    using EvtQuery_t = EVT_HANDLE(WINAPI*)(EVT_HANDLE Session, LPCWSTR Path,
+                                           LPCWSTR Query, DWORD Flags);
+    using EvtNext_t = BOOL(WINAPI*)(EVT_HANDLE ResultSet, DWORD EventsSize,
+                                    EVT_HANDLE* Events, DWORD Timeout,
+                                    DWORD Flags, PDWORD Returned);
+    using EvtClose_t = BOOL(WINAPI*)(EVT_HANDLE Object);
+
+    static auto pEvtQuery =
+        ResolveSystemProc<EvtQuery_t>(L"wevtapi.dll", "EvtQuery");
+    static auto pEvtNext =
+        ResolveSystemProc<EvtNext_t>(L"wevtapi.dll", "EvtNext");
+    static auto pEvtClose =
+        ResolveSystemProc<EvtClose_t>(L"wevtapi.dll", "EvtClose");
+    if (!pEvtQuery || !pEvtNext || !pEvtClose) {
+        Wh_Log(L"Failed to resolve wevtapi functions");
+        return false;
+    }
+
     const WCHAR* queryPath = L"Application";
     const WCHAR* query =
         L"*[System[Provider[@Name='Dwminit'] and (Level=3) and "
         L"TimeCreated[timediff(@SystemTime) <= 60000]]]";
 
-    EVT_HANDLE queryHandle = EvtQuery(nullptr,    // Local machine
-                                      queryPath,  // Application log
-                                      query, EvtQueryChannelPath);
+    EVT_HANDLE queryHandle = pEvtQuery(nullptr,    // Local machine
+                                       queryPath,  // Application log
+                                       query, EvtQueryChannelPath);
     if (!queryHandle) {
         Wh_Log(L"EvtQuery failed with error: %u", GetLastError());
         return false;
@@ -1574,16 +1626,16 @@ bool HasMultipleDwminitWarningsInLastMinute() {
     EVT_HANDLE events[2] = {};
     DWORD returned = 0;
     constexpr DWORD kTimeout = 1000;
-    BOOL ok =
-        EvtNext(queryHandle, ARRAYSIZE(events), events, kTimeout, 0, &returned);
+    BOOL ok = pEvtNext(queryHandle, ARRAYSIZE(events), events, kTimeout, 0,
+                       &returned);
     if (!ok && GetLastError() != ERROR_NO_MORE_ITEMS) {
         Wh_Log(L"EvtNext failed with error: %u", GetLastError());
     }
     for (DWORD i = 0; i < returned; i++) {
-        EvtClose(events[i]);
+        pEvtClose(events[i]);
     }
 
-    EvtClose(queryHandle);
+    pEvtClose(queryHandle);
     return ok && returned >= ARRAYSIZE(events);
 }
 
