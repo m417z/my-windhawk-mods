@@ -126,12 +126,9 @@ and make sure that `dwm.exe` is in the list.
 
 #include <windhawk_utils.h>
 
-#include <initguid.h>  // Must appear before propkey.h
-
 #include <d2d1_1.h>
 #include <d3d11.h>
 #include <dwmapi.h>
-#include <propkey.h>
 #include <propsys.h>
 #include <winevt.h>
 #include <winrt/base.h>
@@ -142,12 +139,21 @@ and make sure that `dwm.exe` is in the list.
 #include <cmath>
 #include <limits>
 #include <mutex>
-#include <regex>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+
+// PKEY_AppUserModel_ID from propkey.h, inlined to avoid <initguid.h> emitting
+// every shell property key GUID into .rdata.
+constexpr PROPERTYKEY kPkeyAppUserModelId = {
+    {0x9f4c2855,
+     0x9f79,
+     0x4b39,
+     {0xa8, 0xd0, 0xe1, 0xd4, 0x2d, 0xe1, 0xd5, 0xf3}},
+    5,
+};
 
 enum class RoundMaximizedAndSnapped {
     none,
@@ -197,14 +203,49 @@ void* IsGhostWindow_Func;
 // disabled and tooltip-specific behavior gracefully degrades.
 size_t g_windowDataHwndOffset = SIZE_MAX;
 
-// Scans the first `limit` instructions of `func` for a match against `regex`
-// and returns the value of the first capture group parsed as hex. Mirrors the
-// helper used by taskbar-button-scroll / taskbar-icon-size.
-size_t OffsetFromAssemblyRegex(void* func,
-                               size_t defValue,
-                               std::regex regex,
-                               int limit = 30) {
-    BYTE* p = (BYTE*)func;
+#if defined(_M_ARM64)
+bool IsAsmSpace(unsigned char c) {
+    return c == ' ' || c == '\t';
+}
+#endif
+
+bool IsAsmIdentChar(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+
+int HexDigitValue(unsigned char c) {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
+bool StartsWithInsensitive(std::string_view s, std::string_view prefix) {
+    if (s.size() < prefix.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < prefix.size(); i++) {
+        unsigned char a = static_cast<unsigned char>(s[i]);
+        unsigned char b = static_cast<unsigned char>(prefix[i]);
+        if ((a >= 'A' && a <= 'Z' ? a + 32 : a) !=
+            (b >= 'A' && b <= 'Z' ? b + 32 : b)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Recover HWND member offset from the first `mov <reg>, [rcx+0x...]` (or ARM64
+// `ldr <reg>, [x0, #0x...]`) instruction in CWindowData::IsGhostWindow.
+size_t FindHwndOffsetFromIsGhostWindow(void* func, int limit = 10) {
+    BYTE* p = static_cast<BYTE*>(func);
     for (int i = 0; i < limit; i++) {
         WH_DISASM_RESULT result;
         if (!Wh_Disasm(p, &result)) {
@@ -218,15 +259,64 @@ size_t OffsetFromAssemblyRegex(void* func,
             break;
         }
 
-        std::match_results<std::string_view::const_iterator> match;
-        if (std::regex_match(s.begin(), s.end(), match, regex)) {
-            // Wh_Log(L"%S", result.text);
-            return std::stoull(match[1], nullptr, 16);
+#if defined(_M_X64)
+        constexpr std::string_view kMnemonic = "mov ";
+        constexpr std::string_view kMemPattern = ", [rcx+0x";
+        if (!StartsWithInsensitive(s, kMnemonic)) {
+            continue;
+        }
+        size_t pos = kMnemonic.size();
+#elif defined(_M_ARM64)
+        constexpr std::string_view kMnemonic = "ldr";
+        constexpr std::string_view kMemPattern = ", [x0, #0x";
+        if (!StartsWithInsensitive(s, kMnemonic) ||
+            s.size() <= kMnemonic.size() ||
+            !IsAsmSpace(static_cast<unsigned char>(s[kMnemonic.size()]))) {
+            continue;
+        }
+        size_t pos = kMnemonic.size();
+        while (pos < s.size() &&
+               IsAsmSpace(static_cast<unsigned char>(s[pos]))) {
+            pos++;
+        }
+#else
+#error "Unsupported architecture"
+#endif
+
+        size_t regStart = pos;
+        while (pos < s.size() &&
+               IsAsmIdentChar(static_cast<unsigned char>(s[pos]))) {
+            pos++;
+        }
+        if (pos == regStart ||
+            !StartsWithInsensitive(s.substr(pos), kMemPattern) ||
+            s.back() != ']') {
+            continue;
+        }
+
+        std::string_view hex = s.substr(pos + kMemPattern.size());
+        hex.remove_suffix(1);
+        if (hex.empty()) {
+            continue;
+        }
+
+        size_t val = 0;
+        bool valid = true;
+        for (char c : hex) {
+            int d = HexDigitValue(static_cast<unsigned char>(c));
+            if (d < 0) {
+                valid = false;
+                break;
+            }
+            val = (val << 4) | static_cast<size_t>(d);
+        }
+        if (valid) {
+            return val;
         }
     }
 
     Wh_Log(L"Failed for %p", func);
-    return defValue;
+    return SIZE_MAX;
 }
 
 HWND HwndFromTopLevelWindow(void* pThis) {
@@ -366,7 +456,7 @@ std::wstring GetWindowAppId(HWND hWnd) {
 
     PROPVARIANT pv;
     PropVariantInit(&pv);
-    hr = propertyStore->GetValue(PKEY_AppUserModel_ID, &pv);
+    hr = propertyStore->GetValue(kPkeyAppUserModelId, &pv);
     if (SUCCEEDED(hr)) {
         if (pv.vt == VT_LPWSTR && pv.pwszVal) {
             result = pv.pwszVal;
@@ -1618,18 +1708,8 @@ BOOL Wh_ModInit() {
     // HWND member - the destination register is left unconstrained because
     // compilers may stage the value through a scratch register first.
     if (IsGhostWindow_Func) {
-        g_windowDataHwndOffset = OffsetFromAssemblyRegex(
-            IsGhostWindow_Func, SIZE_MAX,
-#if defined(_M_X64)
-            std::regex(R"(mov \w+, \[rcx\+0x([0-9a-f]+)\])",
-                       std::regex_constants::icase),
-#elif defined(_M_ARM64)
-            std::regex(R"(ldr\s+\w+, \[x0, #0x([0-9a-f]+)\])",
-                       std::regex_constants::icase),
-#else
-#error "Unsupported architecture"
-#endif
-            10);
+        g_windowDataHwndOffset =
+            FindHwndOffsetFromIsGhostWindow(IsGhostWindow_Func, 10);
         Wh_Log(L"windowDataHwndOffset=0x%zx", g_windowDataHwndOffset);
     } else {
         Wh_Log(L"IsGhostWindow wasn't found, HWND lookup is disabled");
