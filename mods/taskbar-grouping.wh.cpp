@@ -194,6 +194,9 @@ PVOID g_findTaskBtnGroup_TaskGroupSentinel =
     &g_findTaskBtnGroup_TaskGroupSentinel;
 std::function<bool(PVOID)> g_findTaskBtnGroup_Callback;
 std::atomic<DWORD> g_cTaskListWnd_TaskCreated_ThreadId;
+// A window moved back from another monitor only goes through _TaskCreated,
+// not TaskCreated, so it must be accepted too to keep it next to its app.
+std::atomic<DWORD> g_cTaskListWnd__TaskCreated_ThreadId;
 std::atomic<DWORD> g_cTaskListWnd__CreateTBGroup_ThreadId;
 std::atomic<DWORD> g_taskCreatedReplacingPinnedThreadId;
 bool g_disableGetLauncherName;
@@ -1213,7 +1216,8 @@ int WINAPI DPA_InsertPtr_Hook(HDPA hdpa, int i, void* p) {
 
     auto original = [=]() { return DPA_InsertPtr_Original(hdpa, i, p); };
 
-    if (g_cTaskListWnd_TaskCreated_ThreadId != GetCurrentThreadId() ||
+    if ((g_cTaskListWnd_TaskCreated_ThreadId != GetCurrentThreadId() &&
+         g_cTaskListWnd__TaskCreated_ThreadId != GetCurrentThreadId()) ||
         g_cTaskListWnd__CreateTBGroup_ThreadId != GetCurrentThreadId()) {
         return original();
     }
@@ -1510,6 +1514,33 @@ LONG_PTR WINAPI CTaskListWnd_TaskCreated_Hook(PVOID pThis,
     return ret;
 }
 
+using CWindowTaskItem_GetWindow_t = HWND(WINAPI*)(PVOID pThis);
+CWindowTaskItem_GetWindow_t CWindowTaskItem_GetWindow_Original;
+void* CWindowTaskItem_vftable;
+
+using CImmersiveTaskItem_GetWindow_t = HWND(WINAPI*)(PVOID pThis);
+CImmersiveTaskItem_GetWindow_t CImmersiveTaskItem_GetWindow_Original;
+void* CImmersiveTaskItem_vftable;
+
+// With "Show my taskbar on all displays" set to "Taskbar where window is open",
+// moving a window to another monitor fires TaskDestroyed on the primary taskbar
+// while the window is still alive. Swapping the pinned item in that case hands
+// the pinned slot to another window, and the moved window comes back at the end
+// of the taskbar.
+bool TaskItemWindowStillShown(PVOID taskItem) {
+    HWND hWnd = nullptr;
+    void* vftable = *(void**)taskItem;
+    if (CImmersiveTaskItem_vftable && vftable == CImmersiveTaskItem_vftable &&
+        CImmersiveTaskItem_GetWindow_Original) {
+        hWnd = CImmersiveTaskItem_GetWindow_Original(taskItem);
+    } else if (CWindowTaskItem_vftable && vftable == CWindowTaskItem_vftable &&
+               CWindowTaskItem_GetWindow_Original) {
+        hWnd = CWindowTaskItem_GetWindow_Original(taskItem);
+    }
+
+    return hWnd && IsWindowVisible(hWnd);
+}
+
 LONG_PTR OnTaskDestroyed(std::function<LONG_PTR()> original,
                          PVOID taskList_TaskListUI,
                          PVOID taskGroup,
@@ -1525,6 +1556,11 @@ LONG_PTR OnTaskDestroyed(std::function<LONG_PTR()> original,
         CTaskListWnd_IsOnPrimaryTaskband_Original(taskList_TaskListUI);
     int numItems = CTaskGroup_GetNumItems_Original(taskGroup);
     bool taskGroupIsPinned = CTaskGroup_GetFlags_Original(taskGroup) & 1;
+
+    if (isPrimaryTaskbar && TaskItemWindowStillShown(taskItem)) {
+        Wh_Log(L"Window moved to another taskbar, keeping the pinned item");
+        isPrimaryTaskbar = false;
+    }
 
     if (isPrimaryTaskbar && numItems == 1) {
         HandleUnsuffixedInstanceOnTaskDestroyed(taskList_TaskListUI, taskGroup);
@@ -1654,8 +1690,12 @@ LONG_PTR WINAPI CTaskListWnd__TaskCreated_Hook(PVOID pThis,
     Wh_Log(L">");
 
     auto original = [=]() {
-        return CTaskListWnd__TaskCreated_Original(pThis, taskGroup, taskItem,
-                                                  param3);
+        DWORD prevThreadId = g_cTaskListWnd__TaskCreated_ThreadId;
+        g_cTaskListWnd__TaskCreated_ThreadId = GetCurrentThreadId();
+        LONG_PTR ret = CTaskListWnd__TaskCreated_Original(pThis, taskGroup,
+                                                          taskItem, param3);
+        g_cTaskListWnd__TaskCreated_ThreadId = prevThreadId;
+        return ret;
     };
 
     if (g_settings.pinnedItemsMode != PinnedItemsMode::replace) {
@@ -1894,6 +1934,14 @@ bool HookExplorerPatcherSymbols(HMODULE explorerPatcherModule) {
         // {// A newer variant seen in insider builds.
         //  R"()", &CTaskListWnd_TaskDestroyed_2_Original,
         //  CTaskListWnd_TaskDestroyed_2_Hook, true},
+        {R"(?GetWindow@CWindowTaskItem@@UEAAPEAUHWND__@@XZ)",
+         &CWindowTaskItem_GetWindow_Original, nullptr, true},
+        {R"(??_7CWindowTaskItem@@6BITaskItem@@@)", &CWindowTaskItem_vftable,
+         nullptr, true},
+        {R"(?GetWindow@CImmersiveTaskItem@@UEAAPEAUHWND__@@XZ)",
+         &CImmersiveTaskItem_GetWindow_Original, nullptr, true},
+        {R"(??_7CImmersiveTaskItem@@6BITaskItem@@@)",
+         &CImmersiveTaskItem_vftable, nullptr, true},
         {R"(?_TaskCreated@CTaskListWnd@@IEAAJPEAUITaskGroup@@PEAUITaskItem@@H@Z)",
          &CTaskListWnd__TaskCreated_Original, CTaskListWnd__TaskCreated_Hook},
     };
@@ -2183,6 +2231,30 @@ bool HookTaskbarSymbols() {
                 {LR"(public: virtual long __cdecl CTaskListWnd::TaskDestroyed(struct ITaskGroup *,struct ITaskItem *))"},
                 &CTaskListWnd_TaskDestroyed_2_Original,
                 CTaskListWnd_TaskDestroyed_2_Hook,
+                true,
+            },
+            {
+                {LR"(public: virtual struct HWND__ * __cdecl CWindowTaskItem::GetWindow(void))"},
+                &CWindowTaskItem_GetWindow_Original,
+                nullptr,
+                true,
+            },
+            {
+                {LR"(const CWindowTaskItem::`vftable'{for `ITaskItem'})"},
+                &CWindowTaskItem_vftable,
+                nullptr,
+                true,
+            },
+            {
+                {LR"(public: virtual struct HWND__ * __cdecl CImmersiveTaskItem::GetWindow(void))"},
+                &CImmersiveTaskItem_GetWindow_Original,
+                nullptr,
+                true,
+            },
+            {
+                {LR"(const CImmersiveTaskItem::`vftable'{for `ITaskItem'})"},
+                &CImmersiveTaskItem_vftable,
+                nullptr,
                 true,
             },
             {
