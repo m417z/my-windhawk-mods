@@ -1122,6 +1122,21 @@ PVOID FindTaskBtnGroup(PVOID taskList,
 using CTaskListWnd_IsOnPrimaryTaskband_t = BOOL(WINAPI*)(PVOID pThis);
 CTaskListWnd_IsOnPrimaryTaskband_t CTaskListWnd_IsOnPrimaryTaskband_Original;
 
+// Used to order buttons on secondary taskbars like the primary taskbar. Only
+// touched on the taskbar UI thread.
+PVOID g_primaryTaskList;
+PVOID g_createTBGroupSecondaryTaskList;
+
+using CTaskListWnd_Destructor_t = void(WINAPI*)(PVOID pThis);
+CTaskListWnd_Destructor_t CTaskListWnd_Destructor_Original;
+void WINAPI CTaskListWnd_Destructor_Hook(PVOID pThis) {
+    if (pThis == g_primaryTaskList) {
+        g_primaryTaskList = nullptr;
+    }
+
+    CTaskListWnd_Destructor_Original(pThis);
+}
+
 using CTaskListWnd__CreateTBGroup_t = PVOID(WINAPI*)(PVOID pThis,
                                                      PVOID taskGroup,
                                                      int index);
@@ -1131,11 +1146,22 @@ PVOID WINAPI CTaskListWnd__CreateTBGroup_Hook(PVOID pThis,
                                               int index) {
     Wh_Log(L">");
 
+    PVOID prevSecondaryTaskList = g_createTBGroupSecondaryTaskList;
+    if (CTaskListWnd_IsOnPrimaryTaskband_Original((BYTE*)pThis +
+                                                  ITaskListUIOffset)) {
+        g_primaryTaskList = pThis;
+        g_createTBGroupSecondaryTaskList = nullptr;
+    } else {
+        g_createTBGroupSecondaryTaskList = pThis;
+    }
+
+    DWORD prevThreadId = g_cTaskListWnd__CreateTBGroup_ThreadId;
     g_cTaskListWnd__CreateTBGroup_ThreadId = GetCurrentThreadId();
 
     PVOID ret = CTaskListWnd__CreateTBGroup_Original(pThis, taskGroup, index);
 
-    g_cTaskListWnd__CreateTBGroup_ThreadId = 0;
+    g_cTaskListWnd__CreateTBGroup_ThreadId = prevThreadId;
+    g_createTBGroupSecondaryTaskList = prevSecondaryTaskList;
 
     return ret;
 }
@@ -1182,6 +1208,56 @@ int FindPinnedTaskBtnGroupIndexForSuffixed(HDPA hdpa, PVOID taskBtnGroup) {
     }
 
     return -1;
+}
+
+// Returns the index on the primary taskbar of the first button of the same
+// app (suffix ignored), or INT_MAX if the app has no button there.
+int GetPrimaryTaskbarRank(PVOID taskBtnGroup) {
+    PVOID taskGroup = CTaskBtnGroup_GetGroup_Original(taskBtnGroup);
+    if (!taskGroup) {
+        return INT_MAX;
+    }
+
+    PCWSTR appId = CTaskGroup_GetAppID_Original(taskGroup);
+    if (!appId) {
+        return INT_MAX;
+    }
+
+    WCHAR appIdOriginal[MAX_PATH];
+    if (!RemoveAppIdSuffix(appIdOriginal, appId)) {
+        wcscpy_s(appIdOriginal, appId);
+    }
+
+    int foundIndex = -1;
+    PVOID found = FindTaskBtnGroup(
+        g_primaryTaskList,
+        [&appIdOriginal](PVOID taskBtnGroupIter) {
+            PVOID taskGroupIter =
+                CTaskBtnGroup_GetGroup_Original(taskBtnGroupIter);
+            if (!taskGroupIter) {
+                return false;
+            }
+
+            DWORD prevThreadId = g_compareStringOrdinalHookThreadId;
+            bool prevIgnoreSuffix = g_compareStringOrdinalIgnoreSuffix;
+
+            g_compareStringOrdinalHookThreadId = GetCurrentThreadId();
+            g_compareStringOrdinalIgnoreSuffix = true;
+
+            int windowMatchConfidence;
+            winrt::com_ptr<IUnknown> taskItemMatched;
+            HRESULT hr = CTaskGroup_DoesWindowMatch_Original(
+                taskGroupIter, nullptr, nullptr, appIdOriginal,
+                &windowMatchConfidence, taskItemMatched.put_void());
+
+            g_compareStringOrdinalHookThreadId = prevThreadId;
+            g_compareStringOrdinalIgnoreSuffix = prevIgnoreSuffix;
+
+            return SUCCEEDED(hr);
+        },
+        &foundIndex);
+
+    return found && foundIndex >= 0 ? foundIndex : INT_MAX;
 }
 
 using DPA_InsertPtr_t = decltype(&DPA_InsertPtr);
@@ -1242,6 +1318,31 @@ int WINAPI DPA_InsertPtr_Hook(HDPA hdpa, int i, void* p) {
             PlaceUngroupedItemsTogetherMode::off ||
         i != DA_LAST || !p) {
         return original();
+    }
+
+    // Secondary taskbars have no pinned items, so new buttons are appended at
+    // the end. When placing ungrouped items together (including pinned items),
+    // follow the order of the primary taskbar: insert after the last button
+    // whose app comes no later on the primary taskbar.
+    if (g_createTBGroupSecondaryTaskList && g_primaryTaskList &&
+        g_settings.placeUngroupedItemsTogether ==
+            PlaceUngroupedItemsTogetherMode::on) {
+        int newRank = GetPrimaryTaskbarRank(p);
+        if (newRank != INT_MAX) {
+            int insertIndex = 0;
+            int count = DPA_GetPtrCount(hdpa);
+            for (int j = 0; j < count; j++) {
+                PVOID taskBtnGroupIter = DPA_GetPtr(hdpa, j);
+                if (taskBtnGroupIter &&
+                    GetPrimaryTaskbarRank(taskBtnGroupIter) <= newRank) {
+                    insertIndex = j + 1;
+                }
+            }
+
+            Wh_Log(L"Secondary taskbar: rank %d, inserting at %d of %d", newRank,
+                   insertIndex, count);
+            return DPA_InsertPtr_Original(hdpa, insertIndex, p);
+        }
     }
 
     PVOID taskGroup = CTaskBtnGroup_GetGroup_Original(p);
@@ -1554,6 +1655,10 @@ LONG_PTR OnTaskDestroyed(std::function<LONG_PTR()> original,
 
     bool isPrimaryTaskbar =
         CTaskListWnd_IsOnPrimaryTaskband_Original(taskList_TaskListUI);
+    if (isPrimaryTaskbar) {
+        g_primaryTaskList = (BYTE*)taskList_TaskListUI - ITaskListUIOffset;
+    }
+
     int numItems = CTaskGroup_GetNumItems_Original(taskGroup);
     bool taskGroupIsPinned = CTaskGroup_GetFlags_Original(taskGroup) & 1;
 
@@ -1698,13 +1803,20 @@ LONG_PTR WINAPI CTaskListWnd__TaskCreated_Hook(PVOID pThis,
         return ret;
     };
 
+    // Remember the primary task list early; _CreateTBGroup alone may not run
+    // on the primary taskbar for a long time after the mod is loaded.
+    PVOID pThis_TaskListUI = (BYTE*)pThis + ITaskListUIOffset;
+    bool isPrimaryTaskbar =
+        CTaskListWnd_IsOnPrimaryTaskband_Original(pThis_TaskListUI);
+    if (isPrimaryTaskbar) {
+        g_primaryTaskList = pThis;
+    }
+
     if (g_settings.pinnedItemsMode != PinnedItemsMode::replace) {
         return original();
     }
 
-    PVOID pThis_TaskListUI = (BYTE*)pThis + ITaskListUIOffset;
-
-    if (!CTaskListWnd_IsOnPrimaryTaskband_Original(pThis_TaskListUI)) {
+    if (!isPrimaryTaskbar) {
         return original();
     }
 
@@ -1911,6 +2023,8 @@ bool HookExplorerPatcherSymbols(HMODULE explorerPatcherModule) {
          &CTaskListWnd__GetTBGroupFromGroup_Original},
         {R"(?IsOnPrimaryTaskband@CTaskListWnd@@UEAAHXZ)",
          &CTaskListWnd_IsOnPrimaryTaskband_Original},
+        {R"(??1CTaskListWnd@@MEAA@XZ)", &CTaskListWnd_Destructor_Original,
+         CTaskListWnd_Destructor_Hook, true},
         {R"(?_CreateTBGroup@CTaskListWnd@@IEAAPEAUITaskBtnGroup@@PEAUITaskGroup@@H@Z)",
          &CTaskListWnd__CreateTBGroup_Original,
          CTaskListWnd__CreateTBGroup_Hook},
@@ -2180,6 +2294,12 @@ bool HookTaskbarSymbols() {
             {
                 {LR"(public: virtual int __cdecl CTaskListWnd::IsOnPrimaryTaskband(void))"},
                 &CTaskListWnd_IsOnPrimaryTaskband_Original,
+            },
+            {
+                {LR"(protected: virtual __cdecl CTaskListWnd::~CTaskListWnd(void))"},
+                &CTaskListWnd_Destructor_Original,
+                CTaskListWnd_Destructor_Hook,
+                true,
             },
             {
                 {LR"(protected: struct ITaskBtnGroup * __cdecl CTaskListWnd::_CreateTBGroup(struct ITaskGroup *,int))"},
