@@ -7015,6 +7015,10 @@ namespace wb_driver_kysona {
 // several other 17-byte vendor collections (FF03..FF06), so FF02:0002 is tried first. IDs from upstream
 // (verified on F505). The R1 Pro cable 373B:1272 is from issue #364; the R1 SE+ receiver 373B:1085 /
 // cable 3554:F58F pair is from a user's --dump taken while charging.
+// ATK's 8K receivers named "Wireless mouse 8k dongle-L" use it on FF02:0002 too: 373B:1278 (A9 / Ghost
+// Ultimate, BatteryHub issues #492 and #4283), 11D9 (A9 Air, F1 Ultimate 2.0; its cable 11E4, BatteryHub
+// issue #3481) and 11FE (A9 Ultra Max 2, my-windhawk-mods#129). 111A (A9 Ultra, BatteryHub device request
+// #3178, untested) lists the same collections.
 // HECATE (Edifier) mice: dongle 35BB:D3FB, mouse over cable D3FA / D3FC / D3FD (HECATE Connect's
 // Config.ini). HECATE headsets on 35BB speak something else and are never sent these frames.
 // Reference: Linux drivers/hid/hid-kysona.c (Lode Willems) and the hid-pulsar patch discussion;
@@ -7036,7 +7040,15 @@ bool IsKnown(USHORT vid, USHORT pid) {
                 default:
                     return false;
             }
-        case 0x373B: return pid == 0x1085 || pid == 0x1272;  // ATK VXE R1 SE+ receiver, R1 Pro cable
+        case 0x373B:
+            switch (pid) {
+                case 0x1085: case 0x1272:  // VXE R1 SE+ receiver, R1 Pro cable
+                case 0x1278: case 0x11D9: case 0x11FE: case 0x111A:  // 8K receivers
+                case 0x11E4:  // F1 Ultimate 2.0 cable
+                    return true;
+                default:
+                    return false;
+            }
         case 0x3770: return pid == 0x0200;  // Hitscan Hyperlight
         case 0x3710: return pid == 0x5406 || pid == 0x3510;  // Pulsar XS-1 8K Dongle, X2N CrazyLight cable
         case 0x35BB: return pid == 0xD3FA || pid == 0xD3FB || pid == 0xD3FC || pid == 0xD3FD;  // HECATE mice
@@ -7102,7 +7114,7 @@ bool IsCable(USHORT vid, USHORT pid) {
     bool pulsar_cable = vid == 0x3710 && (pid >> 12) != 5;
     return (vid == 0x33E4 && GWolvesIsCable(pid)) || (vid == 0x35BB && (pid == 0xD3FA || pid == 0xD3FC || pid == 0xD3FD)) ||
            pulsar_cable || (vid == 0x3554 && (pid == 0xF55E || pid == 0xF507 || pid == 0xF57D || pid == 0xFB43)) ||
-           IsVxeCable(vid, pid);
+           (vid == 0x373B && pid == 0x11E4) || IsVxeCable(vid, pid);
 }
 
 BYTE Checksum(const BYTE* b) {
@@ -7139,7 +7151,9 @@ std::wstring CleanName(std::wstring n, USHORT vid, USHORT pid) {
     if (vid == 0x3770) return L"Hitscan Hyperlight";  // the receiver only calls itself "Hitscan USB Receiver"
     if (vid == 0x35BB) return L"HECATE mouse";
     if (vid == 0x379A) return pid == 0x3328 ? L"HATOR Quasar 3 PRO" : pid == 0x0CEC ? L"HATOR Quasar 3 Ultra" : L"HATOR Quasar 3 Ultima";
-    if (n.empty()) n = vid == 0x373B ? L"ATK wireless mouse" : L"Wireless mouse";
+    // ATK's 8K receivers are shared by several models and only call themselves "Wireless mouse 8k dongle-L".
+    if (vid == 0x373B && (n.empty() || _wcsnicmp(n.c_str(), L"Wireless mouse", 14) == 0)) return L"ATK wireless mouse";
+    if (n.empty()) n = L"Wireless mouse";
     return n;
 }
 
@@ -7283,8 +7297,9 @@ void PollKysona(PollContext& ctx) {
                 s.key = L"kysona:" + Hex4(keyVid) + L":" + Hex4(keyPid);
                 if (vid == 0x3710) s.name = PulsarModel(d, pid, battery);
                 if (s.name.empty()) s.name = CleanName(HidProduct(*c), vid, pid);
-                s.kind = KindFromCollections(ctx.colls, vid, pid);
-                if (s.kind == DeviceKind::Other) s.kind = DeviceKind::Mouse;
+                // Every IsKnown id is a mouse, even where the receiver also exposes a keyboard collection for
+                // its control keys (BatteryHub issue #4283).
+                s.kind = DeviceKind::Mouse;
                 s.via = IsCable(vid, pid) ? L"USB cable" : L"2.4 GHz receiver";
                 s.graceSec = 1800;
                 // The dongle also says "not connected" while the mouse sleeps. Report nothing, so the
