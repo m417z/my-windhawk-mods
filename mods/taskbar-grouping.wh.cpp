@@ -1116,6 +1116,28 @@ PVOID FindTaskBtnGroup(PVOID taskList,
     return taskBtnGroup;
 }
 
+using CTaskListWnd__MoveTaskBtnGroup_t = HRESULT(WINAPI*)(PVOID pThis,
+                                                         int indexFrom,
+                                                         int indexTo);
+CTaskListWnd__MoveTaskBtnGroup_t CTaskListWnd__MoveTaskBtnGroup_Original;
+
+// Moves the button group of the task group to the slot before the button group
+// at the given index.
+void MoveTaskBtnGroupToSlot(PVOID taskList, PVOID taskGroup, int slot) {
+    int index;
+    if (!CTaskListWnd__GetTBGroupFromGroup_Original(taskList, taskGroup,
+                                                    &index)) {
+        return;
+    }
+
+    // The target index is counted after the removal from the current index.
+    int indexTo = index < slot ? slot - 1 : slot;
+    if (indexTo != index) {
+        Wh_Log(L"Moving button group from %d to %d", index, indexTo);
+        CTaskListWnd__MoveTaskBtnGroup_Original(taskList, index, indexTo);
+    }
+}
+
 using CTaskListWnd_IsOnPrimaryTaskband_t = BOOL(WINAPI*)(PVOID pThis);
 CTaskListWnd_IsOnPrimaryTaskband_t CTaskListWnd_IsOnPrimaryTaskband_Original;
 
@@ -1213,8 +1235,7 @@ int WINAPI DPA_InsertPtr_Hook(HDPA hdpa, int i, void* p) {
 
     auto original = [=]() { return DPA_InsertPtr_Original(hdpa, i, p); };
 
-    if (g_cTaskListWnd_TaskCreated_ThreadId != GetCurrentThreadId() ||
-        g_cTaskListWnd__CreateTBGroup_ThreadId != GetCurrentThreadId()) {
+    if (g_cTaskListWnd__CreateTBGroup_ThreadId != GetCurrentThreadId()) {
         return original();
     }
 
@@ -1224,6 +1245,8 @@ int WINAPI DPA_InsertPtr_Hook(HDPA hdpa, int i, void* p) {
 
     Wh_Log(L"> i=%d, count=%d", i, DPA_GetPtrCount(hdpa));
 
+    // Not limited to TaskCreated: a window which moves from another monitor or
+    // virtual desktop is added by _TaskCreated alone.
     if (g_taskCreatedReplacingPinnedThreadId == GetCurrentThreadId() && p) {
         int pinnedIndex = FindPinnedTaskBtnGroupIndexForSuffixed(hdpa, p);
         Wh_Log(L"Matched pinned item index: %d", pinnedIndex);
@@ -1234,7 +1257,8 @@ int WINAPI DPA_InsertPtr_Hook(HDPA hdpa, int i, void* p) {
         }
     }
 
-    if (g_settings.placeUngroupedItemsTogether ==
+    if (g_cTaskListWnd_TaskCreated_ThreadId != GetCurrentThreadId() ||
+        g_settings.placeUngroupedItemsTogether ==
             PlaceUngroupedItemsTogetherMode::off ||
         i != DA_LAST || !p) {
         return original();
@@ -1484,10 +1508,24 @@ void HandleUnsuffixedInstanceOnTaskDestroyed(PVOID taskList_TaskListUI,
                                                       taskGroup, 0);
         CTaskListWnd_HandleTaskGroupPinned_Original(taskList_TaskListUI,
                                                     taskGroupMatched.get());
+        int removedIndex = g_doingPinnedItemSwapIndex;
         g_doingPinnedItemSwapThreadId = 0;
         g_doingPinnedItemSwapFromTaskGroup = nullptr;
         g_doingPinnedItemSwapToTaskGroup = nullptr;
         g_doingPinnedItemSwapIndex = -1;
+
+        // Pinning doesn't move an existing button of the matched item, e.g. of
+        // a window which was just added from another virtual desktop.
+        PVOID taskList = (BYTE*)taskList_TaskListUI - ITaskListUIOffset;
+        int slot;
+        if (!CTaskListWnd__GetTBGroupFromGroup_Original(taskList, taskGroup,
+                                                        &slot)) {
+            slot = removedIndex;
+        }
+
+        if (slot != -1) {
+            MoveTaskBtnGroupToSlot(taskList, taskGroupMatched.get(), slot);
+        }
     }
 }
 
@@ -1599,8 +1637,10 @@ void HandleSuffixedInstanceOnTaskCreated(PVOID taskList_TaskListUI,
         return;
     }
 
-    PVOID taskBtnGroupMatched =
-        FindTaskBtnGroup(taskList, [appIdOriginal](PVOID taskBtnGroup) {
+    int taskBtnGroupMatchedIndex;
+    PVOID taskBtnGroupMatched = FindTaskBtnGroup(
+        taskList,
+        [appIdOriginal](PVOID taskBtnGroup) {
             PVOID taskGroup = CTaskBtnGroup_GetGroup_Original(taskBtnGroup);
             if (!taskGroup) {
                 return false;
@@ -1614,7 +1654,8 @@ void HandleSuffixedInstanceOnTaskCreated(PVOID taskList_TaskListUI,
             bool matched = SUCCEEDED(hr);
 
             return matched;
-        });
+        },
+        &taskBtnGroupMatchedIndex);
     if (!taskBtnGroupMatched) {
         return;
     }
@@ -1632,6 +1673,10 @@ void HandleSuffixedInstanceOnTaskCreated(PVOID taskList_TaskListUI,
     }
 
     Wh_Log(L"Swapping with matched pinned item");
+
+    // Place the button after the pinned item, which is removed after the swap.
+    // A new button is already there, see DPA_InsertPtr_Hook.
+    MoveTaskBtnGroupToSlot(taskList, taskGroup, taskBtnGroupMatchedIndex + 1);
 
     SwapTaskGroupIds(taskGroup, taskGroupMatched);
 
@@ -1869,6 +1914,8 @@ bool HookExplorerPatcherSymbols(HMODULE explorerPatcherModule) {
          &CTaskBtnGroup_GetGroup_Original, CTaskBtnGroup_GetGroup_Hook},
         {R"(?_GetTBGroupFromGroup@CTaskListWnd@@IEAAPEAUITaskBtnGroup@@PEAUITaskGroup@@PEAH@Z)",
          &CTaskListWnd__GetTBGroupFromGroup_Original},
+        {R"(?_MoveTaskBtnGroup@CTaskListWnd@@IEAAJHH@Z)",
+         &CTaskListWnd__MoveTaskBtnGroup_Original},
         {R"(?IsOnPrimaryTaskband@CTaskListWnd@@UEAAHXZ)",
          &CTaskListWnd_IsOnPrimaryTaskband_Original},
         {R"(?_CreateTBGroup@CTaskListWnd@@IEAAPEAUITaskBtnGroup@@PEAUITaskGroup@@H@Z)",
@@ -2128,6 +2175,10 @@ bool HookTaskbarSymbols() {
             {
                 {LR"(protected: struct ITaskBtnGroup * __cdecl CTaskListWnd::_GetTBGroupFromGroup(struct ITaskGroup *,int *))"},
                 &CTaskListWnd__GetTBGroupFromGroup_Original,
+            },
+            {
+                {LR"(protected: long __cdecl CTaskListWnd::_MoveTaskBtnGroup(int,int))"},
+                &CTaskListWnd__MoveTaskBtnGroup_Original,
             },
             {
                 {LR"(public: virtual int __cdecl CTaskListWnd::IsOnPrimaryTaskband(void))"},
