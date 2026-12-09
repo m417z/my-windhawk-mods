@@ -60,7 +60,8 @@ check out [7+ Taskbar Tweaker](https://tweaker.ramensoftware.com/).
   $name: Place ungrouped items together
   $description: >-
     Place each newly opened item, or an item moved from another monitor, next
-    to existing items it would group with.
+    to existing items it would group with. With pinned items included, items
+    on secondary taskbars also follow the order of the primary taskbar.
   $options:
   - 0: Off
   - 1: On
@@ -198,6 +199,7 @@ std::atomic<DWORD> g_cTaskListWnd_TaskCreated_ThreadId;
 std::atomic<DWORD> g_cTaskBand__HandleMonitorChanged_ThreadId;
 std::atomic<DWORD> g_cTaskBand__HandleSyncDisplayChange_ThreadId;
 std::atomic<DWORD> g_cTaskListWnd__CreateTBGroup_ThreadId;
+PVOID g_cTaskListWnd__CreateTBGroup_TaskList;
 std::atomic<DWORD> g_taskCreatedReplacingPinnedThreadId;
 bool g_disableGetLauncherName;
 std::atomic<DWORD> g_compareStringOrdinalHookThreadId;
@@ -700,6 +702,26 @@ PVOID GetTaskBand() {
     return taskBand;
 }
 
+PVOID GetPrimaryTaskList() {
+    HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd();
+    if (!hTaskbarWnd) {
+        return nullptr;
+    }
+
+    HWND hTaskSwWnd = (HWND)GetProp(hTaskbarWnd, L"TaskbandHWND");
+    if (!hTaskSwWnd) {
+        return nullptr;
+    }
+
+    HWND hTaskListWnd =
+        FindWindowEx(hTaskSwWnd, nullptr, L"MSTaskListWClass", nullptr);
+    if (!hTaskListWnd) {
+        return nullptr;
+    }
+
+    return (PVOID)GetWindowLongPtr(hTaskListWnd, 0);
+}
+
 winrt::com_ptr<IUnknown> GetTaskGroupWithoutSuffix(
     PVOID taskGroup,
     IUnknown** taskItem /*= nullptr*/) {
@@ -1154,6 +1176,7 @@ PVOID WINAPI CTaskListWnd__CreateTBGroup_Hook(PVOID pThis,
     Wh_Log(L">");
 
     g_cTaskListWnd__CreateTBGroup_ThreadId = GetCurrentThreadId();
+    g_cTaskListWnd__CreateTBGroup_TaskList = pThis;
 
     PVOID ret = CTaskListWnd__CreateTBGroup_Original(pThis, taskGroup, index);
 
@@ -1236,6 +1259,51 @@ int FindPinnedTaskBtnGroupIndexForSuffixed(HDPA hdpa, PVOID taskBtnGroup) {
     return -1;
 }
 
+// Returns whether a window with the given shortcut and app ID would be grouped
+// with the task group if app ID suffixes were ignored.
+bool TaskGroupMatchesIgnoringSuffix(PVOID taskGroup,
+                                    const ITEMIDLIST* idList,
+                                    PCWSTR appId) {
+    DWORD prevThreadId = g_compareStringOrdinalHookThreadId;
+    bool prevIgnoreSuffix = g_compareStringOrdinalIgnoreSuffix;
+
+    g_compareStringOrdinalHookThreadId = GetCurrentThreadId();
+    g_compareStringOrdinalIgnoreSuffix = true;
+
+    int windowMatchConfidence;
+    winrt::com_ptr<IUnknown> taskItemMatched;
+    HRESULT hr = CTaskGroup_DoesWindowMatch_Original(
+        taskGroup, nullptr, idList, appId, &windowMatchConfidence,
+        taskItemMatched.put_void());
+
+    g_compareStringOrdinalHookThreadId = prevThreadId;
+    g_compareStringOrdinalIgnoreSuffix = prevIgnoreSuffix;
+
+    return SUCCEEDED(hr);
+}
+
+// Returns the index of the first button of the task list which the task group
+// would be grouped with if app ID suffixes were ignored, or -1 if there's none.
+int FindTaskBtnGroupIndexIgnoringSuffix(PVOID taskList, PVOID taskGroup) {
+    const ITEMIDLIST* idList = CTaskGroup_GetShortcutIDList_Original(taskGroup);
+    PCWSTR appId = CTaskGroup_GetAppID_Original(taskGroup);
+
+    int index;
+    if (!FindTaskBtnGroup(
+            taskList,
+            [idList, appId](PVOID taskBtnGroup) {
+                PVOID taskGroupIter =
+                    CTaskBtnGroup_GetGroup_Original(taskBtnGroup);
+                return taskGroupIter && TaskGroupMatchesIgnoringSuffix(
+                                            taskGroupIter, idList, appId);
+            },
+            &index)) {
+        return -1;
+    }
+
+    return index;
+}
+
 using DPA_InsertPtr_t = decltype(&DPA_InsertPtr);
 DPA_InsertPtr_t DPA_InsertPtr_Original;
 int WINAPI DPA_InsertPtr_Hook(HDPA hdpa, int i, void* p) {
@@ -1310,6 +1378,46 @@ int WINAPI DPA_InsertPtr_Hook(HDPA hdpa, int i, void* p) {
         return original();
     }
 
+    // Secondary taskbars don't show pinned items, so follow the order of the
+    // primary taskbar: insert after the last button of an app which comes no
+    // later there.
+    PVOID taskList_TaskListUI =
+        (BYTE*)g_cTaskListWnd__CreateTBGroup_TaskList + ITaskListUIOffset;
+    if (g_settings.placeUngroupedItemsTogether ==
+            PlaceUngroupedItemsTogetherMode::on &&
+        !CTaskListWnd_IsOnPrimaryTaskband_Original(taskList_TaskListUI)) {
+        PVOID primaryTaskList = GetPrimaryTaskList();
+        int primaryIndex = primaryTaskList
+                               ? FindTaskBtnGroupIndexIgnoringSuffix(
+                                     primaryTaskList, taskGroup)
+                               : -1;
+        if (primaryIndex != -1) {
+            int insertIndex = 0;
+            int count = DPA_GetPtrCount(hdpa);
+            for (int j = 0; j < count; j++) {
+                PVOID taskBtnGroupIter = DPA_GetPtr(hdpa, j);
+                PVOID taskGroupIter =
+                    taskBtnGroupIter
+                        ? CTaskBtnGroup_GetGroup_Original(taskBtnGroupIter)
+                        : nullptr;
+                if (!taskGroupIter) {
+                    continue;
+                }
+
+                int primaryIndexIter = FindTaskBtnGroupIndexIgnoringSuffix(
+                    primaryTaskList, taskGroupIter);
+                if (primaryIndexIter != -1 &&
+                    primaryIndexIter <= primaryIndex) {
+                    insertIndex = j + 1;
+                }
+            }
+
+            Wh_Log(L"Inserting at %d to follow the primary taskbar order",
+                   insertIndex);
+            return DPA_InsertPtr_Original(hdpa, insertIndex, p);
+        }
+    }
+
     const ITEMIDLIST* idList = CTaskGroup_GetShortcutIDList_Original(taskGroup);
     PCWSTR appId = CTaskGroup_GetAppID_Original(taskGroup);
 
@@ -1335,23 +1443,9 @@ int WINAPI DPA_InsertPtr_Hook(HDPA hdpa, int i, void* p) {
             }
         }
 
-        DWORD prevThreadId = g_compareStringOrdinalHookThreadId;
-        bool prevIgnoreSuffix = g_compareStringOrdinalIgnoreSuffix;
-
-        g_compareStringOrdinalHookThreadId = GetCurrentThreadId();
-        g_compareStringOrdinalIgnoreSuffix = true;
-
-        int windowMatchConfidence;
-        winrt::com_ptr<IUnknown> taskItemMatched;
-        HRESULT hr = CTaskGroup_DoesWindowMatch_Original(
-            taskGroupIter, nullptr, idList, appId, &windowMatchConfidence,
-            taskItemMatched.put_void());
-        if (SUCCEEDED(hr)) {
+        if (TaskGroupMatchesIgnoringSuffix(taskGroupIter, idList, appId)) {
             lastMatchIndex = i;
         }
-
-        g_compareStringOrdinalHookThreadId = prevThreadId;
-        g_compareStringOrdinalIgnoreSuffix = prevIgnoreSuffix;
     }
 
     if (lastMatchIndex != DA_LAST) {
