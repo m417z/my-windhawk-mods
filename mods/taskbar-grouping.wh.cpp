@@ -59,7 +59,8 @@ check out [7+ Taskbar Tweaker](https://tweaker.ramensoftware.com/).
 - placeUngroupedItemsTogether: "0"
   $name: Place ungrouped items together
   $description: >-
-    Place each newly opened item next to existing items it would group with.
+    Place each newly opened item, or an item moved from another monitor, next
+    to existing items it would group with.
   $options:
   - 0: Off
   - 1: On
@@ -194,6 +195,8 @@ PVOID g_findTaskBtnGroup_TaskGroupSentinel =
     &g_findTaskBtnGroup_TaskGroupSentinel;
 std::function<bool(PVOID)> g_findTaskBtnGroup_Callback;
 std::atomic<DWORD> g_cTaskListWnd_TaskCreated_ThreadId;
+std::atomic<DWORD> g_cTaskBand__HandleMonitorChanged_ThreadId;
+std::atomic<DWORD> g_cTaskBand__HandleSyncDisplayChange_ThreadId;
 std::atomic<DWORD> g_cTaskListWnd__CreateTBGroup_ThreadId;
 std::atomic<DWORD> g_taskCreatedReplacingPinnedThreadId;
 bool g_disableGetLauncherName;
@@ -1117,8 +1120,8 @@ PVOID FindTaskBtnGroup(PVOID taskList,
 }
 
 using CTaskListWnd__MoveTaskBtnGroup_t = HRESULT(WINAPI*)(PVOID pThis,
-                                                         int indexFrom,
-                                                         int indexTo);
+                                                          int indexFrom,
+                                                          int indexTo);
 CTaskListWnd__MoveTaskBtnGroup_t CTaskListWnd__MoveTaskBtnGroup_Original;
 
 // Moves the button group of the task group to the slot before the button group
@@ -1157,6 +1160,36 @@ PVOID WINAPI CTaskListWnd__CreateTBGroup_Hook(PVOID pThis,
     g_cTaskListWnd__CreateTBGroup_ThreadId = 0;
 
     return ret;
+}
+
+using CTaskBand__HandleMonitorChanged_t = void(WINAPI*)(PVOID pThis,
+                                                        PVOID taskGroup,
+                                                        PVOID taskItem);
+CTaskBand__HandleMonitorChanged_t CTaskBand__HandleMonitorChanged_Original;
+void WINAPI CTaskBand__HandleMonitorChanged_Hook(PVOID pThis,
+                                                 PVOID taskGroup,
+                                                 PVOID taskItem) {
+    Wh_Log(L">");
+
+    g_cTaskBand__HandleMonitorChanged_ThreadId = GetCurrentThreadId();
+
+    CTaskBand__HandleMonitorChanged_Original(pThis, taskGroup, taskItem);
+
+    g_cTaskBand__HandleMonitorChanged_ThreadId = 0;
+}
+
+using CTaskBand__HandleSyncDisplayChange_t = void(WINAPI*)(PVOID pThis,
+                                                           int flags);
+CTaskBand__HandleSyncDisplayChange_t
+    CTaskBand__HandleSyncDisplayChange_Original;
+void WINAPI CTaskBand__HandleSyncDisplayChange_Hook(PVOID pThis, int flags) {
+    Wh_Log(L">");
+
+    g_cTaskBand__HandleSyncDisplayChange_ThreadId = GetCurrentThreadId();
+
+    CTaskBand__HandleSyncDisplayChange_Original(pThis, flags);
+
+    g_cTaskBand__HandleSyncDisplayChange_ThreadId = 0;
 }
 
 // Returns the index of the pinned button matching the suffixed app ID of the
@@ -1257,7 +1290,15 @@ int WINAPI DPA_InsertPtr_Hook(HDPA hdpa, int i, void* p) {
         }
     }
 
-    if (g_cTaskListWnd_TaskCreated_ThreadId != GetCurrentThreadId() ||
+    // A window which moves from another monitor, or from a monitor which was
+    // removed, is placed like a newly opened one, but not a window which is
+    // shown on a virtual desktop switch.
+    DWORD threadId = GetCurrentThreadId();
+    bool taskCreatedOrMonitorChanged =
+        g_cTaskListWnd_TaskCreated_ThreadId == threadId ||
+        g_cTaskBand__HandleMonitorChanged_ThreadId == threadId ||
+        g_cTaskBand__HandleSyncDisplayChange_ThreadId == threadId;
+    if (!taskCreatedOrMonitorChanged ||
         g_settings.placeUngroupedItemsTogether ==
             PlaceUngroupedItemsTogetherMode::off ||
         i != DA_LAST || !p) {
@@ -1923,6 +1964,12 @@ bool HookExplorerPatcherSymbols(HMODULE explorerPatcherModule) {
          CTaskListWnd__CreateTBGroup_Hook},
         {R"(?TaskCreated@CTaskListWnd@@UEAAJPEAUITaskGroup@@PEAUITaskItem@@@Z)",
          &CTaskListWnd_TaskCreated_Original, CTaskListWnd_TaskCreated_Hook},
+        {R"(?_HandleMonitorChanged@CTaskBand@@IEAAXPEAUITaskGroup@@PEAUITaskItem@@@Z)",
+         &CTaskBand__HandleMonitorChanged_Original,
+         CTaskBand__HandleMonitorChanged_Hook},
+        {R"(?_HandleSyncDisplayChange@CTaskBand@@IEAAXW4SyncDisplayChangeFlags@@@Z)",
+         &CTaskBand__HandleSyncDisplayChange_Original,
+         CTaskBand__HandleSyncDisplayChange_Hook},
         {// Available from Windows 11.
          R"(?HandleTaskGroupSwitchItemAdded@CTaskBand@@IEAAJPEAUISwitchItem@Multitasking@ComposableShell@Internal@Windows@ABI@@@Z)",
          &CTaskBand_HandleTaskGroupSwitchItemAdded_Original,
@@ -2240,6 +2287,16 @@ bool HookTaskbarSymbols() {
                 {LR"(protected: long __cdecl CTaskListWnd::_TaskCreated(struct ITaskGroup *,struct ITaskItem *,int))"},
                 &CTaskListWnd__TaskCreated_Original,
                 CTaskListWnd__TaskCreated_Hook,
+            },
+            {
+                {LR"(protected: void __cdecl CTaskBand::_HandleMonitorChanged(struct ITaskGroup *,struct ITaskItem *))"},
+                &CTaskBand__HandleMonitorChanged_Original,
+                CTaskBand__HandleMonitorChanged_Hook,
+            },
+            {
+                {LR"(protected: void __cdecl CTaskBand::_HandleSyncDisplayChange(enum SyncDisplayChangeFlags))"},
+                &CTaskBand__HandleSyncDisplayChange_Original,
+                CTaskBand__HandleSyncDisplayChange_Hook,
             },
     };
 
