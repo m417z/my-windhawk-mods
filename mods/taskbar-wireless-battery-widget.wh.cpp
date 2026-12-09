@@ -512,7 +512,7 @@ void PollPulsar(PollContext& ctx);            // Pulsar X2 V3 and other Sonix-ba
 void PollAtkBitmouse(PollContext& ctx);       // ATK / VXE NearLink and 8K Nano dongles
 void PollHub5565Headsets(PollContext& ctx);   // MCHOSE X9 / V9 Turbo+, ATK N9 V2, VXE V1, Havit H2039BG headsets
 void PollKysona(PollContext& ctx);            // also Pulsar, ATK / VXE, Hitscan Hyperlight, HECATE, HATOR
-void PollKeychron(PollContext& ctx);          // Keychron mice on the Link-KM receiver (3434:D026)
+void PollKeychron(PollContext& ctx);          // Keychron mice on the Link-KM, Ultra-Link 8K and TurboLink 8K receivers
 void PollCherry(PollContext& ctx);            // CHERRY MX 3.0S Wireless, CHERRY XTRFY
 void PollCrociris(PollContext& ctx);          // CROCIRIS X7 series mice (36F9:AA20)
 void PollArbiter(PollContext& ctx);           // Arbiter Studio Akitsu (373E, before LAMZU)
@@ -6958,40 +6958,72 @@ void PollJbl(PollContext& ctx) {
 
 void PollJbl(PollContext& ctx) { wb_driver_jbl::PollJbl(ctx); }
 namespace wb_driver_keychron {
-// Keychron mice on the Link-KM 2.4 GHz receiver (3434:D026), e.g. the M5, with the request upstream's keychron
-// driver sends on the Type-C Link-KM (3434:D029). Keychron Launcher's "8k" protocol on the vendor collection
+// Keychron mice on Keychron's 2.4 GHz receivers, with Keychron Launcher's "8k" protocol on the vendor collection
 // FFC1:0001, numbered 64-byte reports:
 //   request  B3 06 00 ...      the mouse's base info (read only)
 //   reply    B4 06 ... [20]    bits 0..6 = level %, bit 7 = charging
-// Checked on an M5 (1K) in windhawk-mods#8421, and matches the D026 exchange documented by HaloBattery
-// (providers/keychron.py) and recorded by ImperaLuna/Nova. While the mouse sleeps or uses its cable or
-// Bluetooth, the receiver answers B6 E4 instead. The reply doesn't name the model; the receiver's slot
-// request (B5 03), which upstream uses for that, isn't checked on D026.
-void PollKeychron(PollContext& ctx) {
-    constexpr USHORT kVid = 0x3434, kLinkKm = 0xD026;
-    if (ctx.IsClaimed(kVid, kLinkKm)) return;
-    auto colls = ctx.Find(kVid, kLinkKm, [](const HidColl& c) {
-        return c.page() == 0xFFC1 && c.usage() == 0x0001 && c.inLen() == 64 && c.outLen() == 64;
-    });
-    if (colls.empty()) return;
-    ctx.Claim(kVid, kLinkKm);
-    HidDev d;
-    if (!d.Open(*colls[0])) return;
-    DeviceStatus s;
-    s.key = L"keychron:" + Hex4(kLinkKm);
-    s.name = L"Keychron mouse";
-    s.kind = DeviceKind::Mouse;
-    s.via = L"2.4 GHz receiver";
-    s.graceSec = 1800;
-    bool answered = AskHid(d, { 0xB3, 0x06 }, 600, [&](const std::vector<BYTE>& r) {
-        if (r.size() < 21 || r[0] != 0xB4 || r[1] != 0x06) return false;
-        int level = r[20] & 0x7F;
-        if (level < 1 || level > 100) return false;
-        s.percent = level;
-        s.charging = (r[20] & 0x80) != 0;
+//   request  B5 03 00 ...      the receiver's slots (read only)
+//   reply    B6 03 ...         three slots at [3] / [8] / [13]: vid LE16, pid LE16, status (1 = connected)
+// While the mouse sleeps or uses its cable or Bluetooth, the receiver answers B6 E4 instead.
+//  * Link-KM (3434:D026), e.g. the M5: checked on an M5 (1K) in windhawk-mods#8421, and matches the D026
+//    exchange documented by HaloBattery (providers/keychron.py) and recorded by ImperaLuna/Nova. The slot
+//    request isn't checked on D026, so the mouse is asked directly.
+//  * Ultra-Link 8K (D028), Link-KM for mice (D029) and TurboLink 8K (D05A): the slots are asked first, as
+//    upstream's keychron driver does, since a keyboard paired to the receiver never answers B3 06. Confirmed
+//    by owners of an M5 8K on D028 (BatteryHub issue #12) and a G6 HE 8K on D05A (BatteryHub issue #18), and
+//    by upstream on an M6 on D029.
+namespace {
+
+constexpr USHORT kVid = 0x3434, kLinkKm = 0xD026;
+constexpr USHORT kSlotM6 = 0xD064;  // M6 / M6S
+constexpr USHORT kSlotQ6Ultra8k = 0x1260;  // keyboard
+
+// Asks the receiver's slots for a connected mouse and sets `mouse` to the pid of the first one.
+bool ConnectedMouse(HidDev& d, USHORT& mouse) {
+    bool found = false;
+    AskHid(d, { 0xB5, 0x03 }, 600, [&](const std::vector<BYTE>& r) {
+        if (r.size() < 18 || r[0] != 0xB6 || r[1] != 0x03) return false;
+        for (int off : { 3, 8, 13 }) {
+            USHORT vid = (USHORT)(r[off] | (r[off + 1] << 8)), pid = (USHORT)(r[off + 2] | (r[off + 3] << 8));
+            if (found || !vid || !r[off + 4] || pid == kSlotQ6Ultra8k) continue;
+            mouse = pid;
+            found = true;
+        }
         return true;
     });
-    if (answered) ctx.out.push_back(s);
+    return found;
+}
+
+}  // namespace
+
+void PollKeychron(PollContext& ctx) {
+    for (USHORT pid : { kLinkKm, (USHORT)0xD028, (USHORT)0xD029, (USHORT)0xD05A }) {
+        if (ctx.IsClaimed(kVid, pid)) continue;
+        auto colls = ctx.Find(kVid, pid, [](const HidColl& c) {
+            return c.page() == 0xFFC1 && c.usage() == 0x0001 && c.inLen() == 64 && c.outLen() == 64;
+        });
+        if (colls.empty()) continue;
+        ctx.Claim(kVid, pid);
+        HidDev d;
+        if (!d.Open(*colls[0])) continue;
+        USHORT mouse = 0;
+        if (pid != kLinkKm && !ConnectedMouse(d, mouse)) continue;
+        DeviceStatus s;
+        s.key = L"keychron:" + Hex4(pid);
+        s.name = mouse == kSlotM6 ? L"Keychron M6" : L"Keychron mouse";
+        s.kind = DeviceKind::Mouse;
+        s.via = L"2.4 GHz receiver";
+        s.graceSec = 1800;
+        bool answered = AskHid(d, { 0xB3, 0x06 }, 600, [&](const std::vector<BYTE>& r) {
+            if (r.size() < 21 || r[0] != 0xB4 || r[1] != 0x06) return false;
+            int level = r[20] & 0x7F;
+            if (level < 1 || level > 100) return false;
+            s.percent = level;
+            s.charging = (r[20] & 0x80) != 0;
+            return true;
+        });
+        if (answered) ctx.out.push_back(s);
+    }
 }
 
 }
