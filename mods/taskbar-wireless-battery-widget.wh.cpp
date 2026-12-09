@@ -7036,7 +7036,7 @@ bool IsKnown(USHORT vid, USHORT pid) {
                 default:
                     return false;
             }
-        case 0x373B: return pid == 0x1085 || pid == 0x1272;  // ATK VXE R1 SE+ receiver, R1 Pro cable
+       case 0x373B: return pid == 0x1085 || pid == 0x1272 || pid == 0x11FE;  // ATK VXE R1 SE+ receiver, R1 Pro cable
         case 0x3770: return pid == 0x0200;  // Hitscan Hyperlight
         case 0x3710: return pid == 0x5406 || pid == 0x3510;  // Pulsar XS-1 8K Dongle, X2N CrazyLight cable
         case 0x35BB: return pid == 0xD3FA || pid == 0xD3FB || pid == 0xD3FC || pid == 0xD3FD;  // HECATE mice
