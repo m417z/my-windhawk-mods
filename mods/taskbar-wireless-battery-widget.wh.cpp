@@ -7019,6 +7019,10 @@ namespace wb_driver_kysona {
 // Ultimate, BatteryHub issues #492 and #4283), 11D9 (A9 Air, F1 Ultimate 2.0; its cable 11E4, BatteryHub
 // issue #3481) and 11FE (A9 Ultra Max 2, my-windhawk-mods#129). 111A (A9 Ultra, BatteryHub device request
 // #3178, untested) lists the same collections.
+// Other Compx receivers BatteryHub reads with it: 3554:F512, shared by the Chimera V2, Talan Aero and Nova
+// Ergo (BatteryHub issue #112), F503 (VGN, issue #3218), F527 (Zaopin, upstream's docs/zaopin_8k_receiver.md),
+// the SCYROX 8K dongle F5F7 and V6 cable F5F6 (BatteryHub PR #145; a VARO V1 on F5F7 reads as asleep, issue
+// #2929) and MADLIONS' 373B:1040 ("MAD 8K DONGLE", issues #85 and #205).
 // HECATE (Edifier) mice: dongle 35BB:D3FB, mouse over cable D3FA / D3FC / D3FD (HECATE Connect's
 // Config.ini). HECATE headsets on 35BB speak something else and are never sent these frames.
 // Reference: Linux drivers/hid/hid-kysona.c (Lode Willems) and the hid-pulsar patch discussion;
@@ -7036,6 +7040,8 @@ bool IsKnown(USHORT vid, USHORT pid) {
                 case 0xF55D: case 0xF55E:               // Redragon
                 case 0xF58A: case 0xF58C: case 0xF58E: case 0xF58F: case 0xF505: case 0xF506:  // VXE R1
                 case 0xFB43: case 0xFB44:               // Attack Shark R11 Ultra
+                case 0xF512: case 0xF503: case 0xF527:  // Chimera V2 / Talan Aero / Nova Ergo, VGN, Zaopin
+                case 0xF5F7: case 0xF5F6:               // SCYROX 8K dongle, V6 cable
                     return true;
                 default:
                     return false;
@@ -7045,6 +7051,7 @@ bool IsKnown(USHORT vid, USHORT pid) {
                 case 0x1085: case 0x1272:  // VXE R1 SE+ receiver, R1 Pro cable
                 case 0x1278: case 0x11D9: case 0x11FE: case 0x111A:  // 8K receivers
                 case 0x11E4:  // F1 Ultimate 2.0 cable
+                case 0x1040:  // MADLIONS 8K receiver
                     return true;
                 default:
                     return false;
@@ -7113,7 +7120,7 @@ bool IsCable(USHORT vid, USHORT pid) {
     // (pid lists in bbb.pulsar.gg/cMouse/cfg.json; 3510 = X2N CrazyLight verified).
     bool pulsar_cable = vid == 0x3710 && (pid >> 12) != 5;
     return (vid == 0x33E4 && GWolvesIsCable(pid)) || (vid == 0x35BB && (pid == 0xD3FA || pid == 0xD3FC || pid == 0xD3FD)) ||
-           pulsar_cable || (vid == 0x3554 && (pid == 0xF55E || pid == 0xF507 || pid == 0xF57D || pid == 0xFB43)) ||
+           pulsar_cable || (vid == 0x3554 && (pid == 0xF55E || pid == 0xF507 || pid == 0xF57D || pid == 0xFB43 || pid == 0xF5F6)) ||
            (vid == 0x373B && pid == 0x11E4) || IsVxeCable(vid, pid);
 }
 
@@ -7144,6 +7151,9 @@ std::wstring CleanName(std::wstring n, USHORT vid, USHORT pid) {
     if (IsRedragon(vid, pid)) return L"Redragon wireless mouse";  // shared by several models
     if (IsVxeR1(vid, pid)) return L"VXE Dragonfly R1";  // the receivers call themselves "VXE NordicMouse 1K Dongle" etc.
     if (IsR11Ultra(vid, pid)) return L"Attack Shark R11 Ultra";
+    // Shared receivers that only call themselves "2.4G Wireless Receiver" / "Compx 2.4G Wireless 8K Receiver".
+    if (vid == 0x3554 && (pid == 0xF512 || pid == 0xF527)) return L"Wireless mouse";
+    if (vid == 0x373B && pid == 0x1040) return L"MADLIONS mouse";  // "MAD 8K DONGLE"
     for (const wchar_t* suffix : { L" Dongle", L" Receiver", L" 2.4G", L" Wireless Receiver" }) {
         size_t l = wcslen(suffix);
         if (n.size() > l && n.compare(n.size() - l, l, suffix) == 0) n = n.substr(0, n.size() - l);
