@@ -122,6 +122,8 @@ number when both are configured.
 #undef GetCurrentTime
 
 #include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.UI.Input.h>
+#include <winrt/Windows.UI.Xaml.Input.h>
 #include <winrt/Windows.UI.Xaml.Media.Animation.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
 #include <winrt/Windows.UI.Xaml.h>
@@ -864,11 +866,136 @@ void SetFlowDirection(FrameworkElement element,
     }
 }
 
+// A toast's drag track is about its width, and a drag past half of it
+// dismisses the toast. A vertical drag is scaled to fit the toast's height, and
+// its storyboard is scaled back, so that the toast follows the pointer.
+constexpr float kVerticalDragScale = 2;
+
+std::atomic<DWORD> g_toastThreadId;
+std::atomic<bool> g_toastDragHooked;
+
+bool IsVerticalDragOnToastThread(bool* fromTop) {
+    DWORD toastThreadId = g_toastThreadId;
+    if (!toastThreadId || toastThreadId != GetCurrentThreadId()) {
+        return false;
+    }
+
+    std::optional<AnimationDirection> direction = GetAnimationDirection();
+    *fromTop = direction == AnimationDirection::fromTop;
+    return direction == AnimationDirection::fromTop ||
+           direction == AnimationDirection::fromBottom;
+}
+
+using ManipulationDeltaRoutedEventArgs_get_Cumulative_t =
+    int32_t(WINAPI*)(void* pThis,
+                     winrt::Windows::UI::Input::ManipulationDelta* value);
+ManipulationDeltaRoutedEventArgs_get_Cumulative_t
+    ManipulationDeltaRoutedEventArgs_get_Cumulative_Original;
+int32_t WINAPI ManipulationDeltaRoutedEventArgs_get_Cumulative_Hook(
+    void* pThis,
+    winrt::Windows::UI::Input::ManipulationDelta* value) {
+    int32_t ret =
+        ManipulationDeltaRoutedEventArgs_get_Cumulative_Original(pThis, value);
+
+    // The toast only handles a rightward drag, so a drag toward the slide edge
+    // is reported as one.
+    bool fromTop;
+    if (ret >= 0 && value && IsVerticalDragOnToastThread(&fromTop)) {
+        auto translation = value->Translation;
+        float towardEdge = fromTop ? -translation.Y : translation.Y;
+        value->Translation = {towardEdge * kVerticalDragScale, translation.X};
+    }
+
+    return ret;
+}
+
+using Storyboard_Begin_t = int32_t(WINAPI*)(void* pThis);
+Storyboard_Begin_t Storyboard_Begin_Original;
+int32_t WINAPI Storyboard_Begin_Hook(void* pThis) {
+    // The toast builds its drag storyboard in code, with this property path.
+    constexpr std::wstring_view kDragTranslateX = L"CompositeTransform.TranslateX";
+    constexpr WCHAR kDragTranslateY[] = L"CompositeTransform.TranslateY";
+
+    bool fromTop;
+    if (IsVerticalDragOnToastThread(&fromTop)) {
+        try {
+            Media::Animation::Storyboard storyboard{nullptr};
+            winrt::copy_from_abi(storyboard, pThis);
+
+            double factor = (fromTop ? -1 : 1) / kVerticalDragScale;
+
+            for (auto timeline : storyboard.Children()) {
+                if (Media::Animation::Storyboard::GetTargetProperty(
+                        timeline) != kDragTranslateX) {
+                    continue;
+                }
+
+                Media::Animation::Storyboard::SetTargetProperty(
+                    timeline, kDragTranslateY);
+
+                if (auto animation =
+                        timeline.try_as<Media::Animation::DoubleAnimation>()) {
+                    if (auto from = animation.From()) {
+                        animation.From(from.Value() * factor);
+                    }
+                    if (auto to = animation.To()) {
+                        animation.To(to.Value() * factor);
+                    }
+                } else if (auto keyFrameAnimation = timeline.try_as<
+                               Media::Animation::
+                                   DoubleAnimationUsingKeyFrames>()) {
+                    for (auto keyFrame : keyFrameAnimation.KeyFrames()) {
+                        keyFrame.Value(keyFrame.Value() * factor);
+                    }
+                }
+            }
+        } catch (...) {
+            HRESULT hr = winrt::to_hresult();
+            Wh_Log(L"Error %08X", hr);
+        }
+    }
+
+    return Storyboard_Begin_Original(pThis);
+}
+
+// The methods are found in the vtables of objects that can only be created on
+// a XAML thread. The slots follow the 6 slots of IInspectable, see
+// winrt/impl/Windows.UI.Xaml.Media.Animation.0.h and
+// winrt/impl/Windows.UI.Xaml.Input.0.h.
+void HookToastDrag() {
+    constexpr int kStoryboardBeginSlot = 9;
+    constexpr int kManipulationDeltaArgsCumulativeSlot = 10;
+
+    if (g_unloading || g_toastDragHooked.exchange(true)) {
+        return;
+    }
+
+    Media::Animation::Storyboard storyboard;
+    Input::ManipulationDeltaRoutedEventArgs deltaArgs;
+
+    void** storyboardVtable =
+        *reinterpret_cast<void***>(winrt::get_abi(storyboard));
+    void** deltaArgsVtable =
+        *reinterpret_cast<void***>(winrt::get_abi(deltaArgs));
+
+    WindhawkUtils::SetFunctionHook(
+        reinterpret_cast<Storyboard_Begin_t>(
+            storyboardVtable[kStoryboardBeginSlot]),
+        Storyboard_Begin_Hook, &Storyboard_Begin_Original);
+    WindhawkUtils::SetFunctionHook(
+        reinterpret_cast<ManipulationDeltaRoutedEventArgs_get_Cumulative_t>(
+            deltaArgsVtable[kManipulationDeltaArgsCumulativeSlot]),
+        ManipulationDeltaRoutedEventArgs_get_Cumulative_Hook,
+        &ManipulationDeltaRoutedEventArgs_get_Cumulative_Original);
+
+    Wh_ApplyHookOperations();
+}
+
 // Toasts slide in and are dragged out along the X axis of their toast view,
 // which is mirrored when the view is right-to-left. To slide in from the left,
 // the toast views are made right-to-left, and their content keeps the system
 // flow direction. To slide in from the top or bottom, the slide animations are
-// moved to the Y axis, and dragging stays native.
+// moved to the Y axis, and so is dragging.
 void UpdateToastStyle() {
     FrameworkElement toastCenterView = nullptr;
     FrameworkElement toastCenterGrid = nullptr;
@@ -876,6 +1003,9 @@ void UpdateToastStyle() {
         Wh_Log(L"Failed to find toast center elements");
         return;
     }
+
+    g_toastThreadId = GetCurrentThreadId();
+    HookToastDrag();
 
     ApplyVerticalAlignment(toastCenterView);
     RemoveLegacyRotation(toastCenterGrid);
