@@ -95,7 +95,8 @@ be used:
     backed by RAM or the page file).
   * `%ram_committed_used%` - used committed RAM amount in GB.
   * `%ram_committed_total%` - total committed RAM amount in GB.
-  * `%gpu%` - GPU usage.
+  * `%gpu%` - GPU usage. On supported NVIDIA adapters this includes CUDA
+    workloads, using the utilization reported by the driver.
   * `%vram%` - VRAM usage as a percentage of total dedicated VRAM.
   * `%vram_used%` - used dedicated VRAM amount in GB.
   * `%vram_total%` - total dedicated VRAM amount in GB.
@@ -2348,6 +2349,7 @@ struct DxgiAdapterInfo {
     std::wstring description;
     std::wstring luid;
     LUID luidValue;
+    UINT vendorId;
     SIZE_T dedicated_video_memory;
     SIZE_T shared_system_memory;
 };
@@ -2415,9 +2417,12 @@ std::optional<DxgiAdapterInfo> GetDxgiAdapterInfo(PCWSTR gpu_name, bool quiet) {
                best_desc.AdapterLuid.LowPart);
 
     g_dxgiAdapterInfo = DxgiAdapterInfo{
-        best_desc.Description,        luid_str,
-        best_desc.AdapterLuid,        best_desc.DedicatedVideoMemory,
-        best_desc.SharedSystemMemory,
+        .description = best_desc.Description,
+        .luid = luid_str,
+        .luidValue = best_desc.AdapterLuid,
+        .vendorId = best_desc.VendorId,
+        .dedicated_video_memory = best_desc.DedicatedVideoMemory,
+        .shared_system_memory = best_desc.SharedSystemMemory,
     };
 
     return g_dxgiAdapterInfo;
@@ -2428,6 +2433,124 @@ std::optional<DxgiAdapterInfo> GetDxgiAdapterInfo(PCWSTR gpu_name, bool quiet) {
 void InvalidateDxgiAdapterInfo() {
     g_dxgiAdapterInfoGpuName.reset();
 }
+
+// The Windows GPU Engine counters can stay idle during CUDA workloads. Read
+// NVIDIA's GPU utilization domain for the same adapter that supplies VRAM.
+// The small V1 ABI definitions and interface IDs are from NVIDIA's public
+// nvapi.h and nvapi_interface.h, so building the mod doesn't require the SDK.
+class NvidiaGpuUsage {
+   public:
+    std::optional<double> Read(LUID luid) {
+        if (!luid_ || luid_->LowPart != luid.LowPart ||
+            luid_->HighPart != luid.HighPart) {
+            Reset();
+            luid_ = luid;
+            Bind(luid);
+        }
+        if (!gpu_) {
+            return std::nullopt;
+        }
+
+        DynamicPstates states{};
+        states.version = sizeof(states) | (1U << 16);
+        int status = getPstates_(gpu_, &states);
+        if (status == -10) {  // NVAPI_HANDLE_INVALIDATED
+            Reset();
+            InvalidateDxgiAdapterInfo();
+        }
+        // The first domain measures GPU core activity, including compute.
+        const auto& core = states.utilization[0];
+        if (status != 0 || !(core.present & 1) || core.percentage > 100) {
+            return std::nullopt;
+        }
+        return core.percentage;
+    }
+
+    void Reset() {
+        if (unload_) {
+            unload_();
+        }
+        if (module_) {
+            FreeLibrary(module_);
+        }
+        luid_.reset();
+        module_ = nullptr;
+        unload_ = nullptr;
+        getPstates_ = nullptr;
+        gpu_ = nullptr;
+    }
+
+   private:
+    struct LogicalGpuData {
+        UINT version;
+        LUID* osAdapterId;
+        UINT physicalGpuCount;
+        void* physicalGpus[64];
+        UINT reserved[8];
+    };
+    struct DynamicPstates {
+        UINT version;
+        UINT flags;
+        struct {
+            UINT present;
+            UINT percentage;
+        } utilization[8];
+    };
+
+    void Bind(LUID luid) {
+        module_ = LoadLibraryExW(L"nvapi64.dll", nullptr,
+                                 LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!module_) {
+            return;
+        }
+        auto query = reinterpret_cast<void* (*)(UINT)>(
+            GetProcAddress(module_, "nvapi_QueryInterface"));
+        if (!query) {
+            return;
+        }
+        auto initialize = reinterpret_cast<int (*)()>(query(0x0150E828));
+        auto unload = reinterpret_cast<int (*)()>(query(0xD22BDD7E));
+        auto enumLogicalGpus =
+            reinterpret_cast<int (*)(void**, UINT*)>(query(0x48B3EA59));
+        auto getLogicalGpuInfo =
+            reinterpret_cast<int (*)(void*, LogicalGpuData*)>(query(0x842B066E));
+        getPstates_ = reinterpret_cast<decltype(getPstates_)>(query(0x60DED2ED));
+        if (!initialize || !unload || !enumLogicalGpus || !getLogicalGpuInfo ||
+            !getPstates_ || initialize() != 0) {
+            return;
+        }
+        unload_ = unload;
+
+        void* logicalGpus[64];
+        UINT count = 0;
+        if (enumLogicalGpus(logicalGpus, &count) != 0) {
+            return;
+        }
+        for (UINT i = 0; i < count; i++) {
+            LUID adapterId{};
+            LogicalGpuData data{};
+            data.version = sizeof(data) | (1U << 16);
+            data.osAdapterId = &adapterId;
+            if (getLogicalGpuInfo(logicalGpus[i], &data) == 0 &&
+                adapterId.LowPart == luid.LowPart &&
+                adapterId.HighPart == luid.HighPart) {
+                // Keep using Windows counters for linked multi-GPU adapters.
+                if (data.physicalGpuCount == 1) {
+                    gpu_ = data.physicalGpus[0];
+                }
+                break;
+            }
+        }
+    }
+
+    std::optional<LUID> luid_;
+    HMODULE module_ = nullptr;
+    int (*unload_)() = nullptr;
+    int (*getPstates_)(void*, DynamicPstates*) = nullptr;
+    void* gpu_ = nullptr;
+};
+
+NvidiaGpuUsage g_nvidiaGpuUsage;
 
 // Invalidates the cached adapter info if D3DKMT no longer recognizes its LUID.
 // This is much cheaper than enumerating the adapters again.
@@ -3327,6 +3450,7 @@ void DataCollectionSessionInit() {
 }
 
 void DataCollectionSessionUninit() {
+    g_nvidiaGpuUsage.Reset();
     g_dataCollectionSession.reset();
     g_dataCollectionLastFormatIndex = 0;
     g_dataCollectionPatternUsed = false;
@@ -3909,11 +4033,15 @@ PCWSTR GetGpuFormatted() {
     DataCollectionSampleIfNeeded();
     return GetMetricFormatted(g_gpuFormatted, [](PWSTR buffer,
                                                  size_t bufferSize) {
-        if (!g_dataCollectionSession) {
-            return false;
+        auto info = GetDxgiAdapterInfo(g_settings.dataCollection.gpuAdapterName,
+                                       true);
+        std::optional<double> val;
+        if (info && info->vendorId == 0x10DE) {
+            val = g_nvidiaGpuUsage.Read(info->luidValue);
         }
-        std::optional<double> val =
-            g_dataCollectionSession->QueryData(MetricType::kGpuUsage);
+        if (!val && g_dataCollectionSession) {
+            val = g_dataCollectionSession->QueryData(MetricType::kGpuUsage);
+        }
         if (!val) {
             return false;
         }
