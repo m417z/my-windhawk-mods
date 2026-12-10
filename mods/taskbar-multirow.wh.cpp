@@ -170,6 +170,13 @@ std::unordered_map<void*, TaskbarState> g_taskbarState;
 thread_local TaskbarState* g_layoutPassTaskbarState;
 thread_local bool g_layoutPassChangedMargin;
 
+// Calculated once per layout pass, as each takes a walk over all items. What
+// they depend on stays the same for the pass, except for the slots of the
+// full-height items, which the layout arranges first. Their length is
+// calculated again after each of them.
+thread_local std::optional<double> g_layoutPassLengthWithoutExtent;
+thread_local std::optional<double> g_layoutPassFullHeightItemsLength;
+
 // Only one taskbar item can be dragged at a time.
 struct {
     bool active;
@@ -1540,17 +1547,27 @@ HRESULT WINAPI IUIElement_Arrange_Hook(void* pThis,
             RestoreSearchBoxIfShrunk(searchBoxRootPanel);
         }
 
+        g_layoutPassFullHeightItemsLength.reset();
         return original();
     }
 
-    double fullHeightItemsLength =
-        GetFullHeightItemsLength(taskbarFrameRepeater, vertical);
+    if (!g_layoutPassLengthWithoutExtent) {
+        double length;
+        if (!GetLengthWithoutExtent(xamlRootContent, vertical, &length)) {
+            return original();
+        }
 
-    double lengthWithoutExtent;
-    if (!GetLengthWithoutExtent(xamlRootContent, vertical,
-                                &lengthWithoutExtent)) {
-        return original();
+        g_layoutPassLengthWithoutExtent = length;
     }
+
+    double lengthWithoutExtent = *g_layoutPassLengthWithoutExtent;
+
+    if (!g_layoutPassFullHeightItemsLength) {
+        g_layoutPassFullHeightItemsLength =
+            GetFullHeightItemsLength(taskbarFrameRepeater, vertical);
+    }
+
+    double fullHeightItemsLength = *g_layoutPassFullHeightItemsLength;
 
     if (!(lengthWithoutExtent > 0)) {
         Wh_Log(L"Skipping, lengthWithoutExtent=%f", lengthWithoutExtent);
@@ -1658,6 +1675,8 @@ HRESULT WINAPI TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride_Hook(
     g_taskbarCollapsibleLayoutSize = size;
     g_layoutPassTaskbarState = nullptr;
     g_layoutPassChangedMargin = false;
+    g_layoutPassLengthWithoutExtent.reset();
+    g_layoutPassFullHeightItemsLength.reset();
 
     std::erase_if(g_arrangedItems,
                   [](const auto& item) { return !item.second.element.get(); });
