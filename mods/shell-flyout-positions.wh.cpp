@@ -63,6 +63,15 @@ typing, and keeps its Windows default position when opened by itself, such as
 with Win+S or the taskbar search box. It can also be positioned independently
 with the same options as the Start menu, in which case the position applies
 however the search menu is opened.
+
+## New Windows Search experience
+
+The [new Windows Search
+experience](https://blogs.windows.com/windows-insider/2026/10/07/from-searching-to-doing-building-a-faster-more-streamlined-windows-search/),
+rolling out to Windows Insiders, replaces the search menu when search is opened
+from the taskbar, such as with Win+S or the taskbar search box. It can be
+positioned with the same options as the Start menu, or like the search menu when
+opened by itself.
 */
 // ==/WindhawkModReadme==
 
@@ -166,6 +175,43 @@ however the search menu is opened.
     $description: >-
       A positive value moves the element down, a negative value moves it up
   $name: Search menu
+- newSearchExperience:
+  - horizontalAlignment: windowsDefault
+    $name: Horizontal alignment
+    $description: >-
+      If "Same as search menu" is selected, the horizontal shift below is
+      ignored, and the search menu position for when it's opened by itself is
+      used
+    $options:
+    - windowsDefault: Windows default
+    - left: Left
+    - center: Center
+    - right: Right
+    - startButtonLeft: Left-aligned to the Start button
+    - startButtonCenter: Center-aligned to the Start button
+    - startButtonRight: Right-aligned to the Start button
+    - same: Same as search menu
+  - horizontalShift: 0
+    $name: Horizontal shift
+    $description: >-
+      A positive value moves the element to the right, a negative value moves it
+      to the left
+  - verticalAlignment: windowsDefault
+    $name: Vertical alignment
+    $description: >-
+      If "Same as search menu" is selected, the vertical shift below is ignored,
+      and the search menu position for when it's opened by itself is used
+    $options:
+    - windowsDefault: Windows default
+    - bottom: Bottom
+    - center: Center
+    - top: Top
+    - same: Same as search menu
+  - verticalShift: 0
+    $name: Vertical shift
+    $description: >-
+      A positive value moves the element down, a negative value moves it up
+  $name: New Windows Search experience
 */
 // ==/WindhawkModSettings==
 
@@ -188,6 +234,11 @@ however the search menu is opened.
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
 #include <winrt/Windows.UI.Xaml.h>
+
+#include <winrt/Microsoft.UI.Xaml.Controls.h>
+#include <winrt/Microsoft.UI.Xaml.Input.h>
+#include <winrt/Microsoft.UI.Xaml.Media.h>
+#include <winrt/Microsoft.UI.Xaml.h>
 
 #include <algorithm>
 #include <atomic>
@@ -246,6 +297,7 @@ struct {
     StartMenuSettings searchMenuFromStartMenu;
     // The search menu opened by itself, e.g. with Win+S.
     StartMenuSettings searchMenu;
+    StartMenuSettings newSearchExperience;
 } g_settings;
 
 enum class Target {
@@ -819,7 +871,10 @@ std::optional<RECT> GetStartWindowBounds(HWND hTaskbarWnd) {
     return rc;
 }
 
-std::optional<RECT> GetStartButtonBoundsForMonitor(HMONITOR monitor) {
+// The bounds are extended horizontally by `shadowSize` (in DIPs) to account for
+// the shadows of the aligned element.
+std::optional<RECT> GetStartButtonBoundsForMonitor(HMONITOR monitor,
+                                                   int shadowSize = 10) {
     HWND hTaskbarWnd = GetTaskbarForMonitor(monitor);
     if (!hTaskbarWnd) {
         return std::nullopt;
@@ -837,9 +892,8 @@ std::optional<RECT> GetStartButtonBoundsForMonitor(HMONITOR monitor) {
     UINT monitorDpiY = 96;
     GetDpiForMonitor(monitor, MDT_DEFAULT, &monitorDpiX, &monitorDpiY);
 
-    // Extend the bounding rectangle to account for the Start menu shadows.
-    boundingRect->left -= MulDiv(10, monitorDpiX, 96);
-    boundingRect->right += MulDiv(10, monitorDpiX, 96);
+    boundingRect->left -= MulDiv(shadowSize, monitorDpiX, 96);
+    boundingRect->right += MulDiv(shadowSize, monitorDpiX, 96);
     return boundingRect;
 }
 
@@ -2077,6 +2131,463 @@ BOOL WINAPI SetWindowPos_Hook(HWND hWnd,
 
 }  // namespace CoreWindowUI
 
+// The new Windows Search experience is WinUI 3 content in a window which covers
+// the monitor. The functions below run on the window's thread.
+namespace NewSearchUI {
+
+namespace mux = winrt::Microsoft::UI::Xaml;
+
+HWND g_searchWnd;
+winrt::event_token g_gotFocusToken;
+bool g_inApplyStyle;
+std::optional<RECT> g_startButtonBounds;
+winrt::weak_ref<mux::FrameworkElement> g_rootGridWeakRef;
+winrt::weak_ref<mux::FrameworkElement> g_clippingAnchorWeakRef;
+int64_t g_rootGridMarginPropertyChangedToken;
+int64_t g_horizontalAlignmentPropertyChangedToken;
+int64_t g_verticalAlignmentPropertyChangedToken;
+int64_t g_marginPropertyChangedToken;
+winrt::event_token g_sizeChangedToken;
+std::optional<mux::HorizontalAlignment> g_previousHorizontalAlignment;
+std::optional<mux::VerticalAlignment> g_previousVerticalAlignment;
+std::optional<mux::Thickness> g_previousMargin;
+
+bool IsSearchWindow(HWND hWnd) {
+    DWORD processId = 0;
+    if (!GetWindowThreadProcessId(hWnd, &processId) ||
+        processId != GetCurrentProcessId()) {
+        return false;
+    }
+
+    WCHAR szClassName[32];
+    return GetClassName(hWnd, szClassName, ARRAYSIZE(szClassName)) &&
+           _wcsicmp(szClassName, L"ShellUXFrameWindowClass") == 0;
+}
+
+mux::FrameworkElement FindChildByName(mux::FrameworkElement element,
+                                      PCWSTR name) {
+    int childrenCount = mux::Media::VisualTreeHelper::GetChildrenCount(element);
+    for (int i = 0; i < childrenCount; i++) {
+        auto child = mux::Media::VisualTreeHelper::GetChild(element, i)
+                         .try_as<mux::FrameworkElement>();
+        if (child && child.Name() == name) {
+            return child;
+        }
+    }
+
+    return nullptr;
+}
+
+bool IsStartButtonAlignment(StartMenuHorizontalAlignment alignment) {
+    return alignment == StartMenuHorizontalAlignment::startButtonLeft ||
+           alignment == StartMenuHorizontalAlignment::startButtonCenter ||
+           alignment == StartMenuHorizontalAlignment::startButtonRight;
+}
+
+// The panel is the clipping anchor, which is aligned within the root grid. The
+// root grid covers the window, except for the margins which the search sets
+// to keep clear of the taskbar. The anchor's padding holds the panel's shadow.
+void ApplyStyleToElements(mux::FrameworkElement rootGrid,
+                          mux::FrameworkElement clippingAnchor,
+                          bool refreshStartButtonBounds) {
+    const StartMenuSettings& settings = g_settings.newSearchExperience;
+
+    bool restoreHorizontal = g_unloading || IsHorizontalDefault(settings);
+    bool restoreVertical = g_unloading || IsVerticalDefault(settings);
+
+    if (restoreHorizontal && restoreVertical) {
+        if (g_previousHorizontalAlignment) {
+            clippingAnchor.HorizontalAlignment(*g_previousHorizontalAlignment);
+            g_previousHorizontalAlignment.reset();
+        }
+        if (g_previousVerticalAlignment) {
+            clippingAnchor.VerticalAlignment(*g_previousVerticalAlignment);
+            g_previousVerticalAlignment.reset();
+        }
+        if (g_previousMargin) {
+            clippingAnchor.Margin(*g_previousMargin);
+            g_previousMargin.reset();
+        }
+        return;
+    }
+
+    if (!g_previousHorizontalAlignment) {
+        g_previousHorizontalAlignment = clippingAnchor.HorizontalAlignment();
+    }
+    if (!g_previousVerticalAlignment) {
+        g_previousVerticalAlignment = clippingAnchor.VerticalAlignment();
+    }
+    if (!g_previousMargin) {
+        g_previousMargin = clippingAnchor.Margin();
+    }
+
+    HMONITOR monitor = MonitorFromWindow(g_searchWnd, MONITOR_DEFAULTTONEAREST);
+
+    MONITORINFO monitorInfo{
+        .cbSize = sizeof(MONITORINFO),
+    };
+    GetMonitorInfo(monitor, &monitorInfo);
+
+    UINT monitorDpiX = 96;
+    UINT monitorDpiY = 96;
+    GetDpiForMonitor(monitor, MDT_DEFAULT, &monitorDpiX, &monitorDpiY);
+    double scale = monitorDpiX / 96.0;
+
+    RECT windowRect;
+    if (!GetWindowRect(g_searchWnd, &windowRect)) {
+        return;
+    }
+
+    // The geometry is taken from the window rather than from the XAML layout,
+    // which catches up with a move to another monitor only later.
+    mux::Thickness rootGridMargin = rootGrid.Margin();
+    double rootWidth = (windowRect.right - windowRect.left) / scale -
+                       rootGridMargin.Left - rootGridMargin.Right;
+    double rootHeight = (windowRect.bottom - windowRect.top) / scale -
+                        rootGridMargin.Top - rootGridMargin.Bottom;
+
+    // The work area relative to the root grid.
+    double workLeft = (monitorInfo.rcWork.left - windowRect.left) / scale -
+                      rootGridMargin.Left;
+    double workTop =
+        (monitorInfo.rcWork.top - windowRect.top) / scale - rootGridMargin.Top;
+    double workRight = (monitorInfo.rcWork.right - windowRect.left) / scale -
+                       rootGridMargin.Left;
+    double workBottom = (monitorInfo.rcWork.bottom - windowRect.top) / scale -
+                        rootGridMargin.Top;
+
+    mux::Thickness padding{};
+    if (auto grid = clippingAnchor.try_as<mux::Controls::Grid>()) {
+        padding = grid.Padding();
+    }
+
+    // The gap between the panel and the work area edge, as between the panel
+    // and the taskbar by default.
+    constexpr double kMargin = 12;
+
+    mux::HorizontalAlignment horizontalAlignment =
+        *g_previousHorizontalAlignment;
+    mux::VerticalAlignment verticalAlignment = *g_previousVerticalAlignment;
+    mux::Thickness margin = *g_previousMargin;
+
+    if (!restoreHorizontal) {
+        double shift = settings.horizontalShift;
+
+        if (IsStartButtonAlignment(settings.horizontalAlignment) &&
+            (refreshStartButtonBounds || !g_startButtonBounds)) {
+            g_startButtonBounds = GetStartButtonBoundsForMonitor(monitor, 0);
+        }
+
+        switch (settings.horizontalAlignment) {
+            case StartMenuHorizontalAlignment::left:
+                horizontalAlignment = mux::HorizontalAlignment::Left;
+                margin.Left = workLeft + kMargin - padding.Left + shift;
+                margin.Right = 0;
+                break;
+
+            case StartMenuHorizontalAlignment::center:
+                horizontalAlignment = mux::HorizontalAlignment::Center;
+                margin.Left = workLeft - padding.Left + shift;
+                margin.Right = rootWidth - workRight - padding.Right - shift;
+                break;
+
+            case StartMenuHorizontalAlignment::right:
+                horizontalAlignment = mux::HorizontalAlignment::Right;
+                margin.Left = 0;
+                margin.Right =
+                    rootWidth - workRight + kMargin - padding.Right - shift;
+                break;
+
+            case StartMenuHorizontalAlignment::startButtonLeft:
+            case StartMenuHorizontalAlignment::startButtonCenter:
+            case StartMenuHorizontalAlignment::startButtonRight:
+                if (g_startButtonBounds) {
+                    double buttonLeft =
+                        (g_startButtonBounds->left - windowRect.left) / scale -
+                        rootGridMargin.Left;
+                    double buttonRight =
+                        (g_startButtonBounds->right - windowRect.left) / scale -
+                        rootGridMargin.Left;
+                    double panelWidth = clippingAnchor.ActualWidth() -
+                                        padding.Left - padding.Right;
+
+                    double panelLeft;
+                    switch (settings.horizontalAlignment) {
+                        case StartMenuHorizontalAlignment::startButtonCenter:
+                            panelLeft =
+                                (buttonLeft + buttonRight - panelWidth) / 2;
+                            break;
+
+                        case StartMenuHorizontalAlignment::startButtonRight:
+                            panelLeft = buttonRight - panelWidth;
+                            break;
+
+                        default:  // startButtonLeft
+                            panelLeft = buttonLeft;
+                            break;
+                    }
+
+                    panelLeft += shift;
+
+                    // Keep the panel within the monitor work area.
+                    panelLeft =
+                        std::clamp(panelLeft, workLeft,
+                                   std::max(workLeft, workRight - panelWidth));
+
+                    horizontalAlignment = mux::HorizontalAlignment::Left;
+                    margin.Left = panelLeft - padding.Left;
+                    margin.Right = 0;
+                    break;
+                }
+                [[fallthrough]];
+
+            case StartMenuHorizontalAlignment::windowsDefault:
+                margin.Left += shift;
+                margin.Right -= shift;
+                break;
+        }
+    }
+
+    if (!restoreVertical) {
+        double shift = settings.verticalShift;
+
+        switch (settings.verticalAlignment) {
+            case StartMenuVerticalAlignment::windowsDefault:
+                margin.Top += shift;
+                margin.Bottom -= shift;
+                break;
+
+            case StartMenuVerticalAlignment::bottom:
+                verticalAlignment = mux::VerticalAlignment::Bottom;
+                margin.Top = 0;
+                margin.Bottom =
+                    rootHeight - workBottom + kMargin - padding.Bottom - shift;
+                break;
+
+            case StartMenuVerticalAlignment::center:
+                verticalAlignment = mux::VerticalAlignment::Center;
+                margin.Top = workTop - padding.Top + shift;
+                margin.Bottom =
+                    rootHeight - workBottom - padding.Bottom - shift;
+                break;
+
+            case StartMenuVerticalAlignment::top:
+                verticalAlignment = mux::VerticalAlignment::Top;
+                margin.Top = workTop + kMargin - padding.Top + shift;
+                margin.Bottom = 0;
+                break;
+        }
+    }
+
+    Wh_Log(L"Setting the new search alignment to %d,%d, margin to %f,%f,%f,%f",
+           static_cast<int>(horizontalAlignment),
+           static_cast<int>(verticalAlignment), margin.Left, margin.Top,
+           margin.Right, margin.Bottom);
+
+    clippingAnchor.HorizontalAlignment(horizontalAlignment);
+    clippingAnchor.VerticalAlignment(verticalAlignment);
+    clippingAnchor.Margin(margin);
+}
+
+void ApplyStyle(bool refreshStartButtonBounds) {
+    auto rootGrid = g_rootGridWeakRef.get();
+    auto clippingAnchor = g_clippingAnchorWeakRef.get();
+    if (!rootGrid || !clippingAnchor) {
+        return;
+    }
+
+    g_inApplyStyle = true;
+
+    try {
+        ApplyStyleToElements(rootGrid, clippingAnchor,
+                             refreshStartButtonBounds);
+    } catch (...) {
+        HRESULT hr = winrt::to_hresult();
+        Wh_Log(L"Error %08X", hr);
+    }
+
+    g_inApplyStyle = false;
+}
+
+void OnPropertyChanged(mux::DependencyObject sender,
+                       mux::DependencyProperty property) {
+    if (!g_inApplyStyle) {
+        Wh_Log(L"Re-applying the new search position after a property change");
+        ApplyStyle(false);
+    }
+}
+
+void InitElements(mux::FrameworkElement rootGrid,
+                  mux::FrameworkElement clippingAnchor) {
+    g_rootGridWeakRef = rootGrid;
+    g_clippingAnchorWeakRef = clippingAnchor;
+    g_previousHorizontalAlignment.reset();
+    g_previousVerticalAlignment.reset();
+    g_previousMargin.reset();
+
+    // The search sets the root grid margins for the taskbar of the monitor it
+    // opens on.
+    g_rootGridMarginPropertyChangedToken =
+        rootGrid.RegisterPropertyChangedCallback(
+            mux::FrameworkElement::MarginProperty(), OnPropertyChanged);
+
+    g_horizontalAlignmentPropertyChangedToken =
+        clippingAnchor.RegisterPropertyChangedCallback(
+            mux::FrameworkElement::HorizontalAlignmentProperty(),
+            OnPropertyChanged);
+    g_verticalAlignmentPropertyChangedToken =
+        clippingAnchor.RegisterPropertyChangedCallback(
+            mux::FrameworkElement::VerticalAlignmentProperty(),
+            OnPropertyChanged);
+    g_marginPropertyChangedToken =
+        clippingAnchor.RegisterPropertyChangedCallback(
+            mux::FrameworkElement::MarginProperty(), OnPropertyChanged);
+
+    // The Start button alignments depend on the panel width.
+    g_sizeChangedToken = clippingAnchor.SizeChanged(
+        [](winrt::Windows::Foundation::IInspectable const&,
+           mux::SizeChangedEventArgs const& args) {
+            if (!g_inApplyStyle &&
+                args.NewSize().Width != args.PreviousSize().Width &&
+                IsStartButtonAlignment(
+                    g_settings.newSearchExperience.horizontalAlignment)) {
+                ApplyStyle(false);
+            }
+        });
+}
+
+void UninitElements() {
+    auto rootGrid = g_rootGridWeakRef.get();
+    if (rootGrid && g_rootGridMarginPropertyChangedToken) {
+        rootGrid.UnregisterPropertyChangedCallback(
+            mux::FrameworkElement::MarginProperty(),
+            g_rootGridMarginPropertyChangedToken);
+    }
+
+    auto clippingAnchor = g_clippingAnchorWeakRef.get();
+    if (clippingAnchor && g_marginPropertyChangedToken) {
+        clippingAnchor.UnregisterPropertyChangedCallback(
+            mux::FrameworkElement::HorizontalAlignmentProperty(),
+            g_horizontalAlignmentPropertyChangedToken);
+        clippingAnchor.UnregisterPropertyChangedCallback(
+            mux::FrameworkElement::VerticalAlignmentProperty(),
+            g_verticalAlignmentPropertyChangedToken);
+        clippingAnchor.UnregisterPropertyChangedCallback(
+            mux::FrameworkElement::MarginProperty(),
+            g_marginPropertyChangedToken);
+        clippingAnchor.SizeChanged(g_sizeChangedToken);
+    }
+
+    g_rootGridMarginPropertyChangedToken = 0;
+    g_horizontalAlignmentPropertyChangedToken = 0;
+    g_verticalAlignmentPropertyChangedToken = 0;
+    g_marginPropertyChangedToken = 0;
+    g_sizeChangedToken = {};
+}
+
+// There's no API to get the XAML content of a window, so it's found from the
+// search box, which gets the focus when the search opens.
+void OnGotFocus(mux::Input::FocusManagerGotFocusEventArgs const& args) {
+    if (g_clippingAnchorWeakRef.get()) {
+        return;
+    }
+
+    auto element = args.NewFocusedElement().try_as<mux::UIElement>();
+    if (!element) {
+        return;
+    }
+
+    auto xamlRoot = element.XamlRoot();
+    if (!xamlRoot) {
+        return;
+    }
+
+    auto content = xamlRoot.Content().try_as<mux::FrameworkElement>();
+    if (!content ||
+        winrt::get_class_name(content) != L"RunUX.SystemComposerControl") {
+        return;
+    }
+
+    auto rootGrid = FindChildByName(content, L"RootGrid");
+    auto clippingAnchor =
+        rootGrid ? FindChildByName(rootGrid, L"ClippingAnchor") : nullptr;
+    if (!clippingAnchor) {
+        Wh_Log(L"Failed to find the new search panel");
+        return;
+    }
+
+    Wh_Log(L"Found the new search panel");
+
+    UninitElements();
+    InitElements(rootGrid, clippingAnchor);
+    ApplyStyle(true);
+}
+
+void OnSearchWindowShowing(HWND hWnd) {
+    if (hWnd != g_searchWnd) {
+        if (g_searchWnd && IsWindow(g_searchWnd)) {
+            Wh_Log(L"Ignoring another search window %08X",
+                   (DWORD)(ULONG_PTR)hWnd);
+            return;
+        }
+
+        // The previous window, if any, is gone with its thread and content.
+        g_searchWnd = hWnd;
+        g_gotFocusToken = {};
+        g_rootGridWeakRef = nullptr;
+        g_clippingAnchorWeakRef = nullptr;
+    }
+
+    if (!g_gotFocusToken) {
+        g_gotFocusToken = mux::Input::FocusManager::GotFocus(
+            [](winrt::Windows::Foundation::IInspectable const&,
+               mux::Input::FocusManagerGotFocusEventArgs const& args) {
+                try {
+                    OnGotFocus(args);
+                } catch (...) {
+                    HRESULT hr = winrt::to_hresult();
+                    Wh_Log(L"Error %08X", hr);
+                }
+            });
+    }
+
+    ApplyStyle(true);
+}
+
+void Uninit() {
+    if (g_gotFocusToken) {
+        mux::Input::FocusManager::GotFocus(g_gotFocusToken);
+        g_gotFocusToken = {};
+    }
+
+    UninitElements();
+    ApplyStyle(false);
+
+    g_rootGridWeakRef = nullptr;
+    g_clippingAnchorWeakRef = nullptr;
+}
+
+using ShowWindow_t = decltype(&ShowWindow);
+ShowWindow_t ShowWindow_Original;
+BOOL WINAPI ShowWindow_Hook(HWND hWnd, int nCmdShow) {
+    // The window is positioned on the monitor before it's shown, and its XAML
+    // content can be adjusted before it's rendered.
+    if (nCmdShow != SW_HIDE && IsSearchWindow(hWnd) &&
+        GetWindowThreadProcessId(hWnd, nullptr) == GetCurrentThreadId()) {
+        Wh_Log(L"Showing the new search window %08X", (DWORD)(ULONG_PTR)hWnd);
+        try {
+            OnSearchWindowShowing(hWnd);
+        } catch (...) {
+            HRESULT hr = winrt::to_hresult();
+            Wh_Log(L"Error %08X", hr);
+        }
+    }
+
+    return ShowWindow_Original(hWnd, nCmdShow);
+}
+
+}  // namespace NewSearchUI
+
 std::optional<StartMenuHorizontalAlignment> ParseStartMenuHorizontalAlignment(
     PCWSTR value) {
     if (wcscmp(value, L"windowsDefault") == 0) {
@@ -2224,6 +2735,40 @@ void LoadSettings() {
             g_settings.searchMenu.verticalShift;
     }
     Wh_FreeStringSetting(searchMenuVerticalAlignment);
+
+    // New Windows Search experience settings. An axis that's the same as the
+    // search menu follows the search menu opened by itself.
+    PCWSTR newSearchHorizontalAlignment =
+        Wh_GetStringSetting(L"newSearchExperience.horizontalAlignment");
+    if (wcscmp(newSearchHorizontalAlignment, L"same") == 0) {
+        g_settings.newSearchExperience.horizontalAlignment =
+            g_settings.searchMenu.horizontalAlignment;
+        g_settings.newSearchExperience.horizontalShift =
+            g_settings.searchMenu.horizontalShift;
+    } else {
+        g_settings.newSearchExperience.horizontalAlignment =
+            ParseStartMenuHorizontalAlignment(newSearchHorizontalAlignment)
+                .value_or(StartMenuHorizontalAlignment::windowsDefault);
+        g_settings.newSearchExperience.horizontalShift =
+            Wh_GetIntSetting(L"newSearchExperience.horizontalShift");
+    }
+    Wh_FreeStringSetting(newSearchHorizontalAlignment);
+
+    PCWSTR newSearchVerticalAlignment =
+        Wh_GetStringSetting(L"newSearchExperience.verticalAlignment");
+    if (wcscmp(newSearchVerticalAlignment, L"same") == 0) {
+        g_settings.newSearchExperience.verticalAlignment =
+            g_settings.searchMenu.verticalAlignment;
+        g_settings.newSearchExperience.verticalShift =
+            g_settings.searchMenu.verticalShift;
+    } else {
+        g_settings.newSearchExperience.verticalAlignment =
+            ParseStartMenuVerticalAlignment(newSearchVerticalAlignment)
+                .value_or(StartMenuVerticalAlignment::windowsDefault);
+        g_settings.newSearchExperience.verticalShift =
+            Wh_GetIntSetting(L"newSearchExperience.verticalShift");
+    }
+    Wh_FreeStringSetting(newSearchVerticalAlignment);
 }
 
 bool NeedsToBeLoaded() {
@@ -2236,6 +2781,10 @@ bool NeedsToBeLoaded() {
         !IsVerticalDefault(g_settings.searchMenuFromStartMenu) ||
         !IsHorizontalDefault(g_settings.searchMenu) ||
         !IsVerticalDefault(g_settings.searchMenu);
+
+    bool newSearchNeedsAdjustment =
+        !IsHorizontalDefault(g_settings.newSearchExperience) ||
+        !IsVerticalDefault(g_settings.newSearchExperience);
 
     bool notificationCenterNeedsAdjustment =
         g_settings.notificationCenter.horizontalAlignment !=
@@ -2258,9 +2807,10 @@ bool NeedsToBeLoaded() {
             return startMenuNeedsAdjustment;
 
         case Target::ShellExperienceHost:
-        case Target::ShellHost:
-            // Only the action center flyout is positioned from these processes.
             return actionCenterNeedsAdjustment;
+
+        case Target::ShellHost:
+            return actionCenterNeedsAdjustment || newSearchNeedsAdjustment;
     }
 
     return false;
@@ -2323,6 +2873,13 @@ BOOL Wh_ModInit() {
         WindhawkUtils::SetFunctionHook(SetWindowPos,
                                        CoreWindowUI::SetWindowPos_Hook,
                                        &CoreWindowUI::SetWindowPos_Original);
+
+        if (g_target == Target::ShellHost) {
+            WindhawkUtils::SetFunctionHook(ShowWindow,
+                                           NewSearchUI::ShowWindow_Hook,
+                                           &NewSearchUI::ShowWindow_Original);
+        }
+
         return TRUE;
     }
 
@@ -2376,6 +2933,12 @@ void Wh_ModBeforeUninit() {
     } else if (g_target == Target::ShellExperienceHost ||
                g_target == Target::ShellHost) {
         CoreWindowUI::ApplySettings();
+
+        if (g_target == Target::ShellHost && NewSearchUI::g_searchWnd) {
+            RunFromWindowThread(
+                NewSearchUI::g_searchWnd, [](PVOID) { NewSearchUI::Uninit(); },
+                nullptr);
+        }
     }
 }
 
@@ -2409,6 +2972,12 @@ BOOL Wh_ModSettingsChanged(BOOL* bReload) {
     } else if (g_target == Target::ShellExperienceHost ||
                g_target == Target::ShellHost) {
         CoreWindowUI::ApplySettings();
+
+        if (g_target == Target::ShellHost && NewSearchUI::g_searchWnd) {
+            RunFromWindowThread(
+                NewSearchUI::g_searchWnd,
+                [](PVOID) { NewSearchUI::ApplyStyle(true); }, nullptr);
+        }
     }
 
     return TRUE;
