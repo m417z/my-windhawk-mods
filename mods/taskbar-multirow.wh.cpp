@@ -307,6 +307,16 @@ FrameworkElement FindTaskbarFrameRepeater(FrameworkElement xamlRootContent) {
     return nullptr;
 }
 
+// The repeater keeps the elements of hidden items, such as the widgets button
+// when it's turned off, for reuse. They have no item index, and keep their last
+// desired size and, until the repeater moves them out of view, their last slot.
+bool IsShownItem(FrameworkElement taskbarFrameRepeater, FrameworkElement item) {
+    auto repeater =
+        taskbarFrameRepeater
+            .try_as<winrt::Microsoft::UI::Xaml::Controls::ItemsRepeater>();
+    return !repeater || repeater.GetElementIndex(item) >= 0;
+}
+
 // The content of an item which hosts a component of another module, such as the
 // system tray or the search box.
 FrameworkElement GetExtensionElementContent(FrameworkElement item) {
@@ -347,7 +357,11 @@ bool IsWidgetItem(FrameworkElement item) {
 
 double GetWidgetItemLength(FrameworkElement taskbarFrameRepeater,
                            bool vertical) {
-    auto widgetItem = EnumChildElements(taskbarFrameRepeater, IsWidgetItem);
+    auto widgetItem = EnumChildElements(
+        taskbarFrameRepeater, [taskbarFrameRepeater](FrameworkElement child) {
+            return IsWidgetItem(child) &&
+                   IsShownItem(taskbarFrameRepeater, child);
+        });
     if (!widgetItem) {
         return 0;
     }
@@ -690,20 +704,14 @@ bool IsFullHeightItem(FrameworkElement item) {
 }
 
 // The length at the start of each row which the full-height items occupy. The
-// layout slot includes the margins. The repeater keeps the elements of hidden
-// items, such as the task view button when it's turned off, for reuse. They
-// have no item index, and keep their last slot.
+// layout slot includes the margins.
 double GetFullHeightItemsLength(FrameworkElement taskbarFrameRepeater,
                                 bool vertical) {
-    auto repeater =
-        taskbarFrameRepeater
-            .try_as<winrt::Microsoft::UI::Xaml::Controls::ItemsRepeater>();
-
     double length = 0;
 
     EnumChildElements(taskbarFrameRepeater, [&](FrameworkElement child) {
         if (IsFullHeightItem(child) &&
-            (!repeater || repeater.GetElementIndex(child) >= 0)) {
+            IsShownItem(taskbarFrameRepeater, child)) {
             auto slot = SwapAxesIfVertical(
                 Controls::Primitives::LayoutInformation::GetLayoutSlot(child),
                 vertical);
