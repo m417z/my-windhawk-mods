@@ -95,8 +95,10 @@ be used:
     backed by RAM or the page file).
   * `%ram_committed_used%` - used committed RAM amount in GB.
   * `%ram_committed_total%` - total committed RAM amount in GB.
-  * `%gpu%` - GPU usage. On supported NVIDIA adapters this includes CUDA
-    workloads, using the utilization reported by the driver.
+  * `%gpu%` - GPU usage.
+  * `%gpu_nvidia%` - Graphics and compute usage (including CUDA) reported by
+    the NVIDIA driver for the selected GPU over the last second. Shows `-`
+    when unavailable.
   * `%vram%` - VRAM usage as a percentage of total dedicated VRAM.
   * `%vram_used%` - used dedicated VRAM amount in GB.
   * `%vram_total%` - total dedicated VRAM amount in GB.
@@ -770,6 +772,7 @@ FormattedString<FORMATTED_BUFFER_SIZE> g_ramCommittedFormatted;
 FormattedString<FORMATTED_BUFFER_SIZE> g_ramCommittedUsedFormatted;
 FormattedString<FORMATTED_BUFFER_SIZE> g_ramCommittedTotalFormatted;
 FormattedString<FORMATTED_BUFFER_SIZE> g_gpuFormatted;
+FormattedString<FORMATTED_BUFFER_SIZE> g_gpuNvidiaFormatted;
 FormattedString<FORMATTED_BUFFER_SIZE> g_vramFormatted;
 FormattedString<FORMATTED_BUFFER_SIZE> g_vramUsedFormatted;
 FormattedString<FORMATTED_BUFFER_SIZE> g_vramTotalFormatted;
@@ -2349,9 +2352,9 @@ struct DxgiAdapterInfo {
     std::wstring description;
     std::wstring luid;
     LUID luidValue;
-    UINT vendorId;
     SIZE_T dedicated_video_memory;
     SIZE_T shared_system_memory;
+    UINT vendorId;
 };
 
 std::optional<std::wstring> g_dxgiAdapterInfoGpuName;
@@ -2417,12 +2420,9 @@ std::optional<DxgiAdapterInfo> GetDxgiAdapterInfo(PCWSTR gpu_name, bool quiet) {
                best_desc.AdapterLuid.LowPart);
 
     g_dxgiAdapterInfo = DxgiAdapterInfo{
-        .description = best_desc.Description,
-        .luid = luid_str,
-        .luidValue = best_desc.AdapterLuid,
-        .vendorId = best_desc.VendorId,
-        .dedicated_video_memory = best_desc.DedicatedVideoMemory,
-        .shared_system_memory = best_desc.SharedSystemMemory,
+        best_desc.Description,        luid_str,
+        best_desc.AdapterLuid,        best_desc.DedicatedVideoMemory,
+        best_desc.SharedSystemMemory, best_desc.VendorId,
     };
 
     return g_dxgiAdapterInfo;
@@ -2534,7 +2534,7 @@ class NvidiaGpuUsage {
             if (getLogicalGpuInfo(logicalGpus[i], &data) == 0 &&
                 adapterId.LowPart == luid.LowPart &&
                 adapterId.HighPart == luid.HighPart) {
-                // Keep using Windows counters for linked multi-GPU adapters.
+                // This metric requires a single physical GPU per DXGI adapter.
                 if (data.physicalGpuCount == 1) {
                     gpu_ = data.physicalGpus[0];
                 }
@@ -3421,6 +3421,7 @@ void DataCollectionSessionInit() {
         IsStrInDateTimePatternSettings(L"%ram_committed%") ||
         IsStrInDateTimePatternSettings(L"%ram_committed_used%") ||
         IsStrInDateTimePatternSettings(L"%ram_committed_total%") ||
+        IsStrInDateTimePatternSettings(L"%gpu_nvidia%") ||
         IsStrInDateTimePatternSettings(L"%gpu_temp%") ||
         IsStrInDateTimePatternSettings(L"%gpu_temp_f%") ||
         IsStrInDateTimePatternSettings(L"%battery%") ||
@@ -4033,15 +4034,11 @@ PCWSTR GetGpuFormatted() {
     DataCollectionSampleIfNeeded();
     return GetMetricFormatted(g_gpuFormatted, [](PWSTR buffer,
                                                  size_t bufferSize) {
-        auto info = GetDxgiAdapterInfo(g_settings.dataCollection.gpuAdapterName,
-                                       true);
-        std::optional<double> val;
-        if (info && info->vendorId == 0x10DE) {
-            val = g_nvidiaGpuUsage.Read(info->luidValue);
+        if (!g_dataCollectionSession) {
+            return false;
         }
-        if (!val && g_dataCollectionSession) {
-            val = g_dataCollectionSession->QueryData(MetricType::kGpuUsage);
-        }
+        std::optional<double> val =
+            g_dataCollectionSession->QueryData(MetricType::kGpuUsage);
         if (!val) {
             return false;
         }
@@ -4050,6 +4047,23 @@ PCWSTR GetGpuFormatted() {
         FormatPercentValue(static_cast<int>(*val), buffer, bufferSize, maxVal);
         return true;
     });
+}
+
+PCWSTR GetGpuNvidiaFormatted() {
+    return GetMetricFormatted(
+        g_gpuNvidiaFormatted, [](PWSTR buffer, size_t bufferSize) {
+            auto info = GetDxgiAdapterInfo(
+                g_settings.dataCollection.gpuAdapterName, true);
+            if (!info || info->vendorId != 0x10DE) {
+                return false;
+            }
+            auto usage = g_nvidiaGpuUsage.Read(info->luidValue);
+            if (!usage) {
+                return false;
+            }
+            FormatPercentValue(static_cast<int>(*usage), buffer, bufferSize, 99);
+            return true;
+        });
 }
 
 PCWSTR GetVramFormatted() {
@@ -4424,6 +4438,7 @@ size_t ResolveFormatToken(
         {L"%ram_committed_used%"sv, GetRamCommittedUsedFormatted},
         {L"%ram_committed_total%"sv, GetRamCommittedTotalFormatted},
         {L"%gpu%"sv, GetGpuFormatted},
+        {L"%gpu_nvidia%"sv, GetGpuNvidiaFormatted},
         {L"%vram%"sv, GetVramFormatted},
         {L"%vram_used%"sv, GetVramUsedFormatted},
         {L"%vram_total%"sv, GetVramTotalFormatted},
