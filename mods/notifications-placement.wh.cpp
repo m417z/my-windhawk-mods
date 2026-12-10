@@ -45,6 +45,9 @@ Settings.
 Set the **Monitor** setting to 0 to use the monitor where the mouse cursor is
 currently located.
 
+Set the **Monitor** setting to -1 to use the primary monitor (the one with the
+main taskbar).
+
 ### By interface name
 
 If monitor numbers change frequently (e.g., after locking your PC or
@@ -81,7 +84,8 @@ number when both are configured.
   $name: Monitor
   $description: >-
     The monitor number that notifications will appear on, set to zero to use the
-    monitor where the mouse cursor is located
+    monitor where the mouse cursor is located, or to -1 to use the primary
+    monitor.
 - monitorInterfaceName: ""
   $name: Monitor interface name
   $description: >-
