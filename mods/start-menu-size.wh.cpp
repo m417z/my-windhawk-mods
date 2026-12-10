@@ -9,6 +9,7 @@
 // @homepage        https://m417z.com/
 // @include         StartMenuExperienceHost.exe
 // @include         explorer.exe
+// @include         ShellHost.exe
 // @architecture    x86-64
 // @compilerOptions -lole32 -loleaut32 -lruntimeobject
 // ==/WindhawkMod==
@@ -34,6 +35,11 @@ The classic menu width is 666, and the height is 750. [The redesigned Start
 menu](https://microsoft.design/articles/start-fresh-redesigning-windows-start-menu/)
 width is 858, and the height is 890. The sizes might vary for smaller screen
 sizes.
+
+The [new Windows Search
+experience](https://blogs.windows.com/windows-insider/2026/10/07/from-searching-to-doing-building-a-faster-more-streamlined-windows-search/),
+rolling out to Windows Insiders, has its own size settings. Its width is 500,
+and by default its height adapts to the results.
 
 ![Screenshot](https://i.imgur.com/FoFSFOV.png) \
 _Example for making the Start menu smaller_
@@ -62,6 +68,16 @@ _Example for making the Start menu smaller_
   $description: >-
     A custom height for the search menu in pixels. Set to 0 to use the Start
     menu height value. Set to -1 to use the system default.
+- newSearchWidth: 0
+  $name: New Windows Search experience width
+  $description: >-
+    A custom width for the new Windows Search experience in pixels. Set to 0 to
+    use the default system value.
+- newSearchHeight: 0
+  $name: New Windows Search experience height
+  $description: >-
+    A custom height for the new Windows Search experience in pixels. Set to 0
+    to use the default system value, which adapts to the results.
 */
 // ==/WindhawkModSettings==
 
@@ -78,6 +94,10 @@ _Example for making the Start menu smaller_
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
 
+#include <winrt/Microsoft.UI.Xaml.Input.h>
+#include <winrt/Microsoft.UI.Xaml.Media.h>
+#include <winrt/Microsoft.UI.Xaml.h>
+
 #include <atomic>
 #include <cmath>
 #include <functional>
@@ -88,6 +108,7 @@ using namespace winrt::Windows::UI::Xaml;
 enum class Target {
     StartMenu,
     Explorer,
+    ShellHost,
 };
 
 Target g_target;
@@ -97,6 +118,8 @@ struct {
     int height;
     int searchWidth;
     int searchHeight;
+    int newSearchWidth;
+    int newSearchHeight;
 } g_settings;
 
 std::atomic<bool> g_unloading;
@@ -187,8 +210,6 @@ bool RunFromWindowThread(HWND hWnd,
     return true;
 }
 
-namespace StartMenuUI {
-
 struct OriginalWidthParams {
     std::optional<double> width;
     std::optional<double> minWidth;
@@ -200,6 +221,78 @@ struct OriginalHeightParams {
     std::optional<double> minHeight;
     std::optional<double> maxHeight;
 };
+
+// The functions below take a framework element of either UWP XAML or WinUI 3.
+
+template <typename Element>
+void SaveWidth(Element element, OriginalWidthParams& out) {
+    double width = element.Width();
+    out.width = std::isnan(width) ? std::nullopt : std::optional(width);
+
+    double minWidth = element.MinWidth();
+    out.minWidth = minWidth == 0 ? std::nullopt : std::optional(minWidth);
+
+    double maxWidth = element.MaxWidth();
+    out.maxWidth =
+        std::isinf(maxWidth) ? std::nullopt : std::optional(maxWidth);
+}
+
+template <typename Element>
+void RestoreWidth(Element element, const OriginalWidthParams& original) {
+    if (original.width) {
+        element.Width(*original.width);
+    } else {
+        element.ClearValue(Element::WidthProperty());
+    }
+
+    if (original.minWidth) {
+        element.MinWidth(*original.minWidth);
+    } else {
+        element.ClearValue(Element::MinWidthProperty());
+    }
+
+    if (original.maxWidth) {
+        element.MaxWidth(*original.maxWidth);
+    } else {
+        element.ClearValue(Element::MaxWidthProperty());
+    }
+}
+
+template <typename Element>
+void SaveHeight(Element element, OriginalHeightParams& out) {
+    double height = element.Height();
+    out.height = std::isnan(height) ? std::nullopt : std::optional(height);
+
+    double minHeight = element.MinHeight();
+    out.minHeight = minHeight == 0 ? std::nullopt : std::optional(minHeight);
+
+    double maxHeight = element.MaxHeight();
+    out.maxHeight =
+        std::isinf(maxHeight) ? std::nullopt : std::optional(maxHeight);
+}
+
+template <typename Element>
+void RestoreHeight(Element element, const OriginalHeightParams& original) {
+    if (original.height) {
+        element.Height(*original.height);
+    } else {
+        element.ClearValue(Element::HeightProperty());
+    }
+
+    if (original.minHeight) {
+        element.MinHeight(*original.minHeight);
+    } else {
+        element.ClearValue(Element::MinHeightProperty());
+    }
+
+    if (original.maxHeight) {
+        element.MaxHeight(*original.maxHeight);
+    } else {
+        element.ClearValue(Element::MaxHeightProperty());
+    }
+}
+
+namespace StartMenuUI {
 
 bool g_applyStylePending;
 winrt::event_token g_layoutUpdatedToken;
@@ -250,76 +343,6 @@ HWND GetCoreWnd() {
 }
 
 void ApplyStyle();
-
-void SaveWidth(FrameworkElement element, OriginalWidthParams& out) {
-    double width = element.Width();
-    out.width = std::isnan(width) ? std::nullopt : std::optional(width);
-
-    double minWidth = element.MinWidth();
-    out.minWidth = minWidth == 0 ? std::nullopt : std::optional(minWidth);
-
-    double maxWidth = element.MaxWidth();
-    out.maxWidth =
-        std::isinf(maxWidth) ? std::nullopt : std::optional(maxWidth);
-}
-
-void RestoreWidth(FrameworkElement element,
-                  const OriginalWidthParams& original) {
-    auto dep = element.as<DependencyObject>();
-
-    if (original.width) {
-        element.Width(*original.width);
-    } else {
-        dep.ClearValue(FrameworkElement::WidthProperty());
-    }
-
-    if (original.minWidth) {
-        element.MinWidth(*original.minWidth);
-    } else {
-        dep.ClearValue(FrameworkElement::MinWidthProperty());
-    }
-
-    if (original.maxWidth) {
-        element.MaxWidth(*original.maxWidth);
-    } else {
-        dep.ClearValue(FrameworkElement::MaxWidthProperty());
-    }
-}
-
-void SaveHeight(FrameworkElement element, OriginalHeightParams& out) {
-    double height = element.Height();
-    out.height = std::isnan(height) ? std::nullopt : std::optional(height);
-
-    double minHeight = element.MinHeight();
-    out.minHeight = minHeight == 0 ? std::nullopt : std::optional(minHeight);
-
-    double maxHeight = element.MaxHeight();
-    out.maxHeight =
-        std::isinf(maxHeight) ? std::nullopt : std::optional(maxHeight);
-}
-
-void RestoreHeight(FrameworkElement element,
-                   const OriginalHeightParams& original) {
-    auto dep = element.as<DependencyObject>();
-
-    if (original.height) {
-        element.Height(*original.height);
-    } else {
-        dep.ClearValue(FrameworkElement::HeightProperty());
-    }
-
-    if (original.minHeight) {
-        element.MinHeight(*original.minHeight);
-    } else {
-        dep.ClearValue(FrameworkElement::MinHeightProperty());
-    }
-
-    if (original.maxHeight) {
-        element.MaxHeight(*original.maxHeight);
-    } else {
-        dep.ClearValue(FrameworkElement::MaxHeightProperty());
-    }
-}
 
 void ApplyStyleClassicStartMenu(FrameworkElement content) {
     FrameworkElement startSizingFrame =
@@ -818,11 +841,278 @@ bool HookTwinuiPcshellSymbols() {
 
 }  // namespace ExplorerUI
 
+// The new Windows Search experience is WinUI 3 content in a window which covers
+// the monitor. The functions below run on the window's thread.
+namespace NewSearchUI {
+
+namespace mux = winrt::Microsoft::UI::Xaml;
+
+HWND g_searchWnd;
+winrt::event_token g_gotFocusToken;
+bool g_inApplyStyle;
+winrt::weak_ref<mux::FrameworkElement> g_paletteWeakRef;
+winrt::weak_ref<mux::FrameworkElement> g_backPlateWeakRef;
+int64_t g_maxHeightPropertyChangedToken;
+
+std::optional<OriginalWidthParams> g_originalPaletteWidth;
+std::optional<OriginalWidthParams> g_originalBackPlateWidth;
+std::optional<OriginalHeightParams> g_originalPaletteHeight;
+std::optional<OriginalHeightParams> g_originalBackPlateHeight;
+
+bool IsCustomized() {
+    return g_settings.newSearchWidth > 0 || g_settings.newSearchHeight > 0;
+}
+
+bool IsSearchWindow(HWND hWnd) {
+    DWORD processId = 0;
+    if (!GetWindowThreadProcessId(hWnd, &processId) ||
+        processId != GetCurrentProcessId()) {
+        return false;
+    }
+
+    WCHAR szClassName[32];
+    return GetClassName(hWnd, szClassName, ARRAYSIZE(szClassName)) &&
+           _wcsicmp(szClassName, L"ShellUXFrameWindowClass") == 0;
+}
+
+mux::FrameworkElement FindChildByName(mux::FrameworkElement element,
+                                      PCWSTR name) {
+    int childrenCount = mux::Media::VisualTreeHelper::GetChildrenCount(element);
+    for (int i = 0; i < childrenCount; i++) {
+        auto child = mux::Media::VisualTreeHelper::GetChild(element, i)
+                         .try_as<mux::FrameworkElement>();
+        if (child && child.Name() == name) {
+            return child;
+        }
+    }
+
+    return nullptr;
+}
+
+// The palette is the panel, and the back plate is its only child, which has
+// the same size constraints.
+void ApplyStyleToElements(mux::FrameworkElement palette,
+                          mux::FrameworkElement backPlate) {
+    int width = g_unloading ? 0 : g_settings.newSearchWidth;
+    int height = g_unloading ? 0 : g_settings.newSearchHeight;
+
+    Wh_Log(L"Setting the new search size: %dx%d", width, height);
+
+    if (width > 0) {
+        if (!g_originalPaletteWidth) {
+            g_originalPaletteWidth.emplace();
+            SaveWidth(palette, *g_originalPaletteWidth);
+            g_originalBackPlateWidth.emplace();
+            SaveWidth(backPlate, *g_originalBackPlateWidth);
+        }
+
+        for (auto element : {palette, backPlate}) {
+            element.Width(width);
+            element.MinWidth(width);
+            element.MaxWidth(width);
+        }
+    } else if (g_originalPaletteWidth) {
+        RestoreWidth(palette, *g_originalPaletteWidth);
+        RestoreWidth(backPlate, *g_originalBackPlateWidth);
+        g_originalPaletteWidth.reset();
+        g_originalBackPlateWidth.reset();
+    }
+
+    if (height > 0) {
+        if (!g_originalPaletteHeight) {
+            g_originalPaletteHeight.emplace();
+            SaveHeight(palette, *g_originalPaletteHeight);
+            g_originalBackPlateHeight.emplace();
+            SaveHeight(backPlate, *g_originalBackPlateHeight);
+        }
+
+        for (auto element : {palette, backPlate}) {
+            element.Height(height);
+            element.MinHeight(height);
+            element.MaxHeight(height);
+        }
+    } else if (g_originalPaletteHeight) {
+        RestoreHeight(palette, *g_originalPaletteHeight);
+        RestoreHeight(backPlate, *g_originalBackPlateHeight);
+        g_originalPaletteHeight.reset();
+        g_originalBackPlateHeight.reset();
+    }
+}
+
+void ApplyStyle() {
+    auto palette = g_paletteWeakRef.get();
+    auto backPlate = g_backPlateWeakRef.get();
+    if (!palette || !backPlate) {
+        return;
+    }
+
+    g_inApplyStyle = true;
+
+    try {
+        ApplyStyleToElements(palette, backPlate);
+    } catch (...) {
+        HRESULT hr = winrt::to_hresult();
+        Wh_Log(L"Error %08X", hr);
+    }
+
+    g_inApplyStyle = false;
+}
+
+void UninitElements() {
+    auto palette = g_paletteWeakRef.get();
+    if (palette && g_maxHeightPropertyChangedToken) {
+        palette.UnregisterPropertyChangedCallback(
+            mux::FrameworkElement::MaxHeightProperty(),
+            g_maxHeightPropertyChangedToken);
+    }
+
+    g_maxHeightPropertyChangedToken = 0;
+}
+
+// There's no API to get the XAML content of a window, so it's found from the
+// search box, which gets the focus when the search opens.
+void OnGotFocus(mux::Input::FocusManagerGotFocusEventArgs const& args) {
+    if (g_paletteWeakRef.get()) {
+        return;
+    }
+
+    auto element = args.NewFocusedElement().try_as<mux::UIElement>();
+    if (!element) {
+        return;
+    }
+
+    auto xamlRoot = element.XamlRoot();
+    if (!xamlRoot) {
+        return;
+    }
+
+    auto content = xamlRoot.Content().try_as<mux::FrameworkElement>();
+    if (!content ||
+        winrt::get_class_name(content) != L"RunUX.SystemComposerControl") {
+        return;
+    }
+
+    mux::FrameworkElement palette = nullptr;
+    mux::FrameworkElement backPlate = nullptr;
+    if (auto rootGrid = FindChildByName(content, L"RootGrid")) {
+        if (auto clippingAnchor =
+                FindChildByName(rootGrid, L"ClippingAnchor")) {
+            palette =
+                FindChildByName(clippingAnchor, L"PaletteComposerInstance");
+            if (palette) {
+                backPlate = FindChildByName(palette, L"BackPlate");
+            }
+        }
+    }
+
+    if (!backPlate) {
+        Wh_Log(L"Failed to find the new search panel");
+        return;
+    }
+
+    Wh_Log(L"Found the new search panel");
+
+    UninitElements();
+
+    g_paletteWeakRef = palette;
+    g_backPlateWeakRef = backPlate;
+    g_originalPaletteWidth.reset();
+    g_originalBackPlateWidth.reset();
+    g_originalPaletteHeight.reset();
+    g_originalBackPlateHeight.reset();
+
+    // The search sets the panel's maximum height when it opens. Keep the new
+    // value for restoring, and override it.
+    g_maxHeightPropertyChangedToken = palette.RegisterPropertyChangedCallback(
+        mux::FrameworkElement::MaxHeightProperty(),
+        [](mux::DependencyObject const& sender,
+           mux::DependencyProperty const& property) {
+            if (g_inApplyStyle || !g_originalPaletteHeight) {
+                return;
+            }
+
+            double maxHeight = sender.as<mux::FrameworkElement>().MaxHeight();
+            Wh_Log(L"Panel MaxHeight changed to %f", maxHeight);
+            g_originalPaletteHeight->maxHeight =
+                std::isinf(maxHeight) ? std::nullopt : std::optional(maxHeight);
+            ApplyStyle();
+        });
+
+    ApplyStyle();
+}
+
+void OnSearchWindowShowing(HWND hWnd) {
+    if (hWnd != g_searchWnd) {
+        if (g_searchWnd && IsWindow(g_searchWnd)) {
+            Wh_Log(L"Ignoring another search window %08X",
+                   (DWORD)(ULONG_PTR)hWnd);
+            return;
+        }
+
+        // The previous window, if any, is gone with its thread and content.
+        g_searchWnd = hWnd;
+        g_gotFocusToken = {};
+        g_paletteWeakRef = nullptr;
+        g_backPlateWeakRef = nullptr;
+    }
+
+    if (!g_gotFocusToken) {
+        g_gotFocusToken = mux::Input::FocusManager::GotFocus(
+            [](winrt::Windows::Foundation::IInspectable const&,
+               mux::Input::FocusManagerGotFocusEventArgs const& args) {
+                try {
+                    OnGotFocus(args);
+                } catch (...) {
+                    HRESULT hr = winrt::to_hresult();
+                    Wh_Log(L"Error %08X", hr);
+                }
+            });
+    }
+
+    ApplyStyle();
+}
+
+void Uninit() {
+    if (g_gotFocusToken) {
+        mux::Input::FocusManager::GotFocus(g_gotFocusToken);
+        g_gotFocusToken = {};
+    }
+
+    UninitElements();
+    ApplyStyle();
+
+    g_paletteWeakRef = nullptr;
+    g_backPlateWeakRef = nullptr;
+}
+
+using ShowWindow_t = decltype(&ShowWindow);
+ShowWindow_t ShowWindow_Original;
+BOOL WINAPI ShowWindow_Hook(HWND hWnd, int nCmdShow) {
+    // The window is positioned on the monitor before it's shown, and its XAML
+    // content can be adjusted before it's rendered.
+    if (nCmdShow != SW_HIDE && IsSearchWindow(hWnd) &&
+        GetWindowThreadProcessId(hWnd, nullptr) == GetCurrentThreadId()) {
+        Wh_Log(L"Showing the new search window %08X", (DWORD)(ULONG_PTR)hWnd);
+        try {
+            OnSearchWindowShowing(hWnd);
+        } catch (...) {
+            HRESULT hr = winrt::to_hresult();
+            Wh_Log(L"Error %08X", hr);
+        }
+    }
+
+    return ShowWindow_Original(hWnd, nCmdShow);
+}
+
+}  // namespace NewSearchUI
+
 void LoadSettings() {
     g_settings.width = Wh_GetIntSetting(L"width");
     g_settings.height = Wh_GetIntSetting(L"height");
     g_settings.searchWidth = Wh_GetIntSetting(L"searchWidth");
     g_settings.searchHeight = Wh_GetIntSetting(L"searchHeight");
+    g_settings.newSearchWidth = Wh_GetIntSetting(L"newSearchWidth");
+    g_settings.newSearchHeight = Wh_GetIntSetting(L"newSearchHeight");
 }
 
 BOOL Wh_ModInit() {
@@ -845,6 +1135,8 @@ BOOL Wh_ModInit() {
                 moduleFileName++;
                 if (_wcsicmp(moduleFileName, L"explorer.exe") == 0) {
                     g_target = Target::Explorer;
+                } else if (_wcsicmp(moduleFileName, L"ShellHost.exe") == 0) {
+                    g_target = Target::ShellHost;
                 }
             } else {
                 Wh_Log(L"GetModuleFileName returned an unsupported path");
@@ -862,10 +1154,18 @@ BOOL Wh_ModInit() {
         WindhawkUtils::SetFunctionHook(
             pRoGetActivationFactory, StartMenuUI::RoGetActivationFactory_Hook,
             &StartMenuUI::RoGetActivationFactory_Original);
-    } else {
+    } else if (g_target == Target::Explorer) {
         if (!ExplorerUI::HookTwinuiPcshellSymbols()) {
             return FALSE;
         }
+    } else if (g_target == Target::ShellHost) {
+        if (!NewSearchUI::IsCustomized()) {
+            Wh_Log(L"No need to be loaded due to settings");
+            return FALSE;
+        }
+
+        WindhawkUtils::SetFunctionHook(ShowWindow, NewSearchUI::ShowWindow_Hook,
+                                       &NewSearchUI::ShowWindow_Original);
     }
 
     return TRUE;
@@ -896,6 +1196,10 @@ void Wh_ModBeforeUninit() {
             RunFromWindowThread(
                 hCoreWnd, [](PVOID) { StartMenuUI::Uninit(); }, nullptr);
         }
+    } else if (g_target == Target::ShellHost && NewSearchUI::g_searchWnd) {
+        RunFromWindowThread(
+            NewSearchUI::g_searchWnd, [](PVOID) { NewSearchUI::Uninit(); },
+            nullptr);
     }
 }
 
@@ -903,7 +1207,7 @@ void Wh_ModUninit() {
     Wh_Log(L">");
 }
 
-void Wh_ModSettingsChanged() {
+BOOL Wh_ModSettingsChanged(BOOL* bReload) {
     Wh_Log(L">");
 
     LoadSettings();
@@ -916,5 +1220,18 @@ void Wh_ModSettingsChanged() {
                 hCoreWnd, [](PVOID) { StartMenuUI::SettingsChanged(); },
                 nullptr);
         }
+    } else if (g_target == Target::ShellHost) {
+        if (!NewSearchUI::IsCustomized()) {
+            Wh_Log(L"No need to be loaded due to settings");
+            return FALSE;
+        }
+
+        if (NewSearchUI::g_searchWnd) {
+            RunFromWindowThread(
+                NewSearchUI::g_searchWnd,
+                [](PVOID) { NewSearchUI::ApplyStyle(); }, nullptr);
+        }
     }
+
+    return TRUE;
 }
