@@ -60,8 +60,8 @@ check out [7+ Taskbar Tweaker](https://tweaker.ramensoftware.com/).
   $name: Place ungrouped items together
   $description: >-
     Place each newly opened item, or an item moved from another monitor, next
-    to existing items it would group with. With pinned items included, items
-    on secondary taskbars also follow the order of the primary taskbar.
+    to existing items it would group with. With "On", items on secondary
+    taskbars also follow the order of the primary taskbar.
   $options:
   - 0: Off
   - 1: On
@@ -1378,46 +1378,6 @@ int WINAPI DPA_InsertPtr_Hook(HDPA hdpa, int i, void* p) {
         return original();
     }
 
-    // Secondary taskbars don't show pinned items, so follow the order of the
-    // primary taskbar: insert after the last button of an app which comes no
-    // later there.
-    PVOID taskList_TaskListUI =
-        (BYTE*)g_cTaskListWnd__CreateTBGroup_TaskList + ITaskListUIOffset;
-    if (g_settings.placeUngroupedItemsTogether ==
-            PlaceUngroupedItemsTogetherMode::on &&
-        !CTaskListWnd_IsOnPrimaryTaskband_Original(taskList_TaskListUI)) {
-        PVOID primaryTaskList = GetPrimaryTaskList();
-        int primaryIndex = primaryTaskList
-                               ? FindTaskBtnGroupIndexIgnoringSuffix(
-                                     primaryTaskList, taskGroup)
-                               : -1;
-        if (primaryIndex != -1) {
-            int insertIndex = 0;
-            int count = DPA_GetPtrCount(hdpa);
-            for (int j = 0; j < count; j++) {
-                PVOID taskBtnGroupIter = DPA_GetPtr(hdpa, j);
-                PVOID taskGroupIter =
-                    taskBtnGroupIter
-                        ? CTaskBtnGroup_GetGroup_Original(taskBtnGroupIter)
-                        : nullptr;
-                if (!taskGroupIter) {
-                    continue;
-                }
-
-                int primaryIndexIter = FindTaskBtnGroupIndexIgnoringSuffix(
-                    primaryTaskList, taskGroupIter);
-                if (primaryIndexIter != -1 &&
-                    primaryIndexIter <= primaryIndex) {
-                    insertIndex = j + 1;
-                }
-            }
-
-            Wh_Log(L"Inserting at %d to follow the primary taskbar order",
-                   insertIndex);
-            return DPA_InsertPtr_Original(hdpa, insertIndex, p);
-        }
-    }
-
     const ITEMIDLIST* idList = CTaskGroup_GetShortcutIDList_Original(taskGroup);
     PCWSTR appId = CTaskGroup_GetAppID_Original(taskGroup);
 
@@ -1449,10 +1409,49 @@ int WINAPI DPA_InsertPtr_Hook(HDPA hdpa, int i, void* p) {
     }
 
     if (lastMatchIndex != DA_LAST) {
-        i = lastMatchIndex + 1;
+        return DPA_InsertPtr_Original(hdpa, lastMatchIndex + 1, p);
     }
 
-    return DPA_InsertPtr_Original(hdpa, i, p);
+    // Secondary taskbars don't show pinned items, so follow the order of the
+    // primary taskbar: insert after the last button of an app which comes no
+    // later there.
+    PVOID taskList_TaskListUI =
+        (BYTE*)g_cTaskListWnd__CreateTBGroup_TaskList + ITaskListUIOffset;
+    if (g_settings.placeUngroupedItemsTogether ==
+            PlaceUngroupedItemsTogetherMode::on &&
+        !CTaskListWnd_IsOnPrimaryTaskband_Original(taskList_TaskListUI)) {
+        PVOID primaryTaskList = GetPrimaryTaskList();
+        int primaryIndex = primaryTaskList
+                               ? FindTaskBtnGroupIndexIgnoringSuffix(
+                                     primaryTaskList, taskGroup)
+                               : -1;
+        if (primaryIndex != -1) {
+            int insertIndex = 0;
+            for (int j = 0; j < count; j++) {
+                PVOID taskBtnGroupIter = DPA_GetPtr(hdpa, j);
+                PVOID taskGroupIter =
+                    taskBtnGroupIter
+                        ? CTaskBtnGroup_GetGroup_Original(taskBtnGroupIter)
+                        : nullptr;
+                if (!taskGroupIter) {
+                    continue;
+                }
+
+                int primaryIndexIter = FindTaskBtnGroupIndexIgnoringSuffix(
+                    primaryTaskList, taskGroupIter);
+                if (primaryIndexIter != -1 &&
+                    primaryIndexIter <= primaryIndex) {
+                    insertIndex = j + 1;
+                }
+            }
+
+            Wh_Log(L"Inserting at %d to follow the primary taskbar order",
+                   insertIndex);
+            return DPA_InsertPtr_Original(hdpa, insertIndex, p);
+        }
+    }
+
+    return original();
 }
 
 using DPA_DeletePtr_t = decltype(&DPA_DeletePtr);
