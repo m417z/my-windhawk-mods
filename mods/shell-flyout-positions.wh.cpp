@@ -314,7 +314,7 @@ HWND g_notificationCenterWnd;
 LONG g_notificationCenterOriginalX;
 LONG g_notificationCenterCustomX = LONG_MAX;
 HMONITOR g_notificationCenterMonitor;
-HWND g_notificationCenterPendingWnd;
+std::atomic<HWND> g_notificationCenterPendingWnd;
 HWND g_searchMenuWnd;
 LONG g_searchMenuOriginalX;
 LONG g_searchMenuOriginalY;
