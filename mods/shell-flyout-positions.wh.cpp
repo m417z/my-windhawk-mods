@@ -314,6 +314,7 @@ HWND g_notificationCenterWnd;
 LONG g_notificationCenterOriginalX;
 LONG g_notificationCenterCustomX = LONG_MAX;
 HMONITOR g_notificationCenterMonitor;
+HWND g_notificationCenterPendingWnd;
 HWND g_searchMenuWnd;
 LONG g_searchMenuOriginalX;
 LONG g_searchMenuOriginalY;
@@ -956,6 +957,62 @@ int CalculateAlignedXForMonitor(HMONITOR monitor,
                              showDesktopButtonBounds);
 }
 
+using SetWindowPos_t = decltype(&SetWindowPos);
+SetWindowPos_t SetWindowPos_Original;
+BOOL WINAPI SetWindowPos_Hook(HWND hWnd,
+                              HWND hWndInsertAfter,
+                              int X,
+                              int Y,
+                              int cx,
+                              int cy,
+                              UINT uFlags) {
+    // Explorer passes the size even with SWP_NOSIZE.
+    if (hWnd != g_notificationCenterPendingWnd || (uFlags & SWP_NOMOVE) ||
+        cx <= 0 || cy <= 0) {
+        return SetWindowPos_Original(hWnd, hWndInsertAfter, X, Y, cx, cy,
+                                     uFlags);
+    }
+
+    g_notificationCenterPendingWnd = nullptr;
+
+    RECT rc{
+        .left = X,
+        .top = Y,
+        .right = X + cx,
+        .bottom = Y + cy,
+    };
+    HMONITOR monitor = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+
+    MONITORINFO monitorInfo{
+        .cbSize = sizeof(MONITORINFO),
+    };
+    GetMonitorInfo(monitor, &monitorInfo);
+
+    int xNew;
+    if (g_settings.notificationCenter.horizontalAlignment ==
+        TrayHorizontalAlignment::windowsDefault) {
+        UINT monitorDpiX = 96;
+        UINT monitorDpiY = 96;
+        GetDpiForMonitor(monitor, MDT_DEFAULT, &monitorDpiX, &monitorDpiY);
+        xNew = X + MulDiv(g_settings.notificationCenter.horizontalShift,
+                          monitorDpiX, 96);
+    } else {
+        xNew = CalculateAlignedXForMonitor(monitor, monitorInfo, cx,
+                                           g_settings.notificationCenter);
+    }
+
+    Wh_Log(L"Adjusting notification center on first show: %d -> %d", X,
+           xNew);
+
+    g_notificationCenterWnd = hWnd;
+    g_notificationCenterOriginalX = X;
+    g_notificationCenterMonitor = monitor;
+    g_notificationCenterCustomX = xNew;
+
+    return SetWindowPos_Original(hWnd, hWndInsertAfter, xNew, Y, cx, cy,
+                                 uFlags);
+}
+
 using DwmSetWindowAttribute_t = decltype(&DwmSetWindowAttribute);
 DwmSetWindowAttribute_t DwmSetWindowAttribute_Original;
 HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND hwnd,
@@ -1223,6 +1280,15 @@ HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND hwnd,
             g_notificationCenterCustomX = LONG_MAX;
             return original();
         }
+
+        // On its first show, the window isn't laid out yet when uncloaked, and
+        // Explorer positions it right after that.
+        if (cx <= 1 || cy <= 1) {
+            g_notificationCenterPendingWnd = hwnd;
+            return original();
+        }
+
+        g_notificationCenterPendingWnd = nullptr;
 
         int xNew;
         if (g_settings.notificationCenter.horizontalAlignment ==
@@ -2895,6 +2961,9 @@ BOOL Wh_ModInit() {
                                            &DwmSetWindowAttribute_Original);
         }
     }
+
+    WindhawkUtils::SetFunctionHook(SetWindowPos, SetWindowPos_Hook,
+                                   &SetWindowPos_Original);
 
     return TRUE;
 }
