@@ -2203,7 +2203,8 @@ namespace NewSearchUI {
 
 namespace mux = winrt::Microsoft::UI::Xaml;
 
-HWND g_searchWnd;
+std::atomic<HWND> g_searchWnd;
+winrt::event_token g_gettingFocusToken;
 winrt::event_token g_gotFocusToken;
 bool g_inApplyStyle;
 std::optional<RECT> g_startButtonBounds;
@@ -2228,6 +2229,22 @@ bool IsSearchWindow(HWND hWnd) {
     WCHAR szClassName[32];
     return GetClassName(hWnd, szClassName, ARRAYSIZE(szClassName)) &&
            _wcsicmp(szClassName, L"ShellUXFrameWindowClass") == 0;
+}
+
+HWND FindSearchWindow() {
+    HWND hSearchWnd = nullptr;
+    EnumWindows(
+        [](HWND hWnd, LPARAM lParam) -> BOOL {
+            if (!IsSearchWindow(hWnd)) {
+                return TRUE;
+            }
+
+            *(HWND*)lParam = hWnd;
+            return FALSE;
+        },
+        (LPARAM)&hSearchWnd);
+
+    return hSearchWnd;
 }
 
 mux::FrameworkElement FindChildByName(mux::FrameworkElement element,
@@ -2255,11 +2272,12 @@ bool IsStartButtonAlignment(StartMenuHorizontalAlignment alignment) {
 // to keep clear of the taskbar. The anchor's padding holds the panel's shadow.
 void ApplyStyleToElements(mux::FrameworkElement rootGrid,
                           mux::FrameworkElement clippingAnchor,
-                          bool refreshStartButtonBounds) {
+                          bool refreshStartButtonBounds,
+                          bool restore) {
     const StartMenuSettings& settings = g_settings.newSearchExperience;
 
-    bool restoreHorizontal = g_unloading || IsHorizontalDefault(settings);
-    bool restoreVertical = g_unloading || IsVerticalDefault(settings);
+    bool restoreHorizontal = restore || IsHorizontalDefault(settings);
+    bool restoreVertical = restore || IsVerticalDefault(settings);
 
     if (restoreHorizontal && restoreVertical) {
         if (g_previousHorizontalAlignment) {
@@ -2455,7 +2473,7 @@ void ApplyStyleToElements(mux::FrameworkElement rootGrid,
     clippingAnchor.Margin(margin);
 }
 
-void ApplyStyle(bool refreshStartButtonBounds) {
+void ApplyStyle(bool refreshStartButtonBounds, bool restore = false) {
     auto rootGrid = g_rootGridWeakRef.get();
     auto clippingAnchor = g_clippingAnchorWeakRef.get();
     if (!rootGrid || !clippingAnchor) {
@@ -2465,8 +2483,8 @@ void ApplyStyle(bool refreshStartButtonBounds) {
     g_inApplyStyle = true;
 
     try {
-        ApplyStyleToElements(rootGrid, clippingAnchor,
-                             refreshStartButtonBounds);
+        ApplyStyleToElements(rootGrid, clippingAnchor, refreshStartButtonBounds,
+                             restore);
     } catch (...) {
         HRESULT hr = winrt::to_hresult();
         Wh_Log(L"Error %08X", hr);
@@ -2553,12 +2571,12 @@ void UninitElements() {
 
 // There's no API to get the XAML content of a window, so it's found from the
 // search box, which gets the focus when the search opens.
-void OnGotFocus(mux::Input::FocusManagerGotFocusEventArgs const& args) {
+void OnFocusChanged(mux::DependencyObject const& newFocusedElement) {
     if (g_clippingAnchorWeakRef.get()) {
         return;
     }
 
-    auto element = args.NewFocusedElement().try_as<mux::UIElement>();
+    auto element = newFocusedElement.try_as<mux::UIElement>();
     if (!element) {
         return;
     }
@@ -2589,45 +2607,66 @@ void OnGotFocus(mux::Input::FocusManagerGotFocusEventArgs const& args) {
     ApplyStyle(true);
 }
 
-void OnSearchWindowShowing(HWND hWnd) {
-    if (hWnd != g_searchWnd) {
-        if (g_searchWnd && IsWindow(g_searchWnd)) {
-            Wh_Log(L"Ignoring another search window %08X",
-                   (DWORD)(ULONG_PTR)hWnd);
-            return;
-        }
-
-        // The previous window, if any, is gone with its thread and content.
-        g_searchWnd = hWnd;
-        g_gotFocusToken = {};
-        g_rootGridWeakRef = nullptr;
-        g_clippingAnchorWeakRef = nullptr;
+// Returns false for a window other than the tracked one, which is ignored.
+bool TrackSearchWindow(HWND hWnd) {
+    HWND searchWnd = g_searchWnd;
+    if (hWnd == searchWnd) {
+        return true;
     }
 
-    if (!g_gotFocusToken) {
-        g_gotFocusToken = mux::Input::FocusManager::GotFocus(
-            [](winrt::Windows::Foundation::IInspectable const&,
-               mux::Input::FocusManagerGotFocusEventArgs const& args) {
-                try {
-                    OnGotFocus(args);
-                } catch (...) {
-                    HRESULT hr = winrt::to_hresult();
-                    Wh_Log(L"Error %08X", hr);
-                }
-            });
+    if (searchWnd && IsWindow(searchWnd)) {
+        Wh_Log(L"Ignoring another search window %08X", (DWORD)(ULONG_PTR)hWnd);
+        return false;
     }
 
-    ApplyStyle(true);
+    // A window destroyed with DestroyWindow is untracked in its hook, so the
+    // previous window, if any, is gone with its thread, handlers and content.
+    g_rootGridWeakRef = nullptr;
+    g_clippingAnchorWeakRef = nullptr;
+    g_searchWnd = hWnd;
+
+    // The search box gets the focus before the window is shown. GettingFocus
+    // reports it right away, if the handlers are registered by then. GotFocus
+    // reports it after the first frame is rendered, which covers handlers
+    // registered as the window is shown.
+    g_gettingFocusToken = mux::Input::FocusManager::GettingFocus(
+        [](winrt::Windows::Foundation::IInspectable const&,
+           mux::Input::GettingFocusEventArgs const& args) {
+            try {
+                OnFocusChanged(args.NewFocusedElement());
+            } catch (...) {
+                HRESULT hr = winrt::to_hresult();
+                Wh_Log(L"Error %08X", hr);
+            }
+        });
+
+    g_gotFocusToken = mux::Input::FocusManager::GotFocus(
+        [](winrt::Windows::Foundation::IInspectable const&,
+           mux::Input::FocusManagerGotFocusEventArgs const& args) {
+            try {
+                OnFocusChanged(args.NewFocusedElement());
+            } catch (...) {
+                HRESULT hr = winrt::to_hresult();
+                Wh_Log(L"Error %08X", hr);
+            }
+        });
+
+    return true;
 }
 
 void Uninit() {
+    if (g_gettingFocusToken) {
+        mux::Input::FocusManager::GettingFocus(g_gettingFocusToken);
+        g_gettingFocusToken = {};
+    }
+
     if (g_gotFocusToken) {
         mux::Input::FocusManager::GotFocus(g_gotFocusToken);
         g_gotFocusToken = {};
     }
 
     UninitElements();
-    ApplyStyle(false);
+    ApplyStyle(false, /*restore=*/true);
 
     g_rootGridWeakRef = nullptr;
     g_clippingAnchorWeakRef = nullptr;
@@ -2638,11 +2677,19 @@ ShowWindow_t ShowWindow_Original;
 BOOL WINAPI ShowWindow_Hook(HWND hWnd, int nCmdShow) {
     // The window is positioned on the monitor before it's shown, and its XAML
     // content can be adjusted before it's rendered.
-    if (nCmdShow != SW_HIDE && IsSearchWindow(hWnd) &&
+    if (!g_unloading && nCmdShow != SW_HIDE && IsSearchWindow(hWnd) &&
         GetWindowThreadProcessId(hWnd, nullptr) == GetCurrentThreadId()) {
         Wh_Log(L"Showing the new search window %08X", (DWORD)(ULONG_PTR)hWnd);
         try {
-            OnSearchWindowShowing(hWnd);
+            if (TrackSearchWindow(hWnd)) {
+                ApplyStyle(true);
+
+                // Wh_ModBeforeUninit might have run meanwhile and missed this
+                // window.
+                if (g_unloading) {
+                    Uninit();
+                }
+            }
         } catch (...) {
             HRESULT hr = winrt::to_hresult();
             Wh_Log(L"Error %08X", hr);
@@ -2650,6 +2697,28 @@ BOOL WINAPI ShowWindow_Hook(HWND hWnd, int nCmdShow) {
     }
 
     return ShowWindow_Original(hWnd, nCmdShow);
+}
+
+using DestroyWindow_t = decltype(&DestroyWindow);
+DestroyWindow_t DestroyWindow_Original;
+BOOL WINAPI DestroyWindow_Hook(HWND hWnd) {
+    // The handlers are registered on the window's thread, which might outlive
+    // the window.
+    if (hWnd && hWnd == g_searchWnd &&
+        GetWindowThreadProcessId(hWnd, nullptr) == GetCurrentThreadId()) {
+        Wh_Log(L"Destroying the new search window %08X",
+               (DWORD)(ULONG_PTR)hWnd);
+        try {
+            Uninit();
+        } catch (...) {
+            HRESULT hr = winrt::to_hresult();
+            Wh_Log(L"Error %08X", hr);
+        }
+
+        g_searchWnd = nullptr;
+    }
+
+    return DestroyWindow_Original(hWnd);
 }
 
 }  // namespace NewSearchUI
@@ -2944,6 +3013,9 @@ BOOL Wh_ModInit() {
             WindhawkUtils::SetFunctionHook(ShowWindow,
                                            NewSearchUI::ShowWindow_Hook,
                                            &NewSearchUI::ShowWindow_Original);
+            WindhawkUtils::SetFunctionHook(
+                DestroyWindow, NewSearchUI::DestroyWindow_Hook,
+                &NewSearchUI::DestroyWindow_Original);
         }
 
         return TRUE;
@@ -2981,6 +3053,26 @@ void Wh_ModAfterInit() {
     } else if (g_target == Target::ShellExperienceHost ||
                g_target == Target::ShellHost) {
         CoreWindowUI::ApplySettings();
+
+        if (g_target == Target::ShellHost) {
+            // If ShellHost is already running, the search window exists and
+            // can be tracked before it's shown.
+            HWND hSearchWnd = NewSearchUI::FindSearchWindow();
+            if (hSearchWnd) {
+                Wh_Log(L"Initializing - Found search window");
+                RunFromWindowThread(
+                    hSearchWnd,
+                    [](PVOID param) {
+                        try {
+                            NewSearchUI::TrackSearchWindow((HWND)param);
+                        } catch (...) {
+                            HRESULT hr = winrt::to_hresult();
+                            Wh_Log(L"Error %08X", hr);
+                        }
+                    },
+                    hSearchWnd);
+            }
+        }
     }
 }
 
@@ -3003,10 +3095,10 @@ void Wh_ModBeforeUninit() {
                g_target == Target::ShellHost) {
         CoreWindowUI::ApplySettings();
 
-        if (g_target == Target::ShellHost && NewSearchUI::g_searchWnd) {
+        HWND hSearchWnd = NewSearchUI::g_searchWnd;
+        if (g_target == Target::ShellHost && hSearchWnd) {
             RunFromWindowThread(
-                NewSearchUI::g_searchWnd, [](PVOID) { NewSearchUI::Uninit(); },
-                nullptr);
+                hSearchWnd, [](PVOID) { NewSearchUI::Uninit(); }, nullptr);
         }
     }
 }
@@ -3042,10 +3134,11 @@ BOOL Wh_ModSettingsChanged(BOOL* bReload) {
                g_target == Target::ShellHost) {
         CoreWindowUI::ApplySettings();
 
-        if (g_target == Target::ShellHost && NewSearchUI::g_searchWnd) {
+        HWND hSearchWnd = NewSearchUI::g_searchWnd;
+        if (g_target == Target::ShellHost && hSearchWnd) {
             RunFromWindowThread(
-                NewSearchUI::g_searchWnd,
-                [](PVOID) { NewSearchUI::ApplyStyle(true); }, nullptr);
+                hSearchWnd, [](PVOID) { NewSearchUI::ApplyStyle(true); },
+                nullptr);
         }
     }
 
