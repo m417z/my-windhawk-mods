@@ -182,7 +182,7 @@ enum class Target {
 
 Target g_target;
 
-bool g_inCToastCenterExperienceManager_PositionView;
+thread_local bool g_inCToastCenterExperienceManager_PositionView;
 
 // Only accessed on the thread of the notification window.
 std::optional<VerticalAlignment> g_originalToastCenterViewAlignment;
