@@ -176,6 +176,8 @@ struct {
     bool active;
     bool vertical;
     int startRow;
+    bool hasStartBoundsRow;
+    int startBoundsRow;
     bool hasLastDropPosition;
     float lastDropPosition;
 } g_dragState;
@@ -1698,11 +1700,6 @@ struct MultirowMetrics {
     TaskbarState* taskbarState;
     double lengthWithoutExtent;
     double rowThickness;
-    // Whether the layout records the bounds of the items as arranged, in the
-    // rows they're displayed in, rather than in the single row. It does so on
-    // builds that host the system tray in an item of the taskbar frame
-    // repeater, and these bounds have to be moved to the single row too.
-    bool displayedItemBounds;
 };
 
 bool GetMultirowMetrics(FrameworkElement taskListButtonElement,
@@ -1752,8 +1749,6 @@ bool GetMultirowMetrics(FrameworkElement taskListButtonElement,
     metrics->taskbarState = taskbarState;
     metrics->lengthWithoutExtent = lengthWithoutExtent;
     metrics->rowThickness = rowThickness;
-    metrics->displayedItemBounds =
-        !FindChildByClassName(xamlRootContent, L"SystemTray.SystemTrayFrame");
     return true;
 }
 
@@ -1764,24 +1759,63 @@ double SingleRowOffset(const MultirowMetrics& metrics, int row) {
            RowOffsetSum(metrics.taskbarState, row);
 }
 
+// The row of bounds recorded by the layout, with the axes of a horizontal
+// taskbar. The layout records the bounds of an item in the single row, which
+// lies across the rows where the first row does, except on builds that host
+// the system tray in an item of the taskbar frame repeater. These record the
+// bounds as arranged, in the row that the item is displayed in.
+int RecordedBoundsRow(const MultirowMetrics& metrics,
+                      winrt::Windows::Foundation::Rect bounds) {
+    return ClampRow((int)std::lround(bounds.Y / metrics.rowThickness));
+}
+
+winrt::Windows::Foundation::Rect MoveRecordedBoundsToSingleRow(
+    const MultirowMetrics& metrics,
+    bool vertical,
+    winrt::Windows::Foundation::Rect bounds) {
+    auto rect = SwapAxesIfVertical(bounds, vertical);
+    rect.X += SingleRowOffset(metrics, RecordedBoundsRow(metrics, rect));
+    return SwapAxesIfVertical(rect, vertical);
+}
+
+// A copy of a vector of bounds recorded by the layout, moved to the single row.
+// It's laid out like the MSVC std::vector that the taskbar uses: pointers to
+// the first element, past the last one and past the end of the storage.
+class SingleRowBoundsVector {
+   public:
+    SingleRowBoundsVector(const void* vector,
+                          const MultirowMetrics& metrics,
+                          bool vertical) {
+        auto* elements =
+            static_cast<const winrt::Windows::Foundation::Rect* const*>(vector);
+        m_bounds.assign(elements[0], elements[1]);
+        for (auto& bounds : m_bounds) {
+            bounds = MoveRecordedBoundsToSingleRow(metrics, vertical, bounds);
+        }
+
+        m_vector[0] = m_bounds.data();
+        m_vector[1] = m_vector[2] = m_bounds.data() + m_bounds.size();
+    }
+
+    SingleRowBoundsVector(const SingleRowBoundsVector&) = delete;
+    SingleRowBoundsVector& operator=(const SingleRowBoundsVector&) = delete;
+
+    void* get() { return m_vector; }
+
+   private:
+    std::vector<winrt::Windows::Foundation::Rect> m_bounds;
+    winrt::Windows::Foundation::Rect* m_vector[3];
+};
+
 // Set while the taskbar calculates the drop position of a dragged item, with
-// the distance along the row to move the drop position by.
+// the row the pointer is over.
 bool g_inDropPlaceholderCalculation;
 MultirowMetrics g_dropPlaceholderMetrics;
-float g_dropPlaceholderOffset;
+int g_dropPlaceholderRow;
 
-void PrepareDropPlaceholderCalculation(const MultirowMetrics& metrics,
-                                       int row) {
-    g_dropPlaceholderMetrics = metrics;
-    g_dropPlaceholderOffset = SingleRowOffset(metrics, row);
-
-    // Bounds in the single row already include the offset of the row the drag
-    // started in. Clamped again in case the number of rows changed mid-drag.
-    if (!metrics.displayedItemBounds) {
-        g_dropPlaceholderOffset -=
-            SingleRowOffset(metrics, ClampRow(g_dragState.startRow));
-    }
-}
+// Set while the taskbar places the drop position among the bounds of the other
+// items.
+bool g_placingDropPosition;
 
 FrameworkElement TaskListButtonElement(void* pThis) {
     FrameworkElement element = nullptr;
@@ -1824,7 +1858,8 @@ void WINAPI TaskListButton_OnDragStartedGesture_Hook(
            g_dragState.startRow, point.X, point.Y, metrics.rowThickness);
 
     // The taskbar calculates the first drop position as the drag starts.
-    PrepareDropPlaceholderCalculation(metrics, g_dragState.startRow);
+    g_dropPlaceholderMetrics = metrics;
+    g_dropPlaceholderRow = g_dragState.startRow;
     ScopedFlag scopedFlag(&g_inDropPlaceholderCalculation);
 
     return original();
@@ -1863,9 +1898,9 @@ TaskListButton_UpdateDrag_Hook(void* pThis,
 
     // Gesture points are relative to the repeater, which spans all rows.
     float rowPosition = metrics.taskbarState->vertical ? point.X : point.Y;
-    int row = ClampRow((int)std::floor(rowPosition / metrics.rowThickness));
-
-    PrepareDropPlaceholderCalculation(metrics, row);
+    g_dropPlaceholderMetrics = metrics;
+    g_dropPlaceholderRow =
+        ClampRow((int)std::floor(rowPosition / metrics.rowThickness));
     ScopedFlag scopedFlag(&g_inDropPlaceholderCalculation);
 
     return original();
@@ -1893,56 +1928,77 @@ void* WINAPI TaskListDragOperation_GetDropPlaceholder_Hook(
     bool param7) {
     Wh_Log(L">");
 
-    if (g_inDropPlaceholderCalculation) {
-        float& dropPosition =
-            g_dragState.vertical ? dragBounds.Y : dragBounds.X;
-        dropPosition += g_dropPlaceholderOffset;
+    auto original = [&] {
+        return TaskListDragOperation_GetDropPlaceholder_Original(
+            pThis, result, itemBounds, itemRange, dragBounds,
+            rearrangeDirection, groupBoundsCalculator, param7);
+    };
 
-        // The caller derives the direction from the pointer position, which
-        // moves backwards whenever the drop position moves forward into the
-        // next row. 1 means forward, 0 means backwards.
-        if (g_dragState.hasLastDropPosition &&
-            dropPosition != g_dragState.lastDropPosition) {
-            rearrangeDirection =
-                dropPosition > g_dragState.lastDropPosition ? 1 : 0;
-        }
-
-        g_dragState.hasLastDropPosition = true;
-        g_dragState.lastDropPosition = dropPosition;
+    if (!g_inDropPlaceholderCalculation) {
+        return original();
     }
-
-    return TaskListDragOperation_GetDropPlaceholder_Original(
-        pThis, result, itemBounds, itemRange, dragBounds, rearrangeDirection,
-        groupBoundsCalculator, param7);
-}
-
-// Calculates the bounds of an item group from the bounds recorded by the
-// layout.
-using DragDropControllerGroupBoundsCalculator_CalculateGroupBounds_t =
-    winrt::Windows::Foundation::Rect*(
-        WINAPI*)(void* pThis,
-                 winrt::Windows::Foundation::Rect* result,
-                 unsigned int index);
-DragDropControllerGroupBoundsCalculator_CalculateGroupBounds_t
-    DragDropControllerGroupBoundsCalculator_CalculateGroupBounds_Original;
-winrt::Windows::Foundation::Rect* WINAPI
-DragDropControllerGroupBoundsCalculator_CalculateGroupBounds_Hook(
-    void* pThis,
-    winrt::Windows::Foundation::Rect* result,
-    unsigned int index) {
-    auto* bounds =
-        DragDropControllerGroupBoundsCalculator_CalculateGroupBounds_Original(
-            pThis, result, index);
 
     const MultirowMetrics& metrics = g_dropPlaceholderMetrics;
-    if (g_inDropPlaceholderCalculation && metrics.displayedItemBounds) {
-        auto rect = SwapAxesIfVertical(*bounds, g_dragState.vertical);
-        int row = ClampRow((int)std::lround(rect.Y / metrics.rowThickness));
-        rect.X += SingleRowOffset(metrics, row);
-        *bounds = SwapAxesIfVertical(rect, g_dragState.vertical);
+    bool vertical = g_dragState.vertical;
+    auto rect = SwapAxesIfVertical(dragBounds, vertical);
+
+    // The drop position is the dragged item's recorded bounds moved by the
+    // distance the pointer traveled, across the rows too, so the row of the
+    // bounds is taken in the first calculation, as the drag starts. The drop
+    // position is moved to the single row from that row, and by the distance
+    // from the row the drag started in to the row the pointer is over. Rows
+    // are clamped again in case their number changed mid-drag.
+    if (!g_dragState.hasStartBoundsRow) {
+        g_dragState.hasStartBoundsRow = true;
+        g_dragState.startBoundsRow = RecordedBoundsRow(metrics, rect);
     }
 
-    return bounds;
+    rect.X += SingleRowOffset(metrics, ClampRow(g_dragState.startBoundsRow)) +
+              SingleRowOffset(metrics, g_dropPlaceholderRow) -
+              SingleRowOffset(metrics, ClampRow(g_dragState.startRow));
+    dragBounds = SwapAxesIfVertical(rect, vertical);
+    float dropPosition = rect.X;
+
+    // The caller derives the direction from the pointer position, which moves
+    // backwards whenever the drop position moves forward into the next row. 1
+    // means forward, 0 means backwards.
+    if (g_dragState.hasLastDropPosition &&
+        dropPosition != g_dragState.lastDropPosition) {
+        rearrangeDirection =
+            dropPosition > g_dragState.lastDropPosition ? 1 : 0;
+    }
+
+    g_dragState.hasLastDropPosition = true;
+    g_dragState.lastDropPosition = dropPosition;
+
+    // Some builds take the bounds of the other items from the vector, others
+    // from the layout's bounds through GetOuterBounds.
+    SingleRowBoundsVector singleRowItemBounds(itemBounds, metrics, vertical);
+    itemBounds = singleRowItemBounds.get();
+    ScopedFlag scopedFlag(&g_placingDropPosition);
+
+    return original();
+}
+
+// Unites the recorded bounds of a range of items.
+using GetOuterBounds_t = winrt::Windows::Foundation::Rect*(
+    WINAPI*)(winrt::Windows::Foundation::Rect* result,
+             const void* bounds,
+             UINT64 range);
+GetOuterBounds_t GetOuterBounds_Original;
+winrt::Windows::Foundation::Rect* WINAPI
+GetOuterBounds_Hook(winrt::Windows::Foundation::Rect* result,
+                    const void* bounds,
+                    UINT64 range) {
+    if (!g_placingDropPosition) {
+        return GetOuterBounds_Original(result, bounds, range);
+    }
+
+    // The items of a group can wrap to the next row, so the bounds of each item
+    // are moved to the single row before they're united.
+    SingleRowBoundsVector singleRowBounds(bounds, g_dropPlaceholderMetrics,
+                                          g_dragState.vertical);
+    return GetOuterBounds_Original(result, singleRowBounds.get(), range);
 }
 
 using TaskbarFrame_SystemTrayExtent_t = void(WINAPI*)(void* pThis,
@@ -2147,9 +2203,9 @@ bool HookTaskbarViewDllSymbols(HMODULE module) {
                 TaskListDragOperation_GetDropPlaceholder_Hook,
             },
             {
-                {LR"(public: virtual struct winrt::Windows::Foundation::Rect __cdecl DragDropControllerGroupBoundsCalculator::CalculateGroupBounds(unsigned int)const )"},
-                &DragDropControllerGroupBoundsCalculator_CalculateGroupBounds_Original,
-                DragDropControllerGroupBoundsCalculator_CalculateGroupBounds_Hook,
+                {LR"(struct winrt::Windows::Foundation::Rect __cdecl GetOuterBounds(class std::vector<struct winrt::Windows::Foundation::Rect,class std::allocator<struct winrt::Windows::Foundation::Rect> > const &,struct std::pair<unsigned int,unsigned int>))"},
+                &GetOuterBounds_Original,
+                GetOuterBounds_Hook,
             },
             {
                 {LR"(public: static void __cdecl winrt::Taskbar::implementation::TaskListButtonHandlers::HandleContextRequested(struct winrt::Windows::UI::Xaml::UIElement const &,struct winrt::Windows::UI::Xaml::Input::ContextRequestedEventArgs const &))"},
