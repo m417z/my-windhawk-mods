@@ -1412,9 +1412,9 @@ int WINAPI DPA_InsertPtr_Hook(HDPA hdpa, int i, void* p) {
         return DPA_InsertPtr_Original(hdpa, lastMatchIndex + 1, p);
     }
 
-    // Secondary taskbars don't show pinned items, so follow the order of the
-    // primary taskbar: insert after the last button of an app which comes no
-    // later there.
+    // Unless taskbar buttons are shown on all taskbars, secondary taskbars
+    // don't show pinned items, so follow the order of the primary taskbar:
+    // insert after the last button of an app which comes no later there.
     PVOID taskList_TaskListUI =
         (BYTE*)g_cTaskListWnd__CreateTBGroup_TaskList + ITaskListUIOffset;
     if (g_settings.placeUngroupedItemsTogether ==
