@@ -1009,7 +1009,6 @@ void UpdateToastStyle() {
     }
 
     g_toastThreadId = GetCurrentThreadId();
-    HookToastDrag();
 
     ApplyVerticalAlignment(toastCenterView);
     RemoveLegacyRotation(toastCenterGrid);
@@ -1019,6 +1018,10 @@ void UpdateToastStyle() {
     bool verticalSlide;
     double slideSign;
     GetSlideAxis(&verticalSlide, &slideSign);
+
+    if (verticalSlide) {
+        HookToastDrag();
+    }
 
     FlowDirection systemFlowDirection = toastCenterGrid.FlowDirection();
 
