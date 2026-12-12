@@ -1769,12 +1769,16 @@ int RecordedBoundsRow(const MultirowMetrics& metrics,
     return ClampRow((int)std::lround(bounds.Y / metrics.rowThickness));
 }
 
+// Moved bounds are in the first row, so moving them again leaves them as they
+// are.
 winrt::Windows::Foundation::Rect MoveRecordedBoundsToSingleRow(
     const MultirowMetrics& metrics,
     bool vertical,
     winrt::Windows::Foundation::Rect bounds) {
     auto rect = SwapAxesIfVertical(bounds, vertical);
-    rect.X += SingleRowOffset(metrics, RecordedBoundsRow(metrics, rect));
+    int row = RecordedBoundsRow(metrics, rect);
+    rect.X += SingleRowOffset(metrics, row);
+    rect.Y -= row * metrics.rowThickness;
     return SwapAxesIfVertical(rect, vertical);
 }
 
