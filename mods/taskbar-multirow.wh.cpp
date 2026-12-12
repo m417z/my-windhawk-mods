@@ -1139,7 +1139,7 @@ TaskbarResources_OnTaskListButtonContextRequested_Hook(void* pThis,
                                                        void* args) {
     Wh_Log(L">");
 
-    auto original = [&] {
+    auto original = [=] {
         TaskbarResources_OnTaskListButtonContextRequested_Original(
             pThis, sender, args);
     };
@@ -1162,7 +1162,7 @@ TaskListButtonHandlers_HandleContextRequested_Hook(UIElement const& sender,
                                                    void* args) {
     Wh_Log(L">");
 
-    auto original = [&] {
+    auto original = [=] {
         TaskListButtonHandlers_HandleContextRequested_Original(sender, args);
     };
 
@@ -1932,7 +1932,7 @@ void* WINAPI TaskListDragOperation_GetDropPlaceholder_Hook(
     bool param7) {
     Wh_Log(L">");
 
-    auto original = [&] {
+    auto original = [=] {
         return TaskListDragOperation_GetDropPlaceholder_Original(
             pThis, result, itemBounds, itemRange, dragBounds,
             rearrangeDirection, groupBoundsCalculator, param7);
@@ -1978,10 +1978,11 @@ void* WINAPI TaskListDragOperation_GetDropPlaceholder_Hook(
     // Some builds take the bounds of the other items from the vector, others
     // from the layout's bounds through GetOuterBounds.
     SingleRowBoundsVector singleRowItemBounds(itemBounds, metrics, vertical);
-    itemBounds = singleRowItemBounds.get();
     ScopedFlag scopedFlag(&g_placingDropPosition);
 
-    return original();
+    return TaskListDragOperation_GetDropPlaceholder_Original(
+        pThis, result, singleRowItemBounds.get(), itemRange, dragBounds,
+        rearrangeDirection, groupBoundsCalculator, param7);
 }
 
 // Unites the recorded bounds of a range of items.
