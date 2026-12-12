@@ -1397,8 +1397,10 @@ int WINAPI DPA_InsertPtr_Hook(HDPA hdpa, int i, void* p) {
 
         if (g_settings.placeUngroupedItemsTogether ==
             PlaceUngroupedItemsTogetherMode::nonPinnedOnly) {
-            bool pinned = CTaskGroup_GetFlags_Original(taskGroupIter) & 1;
-            if (pinned) {
+            // Skip pinned items which have no windows on this taskbar.
+            bool isPinnedType =
+                CTaskBtnGroup_GetGroupType_Original(taskBtnGroupIter) == 2;
+            if (isPinnedType) {
                 continue;
             }
         }
