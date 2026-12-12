@@ -145,12 +145,6 @@ bool IsSameSlot(winrt::Windows::Foundation::Rect a,
            std::abs(a.Width - b.Width) < 1 && std::abs(a.Height - b.Height) < 1;
 }
 
-// Set while the taskbar calculates the drop position of a dragged item, holding
-// the distance along the row between the row the item is dragged over and the
-// single row the taskbar lays items out in.
-bool g_hasDropPlaceholderOffset;
-float g_dropPlaceholderOffset;
-
 struct TaskbarState {
     winrt::weak_ref<XamlRoot> xamlRoot;
     // Kept up to date by GetTaskbarState, as the taskbar can change its
@@ -1696,14 +1690,19 @@ HRESULT WINAPI TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride_Hook(
 }
 
 // The taskbar keeps laying items out in a single row and tracks a drag in that
-// row: the drop position is the dragged item's layout bounds moved by the
-// distance the pointer traveled. The pointer travels across the rows the items
-// are displayed in, so the drop position has to be moved by the distance
-// between the row the pointer is over and the row the drag started in.
+// row: the drop position is the dragged item's bounds moved by the distance the
+// pointer traveled, and is placed among the bounds of the other items. The
+// pointer travels across the rows the items are displayed in, so the drop
+// position has to be moved to the single row from the row the pointer is over.
 struct MultirowMetrics {
     TaskbarState* taskbarState;
     double lengthWithoutExtent;
     double rowThickness;
+    // Whether the layout records the bounds of the items as arranged, in the
+    // rows they're displayed in, rather than in the single row. It does so on
+    // builds that host the system tray in an item of the taskbar frame
+    // repeater, and these bounds have to be moved to the single row too.
+    bool displayedItemBounds;
 };
 
 bool GetMultirowMetrics(FrameworkElement taskListButtonElement,
@@ -1753,7 +1752,35 @@ bool GetMultirowMetrics(FrameworkElement taskListButtonElement,
     metrics->taskbarState = taskbarState;
     metrics->lengthWithoutExtent = lengthWithoutExtent;
     metrics->rowThickness = rowThickness;
+    metrics->displayedItemBounds =
+        !FindChildByClassName(xamlRootContent, L"SystemTray.SystemTrayFrame");
     return true;
+}
+
+// The distance along the row from where an item is displayed in the given row
+// to where the taskbar lays it out in its single row.
+double SingleRowOffset(const MultirowMetrics& metrics, int row) {
+    return row * metrics.lengthWithoutExtent -
+           RowOffsetSum(metrics.taskbarState, row);
+}
+
+// Set while the taskbar calculates the drop position of a dragged item, with
+// the distance along the row to move the drop position by.
+bool g_inDropPlaceholderCalculation;
+MultirowMetrics g_dropPlaceholderMetrics;
+float g_dropPlaceholderOffset;
+
+void PrepareDropPlaceholderCalculation(const MultirowMetrics& metrics,
+                                       int row) {
+    g_dropPlaceholderMetrics = metrics;
+    g_dropPlaceholderOffset = SingleRowOffset(metrics, row);
+
+    // Bounds in the single row already include the offset of the row the drag
+    // started in. Clamped again in case the number of rows changed mid-drag.
+    if (!metrics.displayedItemBounds) {
+        g_dropPlaceholderOffset -=
+            SingleRowOffset(metrics, ClampRow(g_dragState.startRow));
+    }
 }
 
 FrameworkElement TaskListButtonElement(void* pThis) {
@@ -1773,24 +1800,34 @@ void WINAPI TaskListButton_OnDragStartedGesture_Hook(
     winrt::Windows::Foundation::Point point) {
     Wh_Log(L">");
 
+    auto original = [=] {
+        TaskListButton_OnDragStartedGesture_Original(pThis, point);
+    };
+
     g_dragState = {};
 
     auto element = g_unloading ? nullptr : TaskListButtonElement(pThis);
     MultirowMetrics metrics;
-    if (element && GetMultirowMetrics(element, &metrics)) {
-        bool vertical = metrics.taskbarState->vertical;
-        auto offset = element.ActualOffset();
-
-        g_dragState.active = true;
-        g_dragState.vertical = vertical;
-        g_dragState.startRow = ClampRow((int)std::lround(
-            (vertical ? offset.x : offset.y) / metrics.rowThickness));
-
-        Wh_Log(L"Drag started in row %d (point=%f,%f, rowThickness=%f)",
-               g_dragState.startRow, point.X, point.Y, metrics.rowThickness);
+    if (!element || !GetMultirowMetrics(element, &metrics)) {
+        return original();
     }
 
-    TaskListButton_OnDragStartedGesture_Original(pThis, point);
+    bool vertical = metrics.taskbarState->vertical;
+    auto offset = element.ActualOffset();
+
+    g_dragState.active = true;
+    g_dragState.vertical = vertical;
+    g_dragState.startRow = ClampRow((int)std::lround(
+        (vertical ? offset.x : offset.y) / metrics.rowThickness));
+
+    Wh_Log(L"Drag started in row %d (point=%f,%f, rowThickness=%f)",
+           g_dragState.startRow, point.X, point.Y, metrics.rowThickness);
+
+    // The taskbar calculates the first drop position as the drag starts.
+    PrepareDropPlaceholderCalculation(metrics, g_dragState.startRow);
+    ScopedFlag scopedFlag(&g_inDropPlaceholderCalculation);
+
+    return original();
 }
 
 using TaskListButton_OnDragCompletedGesture_t = void(WINAPI*)(void* pThis);
@@ -1827,13 +1864,9 @@ TaskListButton_UpdateDrag_Hook(void* pThis,
     // Gesture points are relative to the repeater, which spans all rows.
     float rowPosition = metrics.taskbarState->vertical ? point.X : point.Y;
     int row = ClampRow((int)std::floor(rowPosition / metrics.rowThickness));
-    // Clamped again in case the number of rows changed mid-drag.
-    int startRow = ClampRow(g_dragState.startRow);
 
-    g_dropPlaceholderOffset = (row - startRow) * metrics.lengthWithoutExtent -
-                              (RowOffsetSum(metrics.taskbarState, row) -
-                               RowOffsetSum(metrics.taskbarState, startRow));
-    ScopedFlag scopedFlag(&g_hasDropPlaceholderOffset);
+    PrepareDropPlaceholderCalculation(metrics, row);
+    ScopedFlag scopedFlag(&g_inDropPlaceholderCalculation);
 
     return original();
 }
@@ -1860,7 +1893,7 @@ void* WINAPI TaskListDragOperation_GetDropPlaceholder_Hook(
     bool param7) {
     Wh_Log(L">");
 
-    if (g_hasDropPlaceholderOffset) {
+    if (g_inDropPlaceholderCalculation) {
         float& dropPosition =
             g_dragState.vertical ? dragBounds.Y : dragBounds.X;
         dropPosition += g_dropPlaceholderOffset;
@@ -1881,6 +1914,35 @@ void* WINAPI TaskListDragOperation_GetDropPlaceholder_Hook(
     return TaskListDragOperation_GetDropPlaceholder_Original(
         pThis, result, itemBounds, itemRange, dragBounds, rearrangeDirection,
         groupBoundsCalculator, param7);
+}
+
+// Calculates the bounds of an item group from the bounds recorded by the
+// layout.
+using DragDropControllerGroupBoundsCalculator_CalculateGroupBounds_t =
+    winrt::Windows::Foundation::Rect*(
+        WINAPI*)(void* pThis,
+                 winrt::Windows::Foundation::Rect* result,
+                 unsigned int index);
+DragDropControllerGroupBoundsCalculator_CalculateGroupBounds_t
+    DragDropControllerGroupBoundsCalculator_CalculateGroupBounds_Original;
+winrt::Windows::Foundation::Rect* WINAPI
+DragDropControllerGroupBoundsCalculator_CalculateGroupBounds_Hook(
+    void* pThis,
+    winrt::Windows::Foundation::Rect* result,
+    unsigned int index) {
+    auto* bounds =
+        DragDropControllerGroupBoundsCalculator_CalculateGroupBounds_Original(
+            pThis, result, index);
+
+    const MultirowMetrics& metrics = g_dropPlaceholderMetrics;
+    if (g_inDropPlaceholderCalculation && metrics.displayedItemBounds) {
+        auto rect = SwapAxesIfVertical(*bounds, g_dragState.vertical);
+        int row = ClampRow((int)std::lround(rect.Y / metrics.rowThickness));
+        rect.X += SingleRowOffset(metrics, row);
+        *bounds = SwapAxesIfVertical(rect, g_dragState.vertical);
+    }
+
+    return bounds;
 }
 
 using TaskbarFrame_SystemTrayExtent_t = void(WINAPI*)(void* pThis,
@@ -2083,6 +2145,11 @@ bool HookTaskbarViewDllSymbols(HMODULE module) {
                 },
                 &TaskListDragOperation_GetDropPlaceholder_Original,
                 TaskListDragOperation_GetDropPlaceholder_Hook,
+            },
+            {
+                {LR"(public: virtual struct winrt::Windows::Foundation::Rect __cdecl DragDropControllerGroupBoundsCalculator::CalculateGroupBounds(unsigned int)const )"},
+                &DragDropControllerGroupBoundsCalculator_CalculateGroupBounds_Original,
+                DragDropControllerGroupBoundsCalculator_CalculateGroupBounds_Hook,
             },
             {
                 {LR"(public: static void __cdecl winrt::Taskbar::implementation::TaskListButtonHandlers::HandleContextRequested(struct winrt::Windows::UI::Xaml::UIElement const &,struct winrt::Windows::UI::Xaml::Input::ContextRequestedEventArgs const &))"},
