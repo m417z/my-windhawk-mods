@@ -332,19 +332,16 @@ FrameworkElement FindChildByClassName(FrameworkElement element,
 }
 
 bool IsTargetCoreWindow(HWND hWnd) {
-    DWORD processId = 0;
-    if (!hWnd || !GetWindowThreadProcessId(hWnd, &processId)) {
-        return false;
-    }
-
-    if (_wcsicmp(GetProcessFileName(processId).c_str(),
-                 L"ShellExperienceHost.exe") != 0) {
-        return false;
-    }
-
     WCHAR szClassName[32];
-    if (GetClassName(hWnd, szClassName, ARRAYSIZE(szClassName)) == 0 ||
+    if (!hWnd || GetClassName(hWnd, szClassName, ARRAYSIZE(szClassName)) == 0 ||
         _wcsicmp(szClassName, L"Windows.UI.Core.CoreWindow") != 0) {
+        return false;
+    }
+
+    DWORD processId = 0;
+    if (!GetWindowThreadProcessId(hWnd, &processId) ||
+        _wcsicmp(GetProcessFileName(processId).c_str(),
+                 L"ShellExperienceHost.exe") != 0) {
         return false;
     }
 
@@ -469,7 +466,10 @@ std::vector<HWND> GetCoreWindows() {
         [](HWND hWnd, LPARAM lParam) -> BOOL {
             ENUM_WINDOWS_PARAM& param = *(ENUM_WINDOWS_PARAM*)lParam;
 
-            if (IsTargetCoreWindow(hWnd)) {
+            DWORD processId = 0;
+            if (GetWindowThreadProcessId(hWnd, &processId) &&
+                processId == GetCurrentProcessId() &&
+                IsTargetCoreWindow(hWnd)) {
                 param.hWnds->push_back(hWnd);
             }
 
@@ -997,33 +997,39 @@ void HookToastDrag() {
 
 // Toasts slide in and are dragged out along the X axis of their toast view,
 // which is mirrored when the view is right-to-left. To slide in from the left,
-// the toast views are made right-to-left, and their content keeps the system
-// flow direction. To slide in from the top or bottom, the slide animations are
-// moved to the Y axis, and so is dragging.
-void UpdateToastStyle() {
-    FrameworkElement toastCenterView = nullptr;
-    FrameworkElement toastCenterGrid = nullptr;
-    if (!FindToastCenterElements(&toastCenterView, &toastCenterGrid)) {
-        Wh_Log(L"Failed to find toast center elements");
+// the toast view is made right-to-left, and its content keeps the system flow
+// direction. To slide in from the top or bottom, the slide animations are moved
+// to the Y axis.
+void ApplyToastViewStyle(FrameworkElement toastView,
+                         FlowDirection systemFlowDirection) {
+    FrameworkElement mainGrid = FindChildByName(toastView, L"MainGrid");
+    if (!mainGrid) {
         return;
     }
-
-    g_toastThreadId = GetCurrentThreadId();
-
-    ApplyVerticalAlignment(toastCenterView);
-    RemoveLegacyRotation(toastCenterGrid);
-
-    std::optional<AnimationDirection> direction = GetAnimationDirection();
 
     bool verticalSlide;
     double slideSign;
     GetSlideAxis(&verticalSlide, &slideSign);
+    ApplySlideAxis(mainGrid, verticalSlide, slideSign);
 
-    if (verticalSlide) {
-        HookToastDrag();
+    // Older Windows 11 versions have both RevealGrid and RevealGrid2
+    // (before ~Jul 2026). Newer builds only have RevealGrid.
+    std::vector<FrameworkElement> contentGrids;
+    for (PCWSTR contentGridName : {L"RevealGrid", L"RevealGrid2"}) {
+        if (FrameworkElement contentGrid =
+                FindChildByName(mainGrid, contentGridName)) {
+            RemoveLegacyRotation(contentGrid);
+            contentGrids.push_back(contentGrid);
+        }
     }
 
-    FlowDirection systemFlowDirection = toastCenterGrid.FlowDirection();
+    if (contentGrids.empty()) {
+        Wh_Log(L"Failed to find content of toast view %s",
+               toastView.Name().c_str());
+        return;
+    }
+
+    std::optional<AnimationDirection> direction = GetAnimationDirection();
 
     std::optional<FlowDirection> toastViewFlowDirection;
     if (direction == AnimationDirection::fromLeft) {
@@ -1041,39 +1047,39 @@ void UpdateToastStyle() {
         contentFlowDirection = systemFlowDirection;
     }
 
+    SetFlowDirection(toastView, toastViewFlowDirection);
+    for (auto& contentGrid : contentGrids) {
+        SetFlowDirection(contentGrid, contentFlowDirection);
+    }
+}
+
+void UpdateToastStyle() {
+    FrameworkElement toastCenterView = nullptr;
+    FrameworkElement toastCenterGrid = nullptr;
+    if (!FindToastCenterElements(&toastCenterView, &toastCenterGrid)) {
+        Wh_Log(L"Failed to find toast center elements");
+        return;
+    }
+
+    g_toastThreadId = GetCurrentThreadId();
+
+    ApplyVerticalAlignment(toastCenterView);
+    RemoveLegacyRotation(toastCenterGrid);
+
+    bool verticalSlide;
+    double slideSign;
+    GetSlideAxis(&verticalSlide, &slideSign);
+
+    if (verticalSlide) {
+        HookToastDrag();
+    }
+
+    FlowDirection systemFlowDirection = toastCenterGrid.FlowDirection();
+
     EnumChildElements(toastCenterGrid, [&](FrameworkElement toastView) {
-        auto name = toastView.Name();
-        if (!IsToastViewName(name)) {
-            return false;  // continue enumeration
+        if (IsToastViewName(toastView.Name())) {
+            ApplyToastViewStyle(toastView, systemFlowDirection);
         }
-
-        FrameworkElement mainGrid = FindChildByName(toastView, L"MainGrid");
-        if (!mainGrid) {
-            return false;  // continue enumeration
-        }
-
-        // Older Windows 11 versions have both RevealGrid and RevealGrid2
-        // (before ~Jul 2026). Newer builds only have RevealGrid.
-        std::vector<FrameworkElement> contentGrids;
-        for (PCWSTR contentGridName : {L"RevealGrid", L"RevealGrid2"}) {
-            if (FrameworkElement contentGrid =
-                    FindChildByName(mainGrid, contentGridName)) {
-                RemoveLegacyRotation(contentGrid);
-                contentGrids.push_back(contentGrid);
-            }
-        }
-
-        if (contentGrids.empty()) {
-            Wh_Log(L"Failed to find content of toast view %s", name.c_str());
-            return false;  // continue enumeration
-        }
-
-        SetFlowDirection(toastView, toastViewFlowDirection);
-        for (auto& contentGrid : contentGrids) {
-            SetFlowDirection(contentGrid, contentFlowDirection);
-        }
-
-        ApplySlideAxis(mainGrid, verticalSlide, slideSign);
 
         return false;  // continue enumeration to find all toast views
     });
@@ -1088,16 +1094,6 @@ void UpdateToastStyleSafe() {
     }
 }
 
-bool IsToastView(FrameworkElement element) {
-    if (!IsToastViewName(element.Name())) {
-        return false;
-    }
-
-    auto parent =
-        Media::VisualTreeHelper::GetParent(element).try_as<FrameworkElement>();
-    return parent && parent.Name() == L"ToastCenterGrid";
-}
-
 using VisualStateManager_GoToState_t = int32_t(WINAPI*)(void* pThis,
                                                         void* control,
                                                         void* stateName,
@@ -1110,20 +1106,21 @@ int32_t WINAPI VisualStateManager_GoToState_Hook(void* pThis,
                                                  bool useTransitions,
                                                  bool* succeeded) {
     // A toast's transitions are created when it's first shown, right before
-    // they start, so they're also retargeted here.
+    // they start, so the toast's style is also applied here.
     const auto& state = *reinterpret_cast<const winrt::hstring*>(&stateName);
     if (useTransitions && control && IsSlideState(state)) {
         try {
             winrt::Windows::Foundation::IInspectable object{nullptr};
             winrt::copy_from_abi(object, control);
             auto toastView = object.try_as<FrameworkElement>();
-            if (toastView && IsToastView(toastView)) {
-                if (FrameworkElement mainGrid =
-                        FindChildByName(toastView, L"MainGrid")) {
-                    bool vertical;
-                    double sign;
-                    GetSlideAxis(&vertical, &sign);
-                    ApplySlideAxis(mainGrid, vertical, sign);
+            if (toastView && IsToastViewName(toastView.Name())) {
+                auto toastCenterGrid =
+                    Media::VisualTreeHelper::GetParent(toastView)
+                        .try_as<FrameworkElement>();
+                if (toastCenterGrid &&
+                    toastCenterGrid.Name() == L"ToastCenterGrid") {
+                    ApplyToastViewStyle(toastView,
+                                        toastCenterGrid.FlowDirection());
                 }
             }
         } catch (...) {
@@ -1217,12 +1214,6 @@ BOOL WINAPI SetWindowPos_Hook(HWND hWnd,
         uFlags &= ~SWP_NOMOVE;
         X = rc.left;
         Y = rc.top;
-    }
-
-    if (uFlags & SWP_NOSIZE) {
-        uFlags &= ~SWP_NOSIZE;
-        cx = rc.right - rc.left;
-        cy = rc.bottom - rc.top;
     }
 
     AdjustCoreWindowPos(&X, &Y, &cx, &cy);
