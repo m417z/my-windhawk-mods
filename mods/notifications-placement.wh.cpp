@@ -1189,7 +1189,7 @@ BOOL WINAPI SetWindowPos_Hook(HWND hWnd,
                               int cx,
                               int cy,
                               UINT uFlags) {
-    auto original = [&]() {
+    auto original = [=]() {
         return SetWindowPos_Original(hWnd, hWndInsertAfter, X, Y, cx, cy,
                                      uFlags);
     };
@@ -1206,8 +1206,8 @@ BOOL WINAPI SetWindowPos_Hook(HWND hWnd,
     // Skip if no size.
     if (uFlags & SWP_NOSIZE) {
         Wh_Log(L"Skipping");
-        uFlags |= SWP_NOMOVE | SWP_NOSIZE;
-        return original();
+        return SetWindowPos_Original(hWnd, hWndInsertAfter, X, Y, cx, cy,
+                                     uFlags | SWP_NOMOVE);
     }
 
     if (uFlags & SWP_NOMOVE) {
