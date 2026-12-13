@@ -2661,6 +2661,7 @@ class QueryDataCollectionSession {
     bool SampleData();
     std::optional<double> QueryData(MetricType type);
     std::optional<double> QueryDataAvg(MetricType type);
+    std::optional<double> QueryBusiestGpuEngineUsage();
 
    private:
     struct QueryDataResult {
@@ -2918,6 +2919,53 @@ std::optional<double> QueryDataCollectionSession::QueryDataAvg(
         return std::nullopt;
     }
     return result->sum / result->count;
+}
+
+// GPU Engine instances are per process and engine, e.g.
+// "pid_1234_luid_0x00000000_0x0000ABCD_phys_0_eng_0_engtype_3D". Engines run in
+// parallel, so like Task Manager, sum the processes of each engine and return
+// the busiest engine.
+std::optional<double> QueryDataCollectionSession::QueryBusiestGpuEngineUsage() {
+    const auto& metric = metrics_[static_cast<int>(MetricType::kGpuUsage)];
+
+    // The paths are filtered to a single adapter, so the instance name from
+    // "_phys_" onward identifies the engine.
+    std::vector<std::pair<std::wstring_view, double>> engines;
+    for (const auto& entry : metric.counters) {
+        PDH_FMT_COUNTERVALUE val;
+        PDH_STATUS hr = PdhGetFormattedCounterValue(
+            entry.counter, PDH_FMT_DOUBLE, nullptr, &val);
+        if (FAILED(hr)) {
+            Wh_Log(L"PdhGetFormattedCounterValue error %08X", hr);
+            continue;
+        }
+
+        std::wstring_view instance = ExtractInstanceName(entry.path);
+        auto phys_pos = instance.find(L"_phys_");
+        if (phys_pos == std::wstring_view::npos) {
+            continue;
+        }
+
+        std::wstring_view engine = instance.substr(phys_pos);
+        auto it =
+            std::find_if(engines.begin(), engines.end(),
+                         [&](const auto& e) { return e.first == engine; });
+        if (it != engines.end()) {
+            it->second += val.doubleValue;
+        } else {
+            engines.emplace_back(engine, val.doubleValue);
+        }
+    }
+
+    if (engines.empty()) {
+        return std::nullopt;
+    }
+
+    double busiest = 0;
+    for (const auto& [engine, usage] : engines) {
+        busiest = std::max(busiest, usage);
+    }
+    return busiest;
 }
 
 // Implemented according to the note here:
@@ -4038,7 +4086,7 @@ PCWSTR GetGpuFormatted() {
             return false;
         }
         std::optional<double> val =
-            g_dataCollectionSession->QueryData(MetricType::kGpuUsage);
+            g_dataCollectionSession->QueryBusiestGpuEngineUsage();
         if (!val) {
             return false;
         }
