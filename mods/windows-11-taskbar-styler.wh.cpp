@@ -19699,6 +19699,78 @@ FrameworkElement FindTaskbarFrameBackground(
     return nullptr;
 }
 
+// Whether something other than an animation can move the element away from its
+// layout offset in its parent: a transform of its own, or mirroring.
+bool HasOwnTransform(UIElement const& element, UIElement const& parent) {
+    using winrt::Windows::Foundation::Numerics::float3;
+    using winrt::Windows::Foundation::Numerics::float4x4;
+
+    try {
+        if (auto renderTransform = element.RenderTransform()) {
+            auto origin = renderTransform.TransformPoint({0, 0});
+            auto unitX = renderTransform.TransformPoint({1, 0});
+            auto unitY = renderTransform.TransformPoint({0, 1});
+            if (origin.X != 0 || origin.Y != 0 || unitX.X != 1 ||
+                unitX.Y != 0 || unitY.X != 0 || unitY.Y != 1) {
+                return true;
+            }
+        }
+
+        if (element.Projection() || element.Transform3D() ||
+            element.Translation() != float3::zero() ||
+            element.Scale() != float3::one() || element.Rotation() != 0 ||
+            element.TransformMatrix() != float4x4::identity()) {
+            return true;
+        }
+
+        auto elementFe = element.try_as<FrameworkElement>();
+        auto parentFe = parent.try_as<FrameworkElement>();
+        return elementFe && parentFe &&
+               elementFe.FlowDirection() != parentFe.FlowDirection();
+    } catch (winrt::hresult_error const& ex) {
+        Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+        return true;
+    }
+}
+
+// The offset that animations outside of layout add to an element's position
+// relative to an ancestor: per element of the chain, where TransformToVisual
+// places it minus its layout offset. Elements with their own transform are
+// skipped, since for them that difference includes the transform.
+winrt::Windows::Foundation::Point AnimatedOffsetInAncestor(
+    UIElement element,
+    UIElement const& ancestor) {
+    float x = 0;
+    float y = 0;
+    try {
+        while (element && element != ancestor) {
+            auto parent = Media::VisualTreeHelper::GetParent(element)
+                              .try_as<UIElement>();
+            if (!parent) {
+                break;
+            }
+
+            if (!HasOwnTransform(element, parent)) {
+                auto layoutOffset = element.ActualOffset();
+                auto parentToAncestor = parent.TransformToVisual(ancestor);
+                auto actual = parentToAncestor.TransformPoint(
+                    element.TransformToVisual(parent).TransformPoint({0, 0}));
+                auto atRest = parentToAncestor.TransformPoint(
+                    {layoutOffset.x, layoutOffset.y});
+                x += actual.X - atRest.X;
+                y += actual.Y - atRest.Y;
+            }
+
+            element = std::move(parent);
+        }
+    } catch (winrt::hresult_error const& ex) {
+        Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+        return {0, 0};
+    }
+
+    return {x, y};
+}
+
 // Click-through taskbar: clip the top-level taskbar window to the TaskbarFrame
 // and SystemTrayFrame rects so the empty areas become both invisible and
 // click-through. When the tray is an item inside the frame, the frame's
@@ -19759,7 +19831,9 @@ void UpdateClickThroughRegion(ClickThroughTaskbarState& state) {
         return;
     }
 
-    // Bounds of a frame relative to the island root, in DIPs.
+    // Bounds of a frame relative to the island root, in DIPs, where the frame
+    // rests. The region can be applied mid-animation, e.g. Explorer resets it
+    // as the auto-hide slide starts, and no layout pass follows the animation.
     auto frameRect = [&content](FrameworkElement const& frame)
         -> std::optional<winrt::Windows::Foundation::Rect> {
         if (!frame) {
@@ -19771,6 +19845,9 @@ void UpdateClickThroughRegion(ClickThroughTaskbarState& state) {
         if (rect.Width <= 0 || rect.Height <= 0) {
             return std::nullopt;
         }
+        auto animatedOffset = AnimatedOffsetInAncestor(frame, content);
+        rect.X -= animatedOffset.X;
+        rect.Y -= animatedOffset.Y;
         return rect;
     };
 
