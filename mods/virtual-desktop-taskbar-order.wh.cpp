@@ -92,8 +92,8 @@ bool IsButtonGroupOf(void* p, void* taskGroup) {
 // IVirtualDesktop pointer. The keys and the task groups are only compared.
 std::map<std::pair<HDPA, void*>, std::vector<void*>> g_desktopArrangements;
 
-// The desktop which the taskbar shows, null until the first switch since the
-// mod was loaded.
+// The desktop for which the taskbar last updated its buttons, null until the
+// first update or switch since the mod was loaded.
 void* g_currentDesktop;
 
 struct DesktopSwitch {
@@ -166,7 +166,10 @@ HRESULT HandleDesktopSwitch(void* oldDesktop,
 
     Wh_Log(L"> oldDesktop=%p, newDesktop=%p", oldDesktop, newDesktop);
 
-    DesktopSwitch desktopSwitch{oldDesktop, newDesktop, {}};
+    // The notification's desktops are stale if it's handled after a later
+    // switch, see HandleVirtualDesktopInclusionUpdate.
+    DesktopSwitch desktopSwitch{
+        g_currentDesktop ? g_currentDesktop : oldDesktop, newDesktop, {}};
     g_desktopSwitch = &desktopSwitch;
     HRESULT hr = original();
     g_desktopSwitch = nullptr;
@@ -188,9 +191,51 @@ HRESULT HandleDesktopSwitch(void* oldDesktop,
         }
     }
 
-    g_currentDesktop = newDesktop;
+    g_currentDesktop = desktopSwitch.newDesktop;
 
     return hr;
+}
+
+// Explorer queues the virtual desktop notifications, and the taskbar updates
+// its buttons for the desktop which is current when it handles one, not for the
+// notification's new desktop.
+void HandleVirtualDesktopInclusionUpdate(void* desktop) {
+    if (GetCurrentThreadId() != g_taskbarThreadId) {
+        return;
+    }
+
+    Wh_Log(L"> desktop=%p", desktop);
+
+    if (g_desktopSwitch) {
+        g_desktopSwitch->newDesktop = desktop;
+    } else {
+        g_currentDesktop = desktop;
+    }
+}
+
+using CTaskBand__UpdateVirtualDesktopInclusion_t =
+    HRESULT(WINAPI*)(void* pThis, void* desktop);  // IVirtualDesktop*
+CTaskBand__UpdateVirtualDesktopInclusion_t
+    CTaskBand__UpdateVirtualDesktopInclusion_Original;
+HRESULT WINAPI CTaskBand__UpdateVirtualDesktopInclusion_Hook(void* pThis,
+                                                             void* desktop) {
+    HandleVirtualDesktopInclusionUpdate(desktop);
+    return CTaskBand__UpdateVirtualDesktopInclusion_Original(pThis, desktop);
+}
+
+CTaskBand__UpdateVirtualDesktopInclusion_t
+    CTaskBand__UpdateVirtualDesktopInclusionVector_Original;
+HRESULT WINAPI
+CTaskBand__UpdateVirtualDesktopInclusionVector_Hook(void* pThis,
+                                                    void* desktops) {
+    // A std::vector<wil::com_ptr_t<IVirtualDesktop>>, passed by address.
+    void** const* vector = (void** const*)desktops;
+    if (vector[0] != vector[1]) {
+        HandleVirtualDesktopInclusionUpdate(*vector[0]);
+    }
+
+    return CTaskBand__UpdateVirtualDesktopInclusionVector_Original(pThis,
+                                                                   desktops);
 }
 
 using CTaskBand_CurrentVirtualDesktopChanged_t =
@@ -510,6 +555,14 @@ bool HookExplorerPatcherSymbols(HMODULE explorerPatcherModule) {
         {R"(?CurrentVirtualDesktopChangedAnimated@CTaskBand@@UEAAJPEAUIVirtualDesktop@@0@Z)",
          &CTaskBand_CurrentVirtualDesktopChangedAnimated_Original,
          CTaskBand_CurrentVirtualDesktopChangedAnimated_Hook},
+        {// Exported by the ExplorerPatcher taskbars (ge, ni, rs2).
+         R"(?_UpdateVirtualDesktopInclusion@CTaskBand@@IEAAJPEAUIVirtualDesktop@@@Z)",
+         &CTaskBand__UpdateVirtualDesktopInclusion_Original,
+         CTaskBand__UpdateVirtualDesktopInclusion_Hook, true},
+        {// Not exported as of ExplorerPatcher 26100.9711.71.3.
+         R"(?_UpdateVirtualDesktopInclusion@CTaskBand@@IEAAJV?$vector@V?$com_ptr_t@UIVirtualDesktop@@Uerr_returncode_policy@wil@@@wil@@V?$allocator@V?$com_ptr_t@UIVirtualDesktop@@Uerr_returncode_policy@wil@@@wil@@@std@@@std@@@Z)",
+         &CTaskBand__UpdateVirtualDesktopInclusionVector_Original,
+         CTaskBand__UpdateVirtualDesktopInclusionVector_Hook, true},
     };
 
     bool succeeded = true;
@@ -659,6 +712,18 @@ bool HookTaskbarSymbols() {
             {LR"(public: virtual long __cdecl CTaskBand::CurrentVirtualDesktopChangedAnimated(struct IVirtualDesktop *,struct IVirtualDesktop *))"},
             &CTaskBand_CurrentVirtualDesktopChangedAnimated_Original,
             CTaskBand_CurrentVirtualDesktopChangedAnimated_Hook,
+        },
+        {
+            {LR"(protected: long __cdecl CTaskBand::_UpdateVirtualDesktopInclusion(struct IVirtualDesktop *))"},
+            &CTaskBand__UpdateVirtualDesktopInclusion_Original,
+            CTaskBand__UpdateVirtualDesktopInclusion_Hook,
+            true,  // The Windows 10 taskbar since 1607, and Windows 11 21H2.
+        },
+        {
+            {LR"(protected: long __cdecl CTaskBand::_UpdateVirtualDesktopInclusion(class std::vector<class wil::com_ptr_t<struct IVirtualDesktop,struct wil::err_returncode_policy>,class std::allocator<class wil::com_ptr_t<struct IVirtualDesktop,struct wil::err_returncode_policy> > >))"},
+            &CTaskBand__UpdateVirtualDesktopInclusionVector_Original,
+            CTaskBand__UpdateVirtualDesktopInclusionVector_Hook,
+            true,  // Windows 11 22H2 and newer.
         },
     };
 
