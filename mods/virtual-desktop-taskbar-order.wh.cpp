@@ -49,6 +49,7 @@ check out [7+ Taskbar Tweaker](https://tweaker.ramensoftware.com/).
 #include <algorithm>
 #include <atomic>
 #include <climits>
+#include <iterator>
 #include <map>
 #include <utility>
 #include <vector>
@@ -78,119 +79,324 @@ void* CTaskBtnGroup_ITaskBtnGroup_vftable;
 using CTaskBtnGroup_GetGroup_t = void*(WINAPI*)(void* pThis);
 CTaskBtnGroup_GetGroup_t CTaskBtnGroup_GetGroup;
 
-bool IsButtonGroup(void* p) {
-    return p && *(void**)p == CTaskBtnGroup_ITaskBtnGroup_vftable;
+// DPA hooks are process-wide. Query only live objects during a taskbar create,
+// move or matching destruction. One unfamiliar member invalidates the list.
+void* ButtonTask(void* p) {
+    void* vtable = nullptr;
+    if (!p || !CTaskBtnGroup_GetGroup || !CTaskBtnGroup_ITaskBtnGroup_vftable ||
+        !ReadProcessMemory(GetCurrentProcess(), p, &vtable, sizeof(vtable),
+                           nullptr) ||
+        vtable != CTaskBtnGroup_ITaskBtnGroup_vftable) {
+        return nullptr;
+    }
+    return CTaskBtnGroup_GetGroup(p);
 }
 
-bool IsButtonGroupOf(void* p, void* taskGroup) {
-    return taskGroup && IsButtonGroup(p) &&
-           CTaskBtnGroup_GetGroup(p) == taskGroup;
-}
-
-// The task groups of each taskbar's buttons, in order, per virtual desktop. A
-// taskbar is identified by the DPA of its button groups, and a desktop by its
-// IVirtualDesktop pointer. The keys and the task groups are only compared.
-std::map<std::pair<HDPA, void*>, std::vector<void*>> g_desktopArrangements;
-
-// The desktop which the taskbar shows, null until the first switch since the
-// mod was loaded.
-void* g_currentDesktop;
+template <typename T>
+struct ScopedValue {
+    T& slot;
+    T previous;
+    ScopedValue(T& slot, T value)
+        : slot(slot), previous(std::exchange(slot, value)) {}
+    ~ScopedValue() { slot = previous; }
+};
 
 struct DesktopSwitch {
     void* oldDesktop;
     void* newDesktop;
-    std::vector<HDPA> savedDpas;
+    bool operator==(const DesktopSwitch&) const = default;
 };
 
-// Set while the taskbar updates its buttons for a virtual desktop switch.
+// Only the call stack unwinds. A nested transition supersedes its caller even
+// for buttons created by the caller after the nested notification returns.
 thread_local DesktopSwitch* g_desktopSwitch;
+thread_local unsigned g_switchDepth;
+DesktopSwitch g_recent[8];
+bool g_canSnapshot;
+void* g_currentDesktop;
 
-std::vector<void*> GetButtonGroupsOrder(HDPA hdpa) {
-    std::vector<void*> taskGroups;
-    for (int i = 0; i < DPA_GetPtrCount(hdpa); i++) {
-        taskGroups.push_back(CTaskBtnGroup_GetGroup(DPA_GetPtr(hdpa, i)));
-    }
+using Order = std::vector<void*>;
 
-    return taskGroups;
-}
+// Comparison tokens only. Prefer an exact cache match at destruction; a hot
+// load may first see the list just before Explorer removes a button.
+struct ButtonList {
+    Order buttons;
+    Order groups;
 
-// Saves the arrangement of the old desktop the first time the switch changes
-// the taskbar's buttons.
-void SaveArrangementBeforeSwitchChange(HDPA hdpa) {
-    std::vector<HDPA>& savedDpas = g_desktopSwitch->savedDpas;
-    if (std::ranges::find(savedDpas, hdpa) != savedDpas.end()) {
-        return;
-    }
-
-    savedDpas.push_back(hdpa);
-
-    g_desktopArrangements[{hdpa, g_desktopSwitch->oldDesktop}] =
-        GetButtonGroupsOrder(hdpa);
-}
-
-// Returns the index at which the task group's new button group gets the
-// position it had in the arrangement of the new desktop, or INT_MAX to append
-// it.
-int GetDesktopArrangementIndex(HDPA hdpa, void* taskGroup) {
-    auto it = g_desktopArrangements.find({hdpa, g_desktopSwitch->newDesktop});
-    if (it == g_desktopArrangements.end()) {
-        return INT_MAX;
-    }
-
-    const std::vector<void*>& arrangement = it->second;
-    auto position = std::ranges::find(arrangement, taskGroup);
-    if (position == arrangement.end()) {
-        return INT_MAX;
-    }
-
-    // Insert before the first button group which follows it in the
-    // arrangement.
-    for (int i = 0; i < DPA_GetPtrCount(hdpa); i++) {
-        void* buttonTaskGroup = CTaskBtnGroup_GetGroup(DPA_GetPtr(hdpa, i));
-        if (std::find(position + 1, arrangement.end(), buttonTaskGroup) !=
-            arrangement.end()) {
-            return i;
+    bool Read(HDPA hdpa) {
+        int count = DPA_GetPtrCount(hdpa);
+        buttons.reserve(static_cast<size_t>(count) + 1);
+        groups.reserve(static_cast<size_t>(count) + 1);
+        for (int i = 0; i < count; i++) {
+            void* button = DPA_GetPtr(hdpa, i);
+            void* group = ButtonTask(button);
+            if (!group) {
+                return false;
+            }
+            buttons.push_back(button);
+            groups.push_back(group);
         }
+        return true;
     }
 
-    return INT_MAX;
-}
+    bool Matches(HDPA hdpa) const {
+        if (DPA_GetPtrCount(hdpa) != static_cast<int>(buttons.size())) {
+            return false;
+        }
+        for (int i = 0; i < DPA_GetPtrCount(hdpa); i++) {
+            if (DPA_GetPtr(hdpa, i) != buttons[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
 
-template <typename Function>
-HRESULT HandleDesktopSwitch(void* oldDesktop,
-                            void* newDesktop,
-                            Function original) {
-    if (GetCurrentThreadId() != g_taskbarThreadId || g_desktopSwitch) {
-        return original();
+struct Arrangement {
+    Order groups;
+    Order missing;
+    bool manual = false;
+
+    bool Contains(void* group) const {
+        return std::ranges::find(groups, group) != groups.end();
     }
 
-    Wh_Log(L"> oldDesktop=%p, newDesktop=%p", oldDesktop, newDesktop);
+    // Insert before the first live successor, never move existing buttons.
+    int Index(const Order& live, void* taskGroup) const {
+        auto position = std::ranges::find(groups, taskGroup);
+        if (position != groups.end()) {
+            for (size_t i = 0; i < live.size(); i++) {
+                if (std::find(position + 1, groups.end(), live[i]) != groups.end()) {
+                    return static_cast<int>(i);
+                }
+            }
+        }
+        return INT_MAX;
+    }
+};
 
-    DesktopSwitch desktopSwitch{oldDesktop, newDesktop, {}};
-    g_desktopSwitch = &desktopSwitch;
-    HRESULT hr = original();
-    g_desktopSwitch = nullptr;
+struct Taskbar {
+    std::map<void*, Arrangement> layouts;
+    ButtonList live;
 
-    if (!g_currentDesktop) {
-        // Drags before the first switch saved arrangements without the
-        // desktop. Keep them unless the switch saved newer ones.
-        std::vector<HDPA> pendingDpas;
-        for (const auto& [key, arrangement] : g_desktopArrangements) {
-            if (!key.second) {
-                pendingDpas.push_back(key.first);
+    // Shared by all callbacks and late arrivals for one transition.
+    bool changed = false;
+    bool checkSource = false;
+    bool mismatch = false;
+    bool weakMismatch = false;
+    Order arrivals;
+
+    void* ExclusiveOwner(void* group) const {
+        void* owner = nullptr;
+        for (const auto& [desktop, layout] : layouts) {
+            if (layout.Contains(group)) {
+                if (owner) {
+                    return nullptr;
+                }
+                owner = desktop;
+            }
+        }
+        return owner;
+    }
+
+    // Shared and new groups don't vote. Contrary exclusive groups veto.
+    void* Owner(const Order& groups, void* except = nullptr) const {
+        void* owner = nullptr;
+        for (void* group : groups) {
+            if (group == except) {
+                continue;
+            }
+            if (void* exclusive = ExclusiveOwner(group)) {
+                if (owner && owner != exclusive) {
+                    return nullptr;
+                }
+                owner = exclusive;
+            }
+        }
+        return owner;
+    }
+
+    void BeforeChange(HDPA hdpa, const Order& shown) {
+        if (std::exchange(changed, true)) {
+            return;
+        }
+        void* from = g_recent[0].oldDesktop;
+        if (!g_canSnapshot || (g_desktopSwitch && *g_desktopSwitch != g_recent[0]) ||
+            shown.empty()) {
+            Wh_Log(L"snapshot skip unverified dpa=%p old=%p", hdpa, from);
+            return;
+        }
+
+        // On a first visit, shared buttons can look exclusive to the only
+        // known desktop. Don't call that a mismatch, but don't give a passive
+        // copy of a protected layout a second identity either.
+        auto it = layouts.find(from);
+        void* owner = Owner(shown);
+        if (owner && owner != from) {
+            const auto& other = layouts.at(owner);
+            mismatch = it != layouts.end();
+            if (mismatch || checkSource ||
+                (other.manual && std::ranges::all_of(shown, [&](void* group) {
+                    return other.Contains(group);
+                }))) {
+                Wh_Log(L"snapshot skip ambiguous dpa=%p old=%p owner=%p mismatch=%d",
+                       hdpa, from, owner, mismatch);
+                return;
             }
         }
 
-        for (HDPA hdpa : pendingDpas) {
-            auto node = g_desktopArrangements.extract({hdpa, nullptr});
-            node.key().second = oldDesktop;
-            g_desktopArrangements.insert(std::move(node));
+        Arrangement next{shown};
+        if (it != layouts.end()) {
+            const Arrangement& saved = it->second;
+            next.manual = saved.manual;
+            auto cursor = saved.groups.begin();
+            bool overlap = false;
+            bool divergent = false;
+            for (void* group : shown) {
+                auto pos = std::ranges::find(saved.groups, group);
+                if (pos != saved.groups.end()) {
+                    overlap = true;
+                    divergent |= pos < cursor;
+                    cursor = pos + 1;
+                }
+            }
+            auto newlyAbsent = [&](void* group) {
+                return std::ranges::find(shown, group) == shown.end() &&
+                       std::ranges::find(saved.missing, group) == saved.missing.end();
+            };
+            // After an empty or mismatched transition, a shared survivor
+            // doesn't establish that the rest of this desktop ever returned.
+            bool suspect = checkSource && std::ranges::any_of(saved.groups, newlyAbsent);
+            if (saved.manual && (!overlap || divergent || suspect)) {
+                mismatch = !overlap || suspect;
+                // A closure can explain partial overlap. Allow arrival recovery
+                // now without casting doubt on the next departure.
+                weakMismatch = overlap && suspect;
+                Wh_Log(L"snapshot protect manual dpa=%p old=%p overlap=%d divergent=%d suspect=%d",
+                       hdpa, from, overlap, divergent, suspect);
+                return;
+            }
+
+            // One coherent absence may just be an early removal. Keep its
+            // slot for one return, not an ever-growing union of closed tasks.
+            if (overlap && !divergent) {
+                for (void* group : saved.groups) {
+                    if (newlyAbsent(group)) {
+                        int i = saved.Index(next.groups, group);
+                        next.groups.insert(i == INT_MAX ? next.groups.end()
+                                                        : next.groups.begin() + i,
+                                           group);
+                        next.missing.push_back(group);
+                    }
+                }
+            }
         }
+        Wh_Log(L"snapshot %s dpa=%p old=%p visible=%u retained=%u",
+               next.manual ? L"manual" : L"passive", hdpa, from,
+               (unsigned)shown.size(), (unsigned)next.missing.size());
+        layouts[from] = std::move(next);
     }
 
-    g_currentDesktop = newDesktop;
+    int AppendIndex(HDPA hdpa, const Order& shown, void* group) const {
+        auto it = layouts.find(g_currentDesktop);
+        if (it == layouts.end() || !it->second.Contains(group)) {
+            // Never borrow order on a first visit just because several shared
+            // buttons were known on a different desktop. For a stale target,
+            // require a distinct, exclusive arrival, not a surviving button.
+            if (it == layouts.end() && !mismatch) {
+                return INT_MAX;
+            }
+            void* owner = ExclusiveOwner(group);
+            if (!owner || Owner(arrivals, group) != owner) {
+                return INT_MAX;
+            }
+            it = layouts.find(owner);
+        }
+        Wh_Log(L"order %s dpa=%p tracked=%p using=%p group=%p",
+               it->second.manual ? L"manual" : L"passive", hdpa,
+               g_currentDesktop, it->first, group);
+        return it->second.Index(shown, group);
+    }
+};
 
-    return hr;
+// Only touched on the taskbar thread. HDPAs and desktops are opaque keys.
+std::map<HDPA, Taskbar> g_taskbars;
+
+template <typename Function>
+HRESULT HandleDesktopSwitch(PCWSTR kind,
+                            void* oldDesktop,
+                            void* newDesktop,
+                            Function original) {
+    if (GetCurrentThreadId() != g_taskbarThreadId) {
+        return original();
+    }
+
+    DesktopSwitch change{oldDesktop, newDesktop};
+    ScopedValue active(g_desktopSwitch, &change);
+    ScopedValue depth(g_switchDepth, g_switchDepth + 1);
+    bool aligned = !g_currentDesktop || oldDesktop == g_currentDesktop;
+    bool repeated = !aligned &&
+                    (newDesktop == g_currentDesktop ||
+                     std::ranges::find(g_recent, change) != std::end(g_recent));
+    try {
+        // A previous mismatch can leave us tracking the wrong desktop. Only
+        // override history for two distinct exclusive arrivals on that same
+        // taskbar, with no contrary arrival on any taskbar. Same-target
+        // wrappers always share their existing transition.
+        bool recovered = false;
+        if (repeated && newDesktop && newDesktop != g_currentDesktop) {
+            bool corroborated = false;
+            bool contrary = false;
+            for (const auto& [hdpa, bar] : g_taskbars) {
+                void* first = nullptr;
+                for (void* group : bar.arrivals) {
+                    if (void* owner = bar.ExclusiveOwner(group)) {
+                        if (owner != oldDesktop) {
+                            contrary = true;
+                        } else if (bar.mismatch && first && group != first) {
+                            corroborated = true;
+                        }
+                        first = group;
+                    }
+                }
+            }
+            recovered = corroborated && !contrary;
+        }
+        Wh_Log(L"switch %s depth=%u old=%p new=%p tracked=%p %s", kind,
+               g_switchDepth, oldDesktop, newDesktop, g_currentDesktop,
+               recovered ? L"resync" : repeated ? L"duplicate" :
+               aligned ? L"forward" : L"mismatch");
+
+        if (oldDesktop && newDesktop && oldDesktop != newDesktop &&
+            (!repeated || recovered)) {
+            for (auto& [hdpa, bar] : g_taskbars) {
+                if (!g_currentDesktop) {
+                    // Bind drags made before the first notification before
+                    // calling Explorer, which may immediately switch again.
+                    auto pending = bar.layouts.extract(nullptr);
+                    if (pending) {
+                        pending.key() = oldDesktop;
+                        bar.layouts.insert(std::move(pending));
+                    }
+                }
+                bar.checkSource = !bar.changed || (bar.mismatch && !bar.weakMismatch);
+                bar.changed = false;
+                bar.mismatch = false;
+                bar.weakMismatch = false;
+                bar.arrivals.clear();
+            }
+            std::move_backward(std::begin(g_recent), std::end(g_recent) - 1,
+                               std::end(g_recent));
+            g_recent[0] = change;
+            g_currentDesktop = newDesktop;
+            // Recover the destination without trusting a departure snapshot.
+            g_canSnapshot = aligned;
+        }
+    } catch (...) {
+        g_canSnapshot = false;
+        Wh_Log(L"switch tracking failed");
+    }
+    return original();
 }
 
 using CTaskBand_CurrentVirtualDesktopChanged_t =
@@ -202,7 +408,7 @@ CTaskBand_CurrentVirtualDesktopChanged_t
 HRESULT WINAPI CTaskBand_CurrentVirtualDesktopChanged_Hook(void* pThis,
                                                            void* oldDesktop,
                                                            void* newDesktop) {
-    return HandleDesktopSwitch(oldDesktop, newDesktop, [&] {
+    return HandleDesktopSwitch(L"standard", oldDesktop, newDesktop, [&] {
         return CTaskBand_CurrentVirtualDesktopChanged_Original(
             pThis, oldDesktop, newDesktop);
     });
@@ -220,7 +426,7 @@ CTaskBand_CurrentVirtualDesktopChangedPre24H2_Hook(void* pThis,
                                                    void* objectArray,
                                                    void* oldDesktop,
                                                    void* newDesktop) {
-    return HandleDesktopSwitch(oldDesktop, newDesktop, [&] {
+    return HandleDesktopSwitch(L"pre24H2", oldDesktop, newDesktop, [&] {
         return CTaskBand_CurrentVirtualDesktopChangedPre24H2_Original(
             pThis, objectArray, oldDesktop, newDesktop);
     });
@@ -232,7 +438,7 @@ HRESULT WINAPI
 CTaskBand_CurrentVirtualDesktopChangedAnimated_Hook(void* pThis,
                                                     void* oldDesktop,
                                                     void* newDesktop) {
-    return HandleDesktopSwitch(oldDesktop, newDesktop, [&] {
+    return HandleDesktopSwitch(L"animated", oldDesktop, newDesktop, [&] {
         return CTaskBand_CurrentVirtualDesktopChangedAnimated_Original(
             pThis, oldDesktop, newDesktop);
     });
@@ -248,13 +454,8 @@ CTaskListWnd__CreateTBGroup_t CTaskListWnd__CreateTBGroup_Original;
 void* WINAPI CTaskListWnd__CreateTBGroup_Hook(void* pThis,
                                               void* taskGroup,
                                               int index) {
-    g_createTBGroup_taskGroup = taskGroup;
-
-    void* ret = CTaskListWnd__CreateTBGroup_Original(pThis, taskGroup, index);
-
-    g_createTBGroup_taskGroup = nullptr;
-
-    return ret;
+    ScopedValue creating(g_createTBGroup_taskGroup, taskGroup);
+    return CTaskListWnd__CreateTBGroup_Original(pThis, taskGroup, index);
 }
 
 thread_local void* g_taskDestroyedFinal_buttonGroup;
@@ -267,11 +468,8 @@ CTaskListWnd__TaskDestroyedFinal_t CTaskListWnd__TaskDestroyedFinal_Original;
 void WINAPI CTaskListWnd__TaskDestroyedFinal_Hook(void* pThis,
                                                   void* buttonGroup,
                                                   int param) {
-    g_taskDestroyedFinal_buttonGroup = buttonGroup;
-
+    ScopedValue destroying(g_taskDestroyedFinal_buttonGroup, buttonGroup);
     CTaskListWnd__TaskDestroyedFinal_Original(pThis, buttonGroup, param);
-
-    g_taskDestroyedFinal_buttonGroup = nullptr;
 }
 
 // Set while the taskbar moves a button group to another position.
@@ -285,13 +483,8 @@ CTaskListWnd_TryMoveGroup_t CTaskListWnd_TryMoveGroup_Original;
 bool WINAPI CTaskListWnd_TryMoveGroup_Hook(void* pThis,
                                            void* taskGroup,
                                            DWORD index) {
-    g_movingButtonGroup = true;
-
-    bool ret = CTaskListWnd_TryMoveGroup_Original(pThis, taskGroup, index);
-
-    g_movingButtonGroup = false;
-
-    return ret;
+    ScopedValue moving(g_movingButtonGroup, true);
+    return CTaskListWnd_TryMoveGroup_Original(pThis, taskGroup, index);
 }
 
 using CTaskListWnd__MoveTaskBtnGroup_t = HRESULT(WINAPI*)(void* pThis,
@@ -301,48 +494,148 @@ CTaskListWnd__MoveTaskBtnGroup_t CTaskListWnd__MoveTaskBtnGroup_Original;
 HRESULT WINAPI CTaskListWnd__MoveTaskBtnGroup_Hook(void* pThis,
                                                    int indexFrom,
                                                    int indexTo) {
-    g_movingButtonGroup = true;
-
-    HRESULT ret =
-        CTaskListWnd__MoveTaskBtnGroup_Original(pThis, indexFrom, indexTo);
-
-    g_movingButtonGroup = false;
-
-    return ret;
+    ScopedValue moving(g_movingButtonGroup, true);
+    return CTaskListWnd__MoveTaskBtnGroup_Original(pThis, indexFrom, indexTo);
 }
 
 using DPA_InsertPtr_t = decltype(&DPA_InsertPtr);
 DPA_InsertPtr_t DPA_InsertPtr_Original;
 int WINAPI DPA_InsertPtr_Hook(HDPA hdpa, int i, void* p) {
-    if (g_desktopSwitch && IsButtonGroupOf(p, g_createTBGroup_taskGroup)) {
-        SaveArrangementBeforeSwitchChange(hdpa);
-        if (i == INT_MAX) {
-            i = GetDesktopArrangementIndex(hdpa, g_createTBGroup_taskGroup);
-            Wh_Log(L"Inserting button group %p at %d", p, i);
+    if ((!g_createTBGroup_taskGroup && !g_movingButtonGroup) || !hdpa ||
+        GetCurrentThreadId() != g_taskbarThreadId) {
+        return DPA_InsertPtr_Original(hdpa, i, p);
+    }
+
+    int requested = i;
+    void* group = nullptr;
+    Taskbar* bar = nullptr;
+    ButtonList list;
+    try {
+        group = ButtonTask(p);
+        if (group && (g_movingButtonGroup || group == g_createTBGroup_taskGroup)) {
+            if (list.Read(hdpa)) {
+                bar = &g_taskbars[hdpa];
+                if (!g_movingButtonGroup) {
+                    // A nested move must not consume the enclosing creation.
+                    g_createTBGroup_taskGroup = nullptr;
+                    if (list.buttons != bar->live.buttons ||
+                        list.groups != bar->live.groups) {
+                        // An unobserved rebuild invalidates arrival evidence.
+                        bar->arrivals.clear();
+                    }
+                    bar->BeforeChange(hdpa, list.groups);
+                    if (i == INT_MAX) {
+                        i = bar->AppendIndex(hdpa, list.groups, group);
+                    }
+                }
+            } else {
+                Wh_Log(L"insert native: unknown list member dpa=%p", hdpa);
+            }
         }
+    } catch (...) {
+        Wh_Log(L"insert tracking failed dpa=%p", hdpa);
+        bar = nullptr;
+        i = requested;
     }
 
     int ret = DPA_InsertPtr_Original(hdpa, i, p);
-
-    if (g_movingButtonGroup && !g_desktopSwitch && IsButtonGroup(p) &&
-        GetCurrentThreadId() == g_taskbarThreadId) {
-        Wh_Log(L"Button group %p moved to %d", p, ret);
-        g_desktopArrangements[{hdpa, g_currentDesktop}] =
-            GetButtonGroupsOrder(hdpa);
+    if (!bar) {
+        return ret;
     }
-
+    Wh_Log(L"%s %s dpa=%p group=%p tracked=%p requested=%d chosen=%d result=%d",
+           g_movingButtonGroup ? L"move" : L"insert",
+           g_desktopSwitch ? L"switch" : L"outside-switch", hdpa, group,
+           g_currentDesktop, requested, i, ret);
+    if (ret < 0 || static_cast<size_t>(ret) > list.groups.size()) {
+        return ret;
+    }
+    try {
+        list.buttons.insert(list.buttons.begin() + ret, p);
+        list.groups.insert(list.groups.begin() + ret, group);
+        if (!list.Matches(hdpa)) {
+            Wh_Log(L"skip reentrant list change dpa=%p", hdpa);
+            return ret;
+        }
+        bar->live = std::move(list);
+        if (!g_movingButtonGroup) {
+            if (g_currentDesktop) {
+                bar->arrivals.push_back(group);
+            }
+        } else if (!g_desktopSwitch) {
+            void* desktop = g_currentDesktop;
+            // A flashing or moved window alone can't redirect a user's drag.
+            if (bar->mismatch) {
+                if (void* owner = bar->Owner(bar->live.groups)) {
+                    desktop = owner;
+                }
+            }
+            bar->changed = true;
+            bar->layouts[desktop] = Arrangement{bar->live.groups, {}, true};
+            Wh_Log(L"move manual dpa=%p tracked=%p saved=%p count=%u", hdpa,
+                   g_currentDesktop, desktop, (unsigned)bar->live.groups.size());
+        }
+    } catch (...) {
+        Wh_Log(L"insert result tracking failed dpa=%p", hdpa);
+    }
     return ret;
 }
 
 using DPA_DeletePtr_t = decltype(&DPA_DeletePtr);
 DPA_DeletePtr_t DPA_DeletePtr_Original;
 void* WINAPI DPA_DeletePtr_Hook(HDPA hdpa, int i) {
-    if (g_desktopSwitch && g_taskDestroyedFinal_buttonGroup &&
-        DPA_GetPtr(hdpa, i) == g_taskDestroyedFinal_buttonGroup) {
-        SaveArrangementBeforeSwitchChange(hdpa);
+    if ((!g_taskDestroyedFinal_buttonGroup &&
+         !(g_desktopSwitch && g_movingButtonGroup)) ||
+        !hdpa || GetCurrentThreadId() != g_taskbarThreadId || i < 0 ||
+        i >= DPA_GetPtrCount(hdpa)) {
+        return DPA_DeletePtr_Original(hdpa, i);
     }
 
-    return DPA_DeletePtr_Original(hdpa, i);
+    void* button = DPA_GetPtr(hdpa, i);
+    bool destroying = button && button == g_taskDestroyedFinal_buttonGroup;
+    if (!destroying && !g_movingButtonGroup) {
+        return DPA_DeletePtr_Original(hdpa, i);
+    }
+    Taskbar* known = nullptr;
+    try {
+        auto it = g_taskbars.find(hdpa);
+        if (it != g_taskbars.end() && it->second.live.Matches(hdpa)) {
+            known = &it->second;
+        } else {
+            if (it != g_taskbars.end()) {
+                it->second.arrivals.clear();
+            }
+            ButtonList list;
+            if (destroying && list.Read(hdpa)) {
+                known = &g_taskbars[hdpa];
+                known->live = std::move(list);
+                Wh_Log(L"snapshot read live list before destruction dpa=%p", hdpa);
+            } else if (it != g_taskbars.end()) {
+                it->second.changed = true;
+            }
+        }
+    } catch (...) {
+        known = nullptr;
+    }
+    if (!known) {
+        Wh_Log(L"snapshot skip unrecognized buttons dpa=%p", hdpa);
+        return DPA_DeletePtr_Original(hdpa, i);
+    }
+    Taskbar& bar = *known;
+    try {
+        bar.BeforeChange(hdpa, bar.live.groups);
+    } catch (...) {
+        Wh_Log(L"delete tracking failed dpa=%p", hdpa);
+    }
+    void* ret = DPA_DeletePtr_Original(hdpa, i);
+    if (ret == button && static_cast<size_t>(i) < bar.live.buttons.size() &&
+        bar.live.buttons[i] == button) {
+        if (destroying) {
+            std::erase(bar.arrivals, bar.live.groups[i]);
+        }
+        bar.live.buttons.erase(bar.live.buttons.begin() + i);
+        bar.live.groups.erase(bar.live.groups.begin() + i);
+    }
+    return ret;
 }
 
 HWND FindCurrentProcessTaskbarWnd() {
