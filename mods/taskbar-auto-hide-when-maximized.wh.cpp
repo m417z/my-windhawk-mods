@@ -1143,37 +1143,25 @@ void CALLBACK WinEventProc(HWINEVENTHOOK hWinEventHook,
                     ? g_altTabViewHwnd
                     : g_multitaskingViewHwnd;
 
-            // Only count a view that is on screen: a view can be built hidden
-            // ahead of time (e.g. a pre-built Task View) and stay hidden.
-            bool entering = (event == EVENT_OBJECT_SHOW ||
-                             event == EVENT_OBJECT_UNCLOAKED ||
-                             event == EVENT_OBJECT_CREATE) &&
-                            IsWindowVisible(hWnd) && !IsWindowCloaked(hWnd);
-            bool leaving = event == EVENT_OBJECT_HIDE ||
-                           event == EVENT_OBJECT_CLOAKED ||
-                           event == EVENT_OBJECT_DESTROY;
-
-            if (entering) {
-                HWND expected = nullptr;
-                if (!targetHwnd.compare_exchange_strong(expected, hWnd)) {
-                    return;
-                }
-                Wh_Log(
-                    L"MultitaskingView entering (%s)",
-                    &targetHwnd == &g_altTabViewHwnd ? L"Alt+Tab" : L"Win+Tab");
-            } else if (leaving) {
-                HWND expected = hWnd;
-                if (!targetHwnd.compare_exchange_strong(expected, nullptr)) {
-                    return;
-                }
-                Wh_Log(
-                    L"MultitaskingView leaving (%s)",
-                    &targetHwnd == &g_altTabViewHwnd ? L"Alt+Tab" : L"Win+Tab");
-            } else {
+            if (event == EVENT_OBJECT_LOCATIONCHANGE ||
+                event == EVENT_SYSTEM_FOREGROUND) {
                 return;
             }
 
-            // Fall through to trigger timer for all taskbars.
+            // Go by the current state rather than by the event, since a view
+            // can be built hidden ahead of time (e.g. a pre-built Task View).
+            bool onScreen = IsWindowVisible(hWnd) && !IsWindowCloaked(hWnd);
+            HWND expected = onScreen ? nullptr : hWnd;
+            if (targetHwnd.compare_exchange_strong(expected,
+                                                   onScreen ? hWnd : nullptr)) {
+                Wh_Log(
+                    L"MultitaskingView %s (%s)",
+                    onScreen ? L"entering" : L"leaving",
+                    &targetHwnd == &g_altTabViewHwnd ? L"Alt+Tab" : L"Win+Tab");
+            }
+
+            // Fall through even if nothing changed, to clear the window's
+            // cached eligibility and update the taskbars.
         }
     }
 
