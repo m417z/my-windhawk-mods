@@ -21977,7 +21977,10 @@ bool ProcessResourceVariable(ResourceDictionary resources,
 }
 
 void RefreshThemeResourceEntries() {
-    if (g_resourceVariables.empty()) {
+    // The dictionary is created on the first element add, which a refresh
+    // queued before the settings changed can run ahead of. Merging reads the
+    // current values anyway.
+    if (g_resourceVariables.empty() || !g_resourceVariablesThemeDict) {
         return;
     }
 
@@ -22290,6 +22293,88 @@ void ProcessAllStylesFromSettings() {
         theme ? theme->themeResourceVariables : std::vector<PCWSTR>{});
 }
 
+// Marks the dictionary of theme resource variables kept after unloading, which
+// a later unload adds to instead of merging another one.
+constexpr WCHAR kKeptResourceVariablesMarkerKey[] =
+    L"WindhawkTaskbarStylerKeptResourceVariables";
+
+// Keeps the @Dark/@Light variables of `themeDict` which no other resource
+// defines. XAML can hold on to a value which the mod applied, or to a copy of
+// it, where restoring the styles doesn't reach, and such a value keeps its theme
+// resource references. A theme change looks them up again, and a key which
+// isn't found fails the theme change, which crashes the app.
+void KeepUnresolvableThemeResourceVariables(ResourceDictionary resources,
+                                            ResourceDictionary themeDict) {
+    auto darkDict = themeDict.ThemeDictionaries()
+                        .TryLookup(winrt::box_value(L"Dark"))
+                        .try_as<ResourceDictionary>();
+    auto lightDict = themeDict.ThemeDictionaries()
+                         .TryLookup(winrt::box_value(L"Light"))
+                         .try_as<ResourceDictionary>();
+
+    std::vector<winrt::hstring> keys;
+    std::unordered_set<std::wstring> seenKeys;
+    for (const auto& dict : {darkDict, lightDict}) {
+        if (!dict) {
+            continue;
+        }
+
+        for (const auto& entry : dict) {
+            auto key = winrt::unbox_value_or<winrt::hstring>(entry.Key(), {});
+            if (key.empty() || !seenKeys.insert(std::wstring(key)).second) {
+                continue;
+            }
+
+            if (!resources.TryLookup(entry.Key())) {
+                keys.push_back(key);
+            }
+        }
+    }
+
+    if (keys.empty()) {
+        return;
+    }
+
+    auto merged = resources.MergedDictionaries();
+    auto markerKey = winrt::box_value(kKeptResourceVariablesMarkerKey);
+    ResourceDictionary keptDict{nullptr};
+    for (const auto& dict : merged) {
+        if (dict.HasKey(markerKey)) {
+            keptDict = dict;
+            break;
+        }
+    }
+
+    if (!keptDict) {
+        keptDict = ResourceDictionary();
+        keptDict.Insert(markerKey, winrt::box_value(true));
+        keptDict.ThemeDictionaries().Insert(winrt::box_value(L"Dark"),
+                                            ResourceDictionary());
+        keptDict.ThemeDictionaries().Insert(winrt::box_value(L"Light"),
+                                            ResourceDictionary());
+        merged.Append(keptDict);
+    }
+
+    auto keptDarkDict = keptDict.ThemeDictionaries()
+                            .Lookup(winrt::box_value(L"Dark"))
+                            .as<ResourceDictionary>();
+    auto keptLightDict = keptDict.ThemeDictionaries()
+                             .Lookup(winrt::box_value(L"Light"))
+                             .as<ResourceDictionary>();
+
+    for (const auto& key : keys) {
+        auto boxedKey = winrt::box_value(key);
+        auto darkValue = darkDict ? darkDict.TryLookup(boxedKey) : nullptr;
+        auto lightValue = lightDict ? lightDict.TryLookup(boxedKey) : nullptr;
+
+        Wh_Log(L"Keeping resource variable '%s'", key.c_str());
+
+        // A key of one theme is kept for both, so that it's found in either.
+        keptDarkDict.Insert(boxedKey, darkValue ? darkValue : lightValue);
+        keptLightDict.Insert(boxedKey, lightValue ? lightValue : darkValue);
+    }
+}
+
 void UninitializeResourceVariables() {
     // Unregister color change handler.
     if (g_colorValuesChangedToken) {
@@ -22318,6 +22403,14 @@ void UninitializeResourceVariables() {
         if (merged.IndexOf(g_resourceVariablesThemeDict, index)) {
             merged.RemoveAt(index);
         }
+
+        try {
+            KeepUnresolvableThemeResourceVariables(
+                resources, g_resourceVariablesThemeDict);
+        } catch (winrt::hresult_error const& ex) {
+            Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+        }
+
         g_resourceVariablesThemeDict = nullptr;
     }
     g_resourceVariablesThemeDictMerged = false;
