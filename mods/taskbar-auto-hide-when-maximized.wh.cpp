@@ -666,9 +666,25 @@ bool ShouldKeepTaskbarShown(HWND hTaskbarWnd, HMONITOR monitor) {
 
     if (g_settings.foregroundWindowOnly) {
         HWND hForegroundWnd = GetForegroundWindow();
-        return !hForegroundWnd ||
-               !CanHideTaskbarForWindow(hForegroundWnd, monitor, &monitorInfo,
-                                        &taskbarRect);
+        if (!hForegroundWnd) {
+            return true;
+        }
+
+        if (CanHideTaskbarForWindow(hForegroundWnd, monitor, &monitorInfo,
+                                    &taskbarRect)) {
+            return false;
+        }
+
+        // Check the root owner so owned dialogs/popups (e.g. Find, Save As)
+        // don't unhide the taskbar over a maximized window.
+        HWND hRootWnd = GetAncestor(hForegroundWnd, GA_ROOTOWNER);
+        if (hRootWnd && hRootWnd != hForegroundWnd &&
+            CanHideTaskbarForWindow(hRootWnd, monitor, &monitorInfo,
+                                    &taskbarRect)) {
+            return false;
+        }
+
+        return true;
     }
 
     bool canHideTaskbar = false;
