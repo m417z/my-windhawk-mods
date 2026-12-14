@@ -728,8 +728,9 @@ bool ApplyNotifyIconsWrapGridColumns(
     return true;
 }
 
-// Like the taskbar, insets the first and last icons of each row from the frame
-// edges, but for the columns of the grid instead of the default ones.
+// Like the taskbar, insets the icons at the frame edges, but for the columns of
+// the grid instead of the default ones. The padding depends only on the column,
+// so that the icons of a partial last row are aligned with the rows above.
 bool ApplyNotifyIconsWrapGridEdgePadding(Controls::ItemsControl itemsControl,
                                          unsigned int itemCount) {
     auto wrapGrid = itemsControl.ItemsPanelRoot().try_as<Controls::WrapGrid>();
@@ -748,7 +749,6 @@ bool ApplyNotifyIconsWrapGridEdgePadding(Controls::ItemsControl itemsControl,
 
     constexpr double kInset = 4;
     unsigned int columns = maximumColumns;
-    unsigned int rows = (itemCount + columns - 1) / columns;
     double leftover = std::max(frameWidth - itemWidth * columns, 0.0);
 
     for (unsigned int i = 0; i < itemCount; i++) {
@@ -762,19 +762,15 @@ bool ApplyNotifyIconsWrapGridEdgePadding(Controls::ItemsControl itemsControl,
             continue;
         }
 
-        unsigned int row = i / columns;
         unsigned int column = i % columns;
-        unsigned int rowItemCount =
-            row == rows - 1 ? itemCount - row * columns : columns;
 
         Thickness padding{};
         if (column == 0) {
             padding.Left = kInset;
         }
 
-        if (column == rowItemCount - 1) {
-            double rowLeftover = rowItemCount == columns ? leftover : 0;
-            padding.Right = std::max(kInset - rowLeftover, 0.0);
+        if (column == columns - 1) {
+            padding.Right = std::max(kInset - leftover, 0.0);
         }
 
         control.Padding(padding);
