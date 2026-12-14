@@ -1143,9 +1143,12 @@ void CALLBACK WinEventProc(HWINEVENTHOOK hWinEventHook,
                     ? g_altTabViewHwnd
                     : g_multitaskingViewHwnd;
 
-            bool entering = event == EVENT_OBJECT_SHOW ||
-                            event == EVENT_OBJECT_UNCLOAKED ||
-                            event == EVENT_OBJECT_CREATE;
+            // Only count a view that is on screen: a view can be built hidden
+            // ahead of time (e.g. a pre-built Task View) and stay hidden.
+            bool entering = (event == EVENT_OBJECT_SHOW ||
+                             event == EVENT_OBJECT_UNCLOAKED ||
+                             event == EVENT_OBJECT_CREATE) &&
+                            IsWindowVisible(hWnd) && !IsWindowCloaked(hWnd);
             bool leaving = event == EVENT_OBJECT_HIDE ||
                            event == EVENT_OBJECT_CLOAKED ||
                            event == EVENT_OBJECT_DESTROY;
