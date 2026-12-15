@@ -540,6 +540,21 @@ bool IsWindowExcluded(HWND hWnd) {
     return false;
 }
 
+bool IsTooltipWindowClass(PCWSTR className) {
+    // WinForms registers its own copy of the class.
+    constexpr WCHAR kWinFormsPrefix[] = L"WindowsForms10.tooltips_class32.app.";
+    if (_wcsicmp(className, L"tooltips_class32") == 0 ||
+        _wcsnicmp(className, kWinFormsPrefix, ARRAYSIZE(kWinFormsPrefix) - 1) ==
+            0) {
+        return true;
+    }
+
+    // Qt names it Qt<version>QWindowToolTip<class styles>, for example
+    // Qt680QWindowToolTipSaveBits.
+    return wcsncmp(className, L"Qt", 2) == 0 &&
+           wcsstr(className, L"QWindowToolTip");
+}
+
 HANDLE GetWindowEligibilityForHidingTaskbar(HWND hWnd) {
     if (!IsWindowVisible(hWnd) || IsWindowCloaked(hWnd) || IsIconic(hWnd) ||
         (GetWindowLong(hWnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE)) {
@@ -557,6 +572,12 @@ HANDLE GetWindowEligibilityForHidingTaskbar(HWND hWnd) {
 
     // Exclude menus (#32768).
     if (GetClassWord(hWnd, GCW_ATOM) == 32768) {
+        return kCanHideTaskbarNotEligible;
+    }
+
+    WCHAR className[64];
+    if (GetClassName(hWnd, className, ARRAYSIZE(className)) &&
+        IsTooltipWindowClass(className)) {
         return kCanHideTaskbarNotEligible;
     }
 
