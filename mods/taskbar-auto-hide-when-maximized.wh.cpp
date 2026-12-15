@@ -43,7 +43,7 @@ taskbar.
   $name: Apply only to foreground window
   $description: >-
     Enable this option to apply the auto-hide taskbar feature only to the
-    selected window.
+    front window on each monitor.
 - excludedPrograms: [""]
   $name: Excluded programs
   $description: >-
@@ -140,6 +140,8 @@ constexpr WCHAR kCanHideTaskbarEligibilityProp[] =
 
 const HANDLE kCanHideTaskbarNotEligible = (HANDLE)1;
 const HANDLE kCanHideTaskbarEligible = (HANDLE)2;
+// A window of an excluded program, which is shown but can't hide the taskbar.
+const HANDLE kCanHideTaskbarExcluded = (HANDLE)3;
 
 constexpr WCHAR kUpdateTaskbarStatePendingTickCount[] =
     L"Windhawk_UpdateTaskbarStatePendingTickCount_" WH_MOD_ID;
@@ -538,47 +540,50 @@ bool IsWindowExcluded(HWND hWnd) {
     return false;
 }
 
-bool IsWindowEligibleForHidingTaskbar(HWND hWnd) {
+HANDLE GetWindowEligibilityForHidingTaskbar(HWND hWnd) {
     if (!IsWindowVisible(hWnd) || IsWindowCloaked(hWnd) || IsIconic(hWnd) ||
         (GetWindowLong(hWnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE)) {
-        return false;
+        return kCanHideTaskbarNotEligible;
     }
 
     // Ignore the Alt+Tab overlay so it doesn't affect taskbar state.
     if (hWnd == g_altTabViewHwnd) {
-        return false;
+        return kCanHideTaskbarNotEligible;
     }
 
     if (hWnd == GetShellWindow() || GetProp(hWnd, L"DesktopWindow")) {
-        return false;
+        return kCanHideTaskbarNotEligible;
     }
 
     // Exclude menus (#32768).
     if (GetClassWord(hWnd, GCW_ATOM) == 32768) {
-        return false;
+        return kCanHideTaskbarNotEligible;
     }
 
     // Check this after the other checks, as it's the most expensive one.
     if (IsWindowExcluded(hWnd)) {
-        return false;
+        return kCanHideTaskbarExcluded;
     }
 
-    return true;
+    return kCanHideTaskbarEligible;
+}
+
+HANDLE GetCachedWindowEligibilityForHidingTaskbar(HWND hWnd) {
+    HANDLE prop = GetProp(hWnd, kCanHideTaskbarEligibilityProp);
+    if (!prop) {
+        prop = GetWindowEligibilityForHidingTaskbar(hWnd);
+        SetProp(hWnd, kCanHideTaskbarEligibilityProp, prop);
+    }
+
+    return prop;
 }
 
 bool CanHideTaskbarForWindow(HWND hWnd,
                              HMONITOR monitor,
                              const MONITORINFO* monitorInfo,
                              const RECT* taskbarRect) {
-    HANDLE prop = GetProp(hWnd, kCanHideTaskbarEligibilityProp);
-    if (!prop) {
-        prop = IsWindowEligibleForHidingTaskbar(hWnd)
-                   ? kCanHideTaskbarEligible
-                   : kCanHideTaskbarNotEligible;
-        SetProp(hWnd, kCanHideTaskbarEligibilityProp, prop);
-    }
-
-    if (prop == kCanHideTaskbarNotEligible) {
+    if (GetCachedWindowEligibilityForHidingTaskbar(hWnd) !=
+        kCanHideTaskbarEligible) {
         return false;
     }
 
@@ -624,6 +629,73 @@ bool CanHideTaskbarForWindow(HWND hWnd,
     return false;
 }
 
+// Goes over the windows from front to back, and stops at the front window of
+// the monitor, or at a window in front of it which can hide the taskbar.
+bool CanHideTaskbarForFrontWindow(HWND hTaskbarWnd,
+                                  HMONITOR monitor,
+                                  const MONITORINFO* monitorInfo,
+                                  const RECT* taskbarRect) {
+    bool canHideTaskbar = false;
+
+    DWORD dwTaskbarThreadId = GetCurrentThreadId();
+    HWND hForegroundWnd = GetForegroundWindow();
+
+    auto enumWindowsProc = [&](HWND hWnd) -> BOOL {
+        if (GetWindowThreadProcessId(hWnd, nullptr) == dwTaskbarThreadId ||
+            GetCachedWindowEligibilityForHidingTaskbar(hWnd) ==
+                kCanHideTaskbarNotEligible) {
+            return TRUE;
+        }
+
+        RECT windowRect;
+        RECT intersectRect;
+        if (!GetWindowRect(hWnd, &windowRect) ||
+            !IntersectRect(&intersectRect, &windowRect,
+                           &monitorInfo->rcMonitor)) {
+            return TRUE;
+        }
+
+        // An owned window, such as a dialog, counts together with its owners.
+        for (HWND hOwnerWnd = hWnd;
+             hOwnerWnd &&
+             GetWindowThreadProcessId(hOwnerWnd, nullptr) != dwTaskbarThreadId;
+             hOwnerWnd = GetWindow(hOwnerWnd, GW_OWNER)) {
+            if (CanHideTaskbarForWindow(hOwnerWnd, monitor, monitorInfo,
+                                        taskbarRect)) {
+                Wh_Log(L"Can hide taskbar %08X for %s",
+                       (DWORD)(DWORD_PTR)hTaskbarWnd,
+                       GetWindowLogInfo(hOwnerWnd).c_str());
+                canHideTaskbar = true;
+                return FALSE;
+            }
+        }
+
+        if (MonitorFromRect(&windowRect, MONITOR_DEFAULTTONEAREST) != monitor) {
+            return TRUE;
+        }
+
+        // An inactive topmost window, such as a tooltip or a picture-in-picture
+        // video, doesn't count as the front window.
+        if ((GetWindowLong(hWnd, GWL_EXSTYLE) & WS_EX_TOPMOST) &&
+            hWnd != hForegroundWnd) {
+            return TRUE;
+        }
+
+        Wh_Log(L"Keeping taskbar %08X shown for %s",
+               (DWORD)(DWORD_PTR)hTaskbarWnd, GetWindowLogInfo(hWnd).c_str());
+        return FALSE;
+    };
+
+    EnumWindows(
+        [](HWND hWnd, LPARAM lParam) -> BOOL {
+            auto& proc = *reinterpret_cast<decltype(enumWindowsProc)*>(lParam);
+            return proc(hWnd);
+        },
+        reinterpret_cast<LPARAM>(&enumWindowsProc));
+
+    return canHideTaskbar;
+}
+
 bool ShouldKeepTaskbarShown(HWND hTaskbarWnd, HMONITOR monitor) {
     // The taskbar might hold a monitor that was just disconnected.
     MONITORINFO monitorInfo{
@@ -665,17 +737,8 @@ bool ShouldKeepTaskbarShown(HWND hTaskbarWnd, HMONITOR monitor) {
     GetTaskbarRectForMonitor(monitor, &taskbarRect);
 
     if (g_settings.foregroundWindowOnly) {
-        // Also check the owners, so that an owned window such as a dialog
-        // doesn't show the taskbar over its maximized owner.
-        for (HWND hWnd = GetForegroundWindow(); hWnd;
-             hWnd = GetWindow(hWnd, GW_OWNER)) {
-            if (CanHideTaskbarForWindow(hWnd, monitor, &monitorInfo,
-                                        &taskbarRect)) {
-                return false;
-            }
-        }
-
-        return true;
+        return !CanHideTaskbarForFrontWindow(hTaskbarWnd, monitor, &monitorInfo,
+                                             &taskbarRect);
     }
 
     bool canHideTaskbar = false;
@@ -1199,9 +1262,12 @@ void CALLBACK WinEventProc(HWINEVENTHOOK hWinEventHook,
         GetWindowLogInfo(hWnd).c_str());
 
     if (event == EVENT_OBJECT_LOCATIONCHANGE) {
-        if (GetProp(hWnd, kCanHideTaskbarEligibilityProp) ==
-            kCanHideTaskbarNotEligible) {
-            return;  // not eligible, position change irrelevant
+        // An excluded window can still be the front window of a monitor.
+        HANDLE prop = GetProp(hWnd, kCanHideTaskbarEligibilityProp);
+        if (prop == kCanHideTaskbarNotEligible ||
+            (prop == kCanHideTaskbarExcluded &&
+             !g_settings.foregroundWindowOnly)) {
+            return;  // position change irrelevant
         }
     } else {
         RemoveProp(hWnd, kCanHideTaskbarEligibilityProp);
