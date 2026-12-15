@@ -97,8 +97,8 @@ be used:
   * `%ram_committed_total%` - total committed RAM amount in GB.
   * `%gpu%` - GPU usage.
   * `%gpu_nvidia%` - Graphics and compute usage (including CUDA) reported by
-    the NVIDIA driver for the selected GPU over the last second. Shows `-`
-    when unavailable.
+    the NVIDIA driver for the selected GPU over the last second. Shows zero
+    when the GPU is powered down and `-` when the reading is unavailable.
   * `%vram%` - VRAM usage as a percentage of total dedicated VRAM.
   * `%vram_used%` - used dedicated VRAM amount in GB.
   * `%vram_total%` - total dedicated VRAM amount in GB.
@@ -2454,6 +2454,10 @@ class NvidiaGpuUsage {
         DynamicPstates states{};
         states.version = sizeof(states) | (1U << 16);
         int status = getPstates_(gpu_, &states);
+        if (status == -220) {  // NVAPI_GPU_NOT_POWERED
+            // A laptop's discrete GPU can power down between idle samples.
+            return 0.0;
+        }
         if (status == -10) {  // NVAPI_HANDLE_INVALIDATED
             Reset();
             InvalidateDxgiAdapterInfo();
