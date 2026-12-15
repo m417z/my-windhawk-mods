@@ -20106,11 +20106,18 @@ FrameworkElement SystemTrayItemInTaskbarFrame(
     }
 }
 
-// The element that draws the background of the taskbar frame: the content of
-// the root grid's BackgroundControl, which a style can move or resize apart
-// from the frame.
-FrameworkElement FindTaskbarFrameBackground(
-    FrameworkElement const& taskbarFrame) {
+struct TaskbarFrameParts {
+    // The root grid's BackgroundControl, which draws the frame's background.
+    FrameworkElement background{nullptr};
+    // The background's content, which a style can move or resize apart from
+    // the frame.
+    FrameworkElement backgroundContent{nullptr};
+    // The repeater that holds the frame's items.
+    FrameworkElement repeater{nullptr};
+};
+
+TaskbarFrameParts FindTaskbarFrameParts(FrameworkElement const& taskbarFrame) {
+    TaskbarFrameParts parts;
     try {
         int count = Media::VisualTreeHelper::GetChildrenCount(taskbarFrame);
         for (int i = 0; i < count; i++) {
@@ -20120,28 +20127,142 @@ FrameworkElement FindTaskbarFrameBackground(
             for (int j = 0; j < rootGridCount; j++) {
                 auto child = Media::VisualTreeHelper::GetChild(rootGrid, j)
                                  .try_as<FrameworkElement>();
-                if (!child ||
-                    winrt::get_class_name(child) !=
+                if (!child) {
+                    continue;
+                }
+
+                if (child.try_as<muxc::ItemsRepeater>()) {
+                    parts.repeater = child;
+                    continue;
+                }
+
+                if (winrt::get_class_name(child) !=
                         L"Taskbar.TaskbarBackground" ||
                     child.Name() != L"BackgroundControl") {
                     continue;
                 }
 
+                parts.background = child;
+                parts.backgroundContent = child;
                 if (Media::VisualTreeHelper::GetChildrenCount(child) > 0) {
-                    if (auto content = Media::VisualTreeHelper::GetChild(child, 0)
-                                           .try_as<FrameworkElement>()) {
-                        return content;
+                    if (auto content =
+                            Media::VisualTreeHelper::GetChild(child, 0)
+                                .try_as<FrameworkElement>()) {
+                        parts.backgroundContent = content;
                     }
                 }
-
-                return child;
             }
         }
     } catch (winrt::hresult_error const& ex) {
         Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+        return {};
     }
 
-    return nullptr;
+    return parts;
+}
+
+// Brushes other than solid color and gradient brushes, such as acrylic, count
+// as painting.
+bool BrushPaints(Media::Brush const& brush) {
+    if (!brush || brush.Opacity() == 0) {
+        return false;
+    }
+
+    if (auto solid = brush.try_as<Media::SolidColorBrush>()) {
+        return solid.Color().A != 0;
+    }
+
+    if (auto gradient = brush.try_as<Media::GradientBrush>()) {
+        for (auto const& stop : gradient.GradientStops()) {
+            if (stop.Color().A != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    return true;
+}
+
+// Whether the element paints anything apart from its children. A control
+// paints through its template, and elements that aren't a panel, border,
+// content presenter, control, shape or items repeater count as painting.
+bool ElementPaintsItself(UIElement const& element) {
+    if (auto shape = element.try_as<Shapes::Shape>()) {
+        return BrushPaints(shape.Fill()) ||
+               (shape.StrokeThickness() > 0 && BrushPaints(shape.Stroke()));
+    }
+
+    if (auto panel = element.try_as<Controls::Panel>()) {
+        Media::Brush borderBrush{nullptr};
+        if (auto grid = element.try_as<Controls::Grid>()) {
+            borderBrush = grid.BorderBrush();
+        } else if (auto stackPanel = element.try_as<Controls::StackPanel>()) {
+            borderBrush = stackPanel.BorderBrush();
+        } else if (auto relativePanel =
+                       element.try_as<Controls::RelativePanel>()) {
+            borderBrush = relativePanel.BorderBrush();
+        }
+        return BrushPaints(panel.Background()) || BrushPaints(borderBrush);
+    }
+
+    if (auto border = element.try_as<Controls::Border>()) {
+        return BrushPaints(border.Background()) ||
+               BrushPaints(border.BorderBrush());
+    }
+
+    if (auto presenter = element.try_as<Controls::ContentPresenter>()) {
+        return BrushPaints(presenter.Background()) ||
+               BrushPaints(presenter.BorderBrush());
+    }
+
+    if (auto repeater = element.try_as<muxc::ItemsRepeater>()) {
+        return BrushPaints(repeater.Background());
+    }
+
+    return !element.try_as<Controls::Control>();
+}
+
+bool ElementTreePaints(UIElement const& element) {
+    if (element.Visibility() != Visibility::Visible || element.Opacity() == 0) {
+        return false;
+    }
+
+    if (ElementPaintsItself(element)) {
+        return true;
+    }
+
+    int count = Media::VisualTreeHelper::GetChildrenCount(element);
+    for (int i = 0; i < count; i++) {
+        auto child =
+            Media::VisualTreeHelper::GetChild(element, i).try_as<UIElement>();
+        if (child && ElementTreePaints(child)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+// Whether any ancestor of the element, up to and including `root`, paints
+// anything apart from its children.
+bool AncestorsPaint(UIElement const& element, UIElement const& root) {
+    auto ancestor =
+        Media::VisualTreeHelper::GetParent(element).try_as<UIElement>();
+    while (ancestor) {
+        if (ElementPaintsItself(ancestor)) {
+            return true;
+        }
+
+        if (ancestor == root) {
+            break;
+        }
+
+        ancestor =
+            Media::VisualTreeHelper::GetParent(ancestor).try_as<UIElement>();
+    }
+
+    return false;
 }
 
 // Whether something other than an animation can move the element away from its
@@ -20218,8 +20339,8 @@ winrt::Windows::Foundation::Point AnimatedOffsetInAncestor(
 
 // Click-through taskbar: clip the top-level taskbar window to the TaskbarFrame
 // and SystemTrayFrame rects so the empty areas become both invisible and
-// click-through. When the tray is an item inside the frame, the frame's
-// background and items take the place of the frame's rect, see below.
+// click-through. The frame's background and items can take the place of the
+// frame's rect, see below.
 void UpdateClickThroughRegion(ClickThroughTaskbarState& state) {
     auto taskbarFrame = state.taskbarFrame.get();
     if (!taskbarFrame) {
@@ -20307,27 +20428,36 @@ void UpdateClickThroughRegion(ClickThroughTaskbarState& state) {
     auto systemTrayFrame = state.systemTrayFrame.get();
     auto systemTrayFrameRect = frameRect(systemTrayFrame);
 
-    // With the tray inside the frame, the frame stays at the left edge and a
-    // style moves a dock by its background and items, so those make up the
-    // region. The tray item is left out, since the tray can be moved away from
-    // it, and the tray's own rect is added below.
+    // If nothing but the items paints the frame, as with a style that makes a
+    // full-width background transparent, the items make up the region in place
+    // of the frame's rect. Otherwise, where the tray is inside the frame, the
+    // frame stays at the left edge and a style moves a dock by its background
+    // and items, so those make up the region. The tray item is left out, since
+    // the tray can be moved away from it, and the tray's own rect is added
+    // below.
     std::vector<winrt::Windows::Foundation::Rect> contentRects;
     FrameworkElement systemTrayItem{nullptr};
     if (systemTrayFrame) {
         systemTrayItem =
             SystemTrayItemInTaskbarFrame(systemTrayFrame, taskbarFrame);
     }
-    if (systemTrayItem) {
-        try {
-            if (auto rect =
-                    frameRect(FindTaskbarFrameBackground(taskbarFrame))) {
-                contentRects.push_back(*rect);
+    try {
+        auto parts = FindTaskbarFrameParts(taskbarFrame);
+        bool framePaints = !parts.background || !parts.repeater ||
+                           ElementTreePaints(parts.background) ||
+                           ElementPaintsItself(parts.repeater) ||
+                           AncestorsPaint(parts.background, content);
+        if (parts.repeater && (systemTrayItem || !framePaints)) {
+            if (framePaints) {
+                if (auto rect = frameRect(parts.backgroundContent)) {
+                    contentRects.push_back(*rect);
+                }
             }
 
-            auto repeater = Media::VisualTreeHelper::GetParent(systemTrayItem);
-            int count = Media::VisualTreeHelper::GetChildrenCount(repeater);
+            int count =
+                Media::VisualTreeHelper::GetChildrenCount(parts.repeater);
             for (int i = 0; i < count; i++) {
-                auto item = Media::VisualTreeHelper::GetChild(repeater, i)
+                auto item = Media::VisualTreeHelper::GetChild(parts.repeater, i)
                                 .try_as<FrameworkElement>();
                 if (!item || item == systemTrayItem ||
                     item.Visibility() != Visibility::Visible) {
@@ -20338,10 +20468,10 @@ void UpdateClickThroughRegion(ClickThroughTaskbarState& state) {
                     contentRects.push_back(*rect);
                 }
             }
-        } catch (winrt::hresult_error const& ex) {
-            Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
-            contentRects.clear();
         }
+    } catch (winrt::hresult_error const& ex) {
+        Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+        contentRects.clear();
     }
 
     // LayoutUpdated is frequent; only re-apply when the result actually
@@ -20543,6 +20673,49 @@ void EnsureClickThroughSubclass(ClickThroughTaskbarState& state) {
     if (WindhawkUtils::SetWindowSubclassFromAnyThread(
             topLevelWnd, ClickThroughTaskbarSubclassProc, 0)) {
         g_clickThroughSubclassedWindows.insert(topLevelWnd);
+    }
+}
+
+thread_local winrt::Windows::System::DispatcherQueueTimer
+    g_clickThroughUpdateTimer{nullptr};
+thread_local winrt::Windows::System::DispatcherQueueTimer::Tick_revoker
+    g_clickThroughUpdateTimerTickRevoker;
+
+// Update the regions from the dispatcher, after the styles being applied are
+// in place. A style can change what paints, and with it the region, without a
+// layout pass.
+void ScheduleClickThroughUpdate() {
+    if (g_clickThroughTaskbarState.empty()) {
+        return;
+    }
+
+    try {
+        if (!g_clickThroughUpdateTimer) {
+            auto dispatcherQueue =
+                winrt::Windows::System::DispatcherQueue::GetForCurrentThread();
+            if (!dispatcherQueue) {
+                return;
+            }
+
+            g_clickThroughUpdateTimer = dispatcherQueue.CreateTimer();
+            g_clickThroughUpdateTimer.IsRepeating(false);
+            g_clickThroughUpdateTimer.Interval(std::chrono::milliseconds{0});
+            g_clickThroughUpdateTimerTickRevoker =
+                g_clickThroughUpdateTimer.Tick(
+                    winrt::auto_revoke,
+                    [](winrt::Windows::System::DispatcherQueueTimer const&,
+                       winrt::Windows::Foundation::IInspectable const&) {
+                        for (auto& entry : g_clickThroughTaskbarState) {
+                            UpdateClickThroughRegion(entry);
+                        }
+                    });
+        }
+
+        if (!g_clickThroughUpdateTimer.IsRunning()) {
+            g_clickThroughUpdateTimer.Start();
+        }
+    } catch (winrt::hresult_error const& ex) {
+        Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
     }
 }
 
@@ -21326,6 +21499,7 @@ void ApplyCustomizations(ElementId elementId,
     // configured.
     if (g_settings.clickThroughTaskbar) {
         HandleClickThroughElement(element);
+        ScheduleClickThroughUpdate();
     }
 
     // Before the early return below: a repeater rarely has styles of its own,
@@ -22884,6 +23058,16 @@ void UninitializeForCurrentThread() {
             hWnd, IslandRootWindowSubclassProc);
     }
     ResetThreadLocal(g_islandRootWindows);
+
+    if (g_clickThroughUpdateTimer) {
+        try {
+            g_clickThroughUpdateTimer.Stop();
+        } catch (winrt::hresult_error const& ex) {
+            Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+        }
+    }
+    g_clickThroughUpdateTimerTickRevoker.revoke();
+    g_clickThroughUpdateTimer = nullptr;
 
     // Restore taskbars clipped for click-through, then drop tracking (revokers
     // auto-unhook LayoutUpdated).
