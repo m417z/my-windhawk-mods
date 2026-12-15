@@ -252,7 +252,7 @@ The dedicated host follows the official Windhawk "Mods as tools" example.
 //    - Bluetooth connections or BLE infrastructure: galaxy_buds, nothing_ear, steam_controller, gamesir_ble,
 //      soundcore, moto_buds, marshall, jbl_speaker, armorx, airpods_aap, fastpair / ble_adverts, and
 //      headsetcontrol (external tool);
-//    - not reviewed yet: ajazz_ak992, beitong, chimera, darkrim, eweadn, fantech, flydigi, gamesir_sapjoy,
+//    - not reviewed yet: beitong, chimera, darkrim, eweadn, fantech, flydigi, gamesir_sapjoy,
 //      maono, moondrop, niceboy, nuphy, nuphy_halo96, pressplay_icarus, redragon_evision, royal_kludge,
 //      scyrox, semico, sinowealth_receiver, vgn, zenith; in misc_mice the AJ139, Delux M800 and ARDOR Fury V2;
 //    - other: logitech_g435_jieli (an estimate from Bluetooth and audio activity), zebronics (only run on
@@ -509,6 +509,7 @@ void PollDarmosharkNrf(PollContext& ctx);     // Darmoshark M3S Pro / M3 PRO (No
 void PollAtkSerial(PollContext& ctx);         // ATK N9 Pro / N9 Ultra headsets (virtual COM port)
 void PollAtkMercury(PollContext& ctx);        // ATK Mercury I / M1 headset
 void PollAtkKeyboard(PollContext& ctx);       // ATK / VGN / VXE Evision keyboards, ATK Z87
+void PollAjazzAk992(PollContext& ctx);        // AJAZZ AK992 on the Telink 2.4 GHz receiver (320F:50C3)
 void PollPulsar(PollContext& ctx);            // Pulsar X2 V3 and other Sonix-based Pulsar mice, PRO Dongle
 void PollAtkBitmouse(PollContext& ctx);       // ATK / VXE NearLink and 8K Nano dongles
 void PollHub5565Headsets(PollContext& ctx);   // MCHOSE X9 / V9 Turbo+, ATK N9 V2, VXE V1, Havit H2039BG headsets
@@ -2653,6 +2654,74 @@ void PollAtkKeyboard(PollContext& ctx) {
 }
 
 void PollAtkKeyboard(PollContext& ctx) { wb_driver_atk_keyboard::PollAtkKeyboard(ctx); }
+
+namespace wb_driver_ajazz_ak992 {
+// AJAZZ AK992 on the Telink 2.4 GHz receiver (320F:50C3, "2.4G Receiver"). Ported from BatteryHub's
+// src/drivers/ajazz_ak992.cpp, where it was verified on this receiver. Vendor collection FF1C:0092 on interface 1,
+// numbered 64-byte reports:
+//   request  04 [seq lo][seq hi] 1A
+//   reply    04 [seq lo][seq hi] 1A [..] 00 00 [..] [percent] [state: 0 on battery, 1/2 charging]
+// Unlike upstream, the receiver isn't asked on every poll: every 10 minutes after a reply, like the other Evision
+// keyboards above, and every minute while there is none. Without a reply the last level is shown, dimmed.
+
+namespace {
+
+constexpr USHORT kVid = 0x320F, kPid = 0x50C3;
+constexpr ULONGLONG kIntervalMs = 10 * 60 * 1000, kRetryMs = 60 * 1000;
+
+bool ReadBattery(const HidColl& c, int& percent, bool& charging) {
+    HidDev d;
+    if (!d.Open(c)) return false;
+    USHORT seq = (USHORT)GetTickCount64();
+    BYTE lo = (BYTE)(seq & 0xFF), hi = (BYTE)(seq >> 8);
+    return AskHid(d, { 0x04, lo, hi, 0x1A }, 1000, [&](const std::vector<BYTE>& r) {
+        if (r.size() < 10 || r[0] != 0x04 || r[1] != lo || r[2] != hi || r[3] != 0x1A || r[5] || r[6] ||
+            r[8] > 100 || r[9] > 2)
+            return false;
+        percent = r[8];
+        charging = r[9] != 0;
+        return true;
+    });
+}
+
+}  // namespace
+
+void PollAjazzAk992(PollContext& ctx) {
+    static ULONGLONG nextAsk = 0;
+    static int percent = -1;
+    static bool charging = false;
+    if (ctx.IsClaimed(kVid, kPid)) return;
+    auto colls = ctx.Find(kVid, kPid, [](const HidColl& c) {
+        return c.iface == 1 && c.page() == 0xFF1C && c.usage() == 0x0092 && c.inLen() == 64 && c.outLen() == 64;
+    });
+    if (colls.empty()) {  // receiver unplugged: ask right away when it's back
+        nextAsk = 0;
+        percent = -1;
+        charging = false;
+        return;
+    }
+    if (GetTickCount64() >= nextAsk) {
+        percent = -1;
+        charging = false;
+        bool ok = ReadBattery(*colls[0], percent, charging);
+        nextAsk = GetTickCount64() + (ok ? kIntervalMs : kRetryMs);
+    }
+    DeviceStatus s;
+    s.key = L"ajazz-ak992:320F:50C3";
+    s.name = L"AJAZZ AK992";
+    s.kind = DeviceKind::Keyboard;
+    s.via = L"2.4 GHz receiver";
+    s.graceSec = 1800;
+    s.percent = percent;
+    s.charging = charging;
+    s.asleep = percent < 0;
+    ctx.Add(s, kVid, kPid);
+}
+
+}
+
+void PollAjazzAk992(PollContext& ctx) { wb_driver_ajazz_ak992::PollAjazzAk992(ctx); }
+
 namespace wb_driver_atk_mercury {
 // ATK Mercury I / M1 headset on its 373B:107C 2.4 GHz receiver. The receiver exposes a
 // 64-byte feature-report mailbox on FF22:0001 (mi_00/col02). Each command is sent with
@@ -14440,6 +14509,8 @@ std::vector<DeviceStatus> PollAllDevices(HANDLE stopEvent) {
     PollAtkMercury(ctx);
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollAtkKeyboard(ctx);
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
+    PollAjazzAk992(ctx);
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollPulsar(ctx);  // before Kysona, which also reads vendor 3710
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
