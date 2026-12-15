@@ -14902,6 +14902,429 @@ bool IsImageRetryValue(DependencyObject const& target,
     });
 }
 
+// A template's animation, or a visual state's setter, which reaches into a
+// style's value through a path the value doesn't have, taken out of its
+// storyboard or state while the value is applied. For example, ProgressBar's
+// paused and error states animate (Shape.Fill).(SolidColorBrush.Color) of its
+// indicator, which fails with a blur brush as the fill, and a failure during
+// layout crashes the process. The objects are held rather than referenced
+// weakly, since a state can hand out a new wrapper of the same storyboard on
+// each call.
+struct WithheldAnimation {
+    DependencyObject element{nullptr};
+    DependencyProperty property{nullptr};
+    std::wstring path;
+    // A timeline with its storyboard, or a setter with its state.
+    Media::Animation::Storyboard storyboard{nullptr};
+    Media::Animation::Timeline timeline{nullptr};
+    VisualState state{nullptr};
+    SetterBase setter{nullptr};
+    uint32_t index = 0;
+};
+
+thread_local std::vector<WithheldAnimation> g_withheldAnimations;
+
+// Splits a storyboard's target property path after its first step, such as
+// "(Shape.Fill).(SolidColorBrush.Color)" into "Fill" and
+// ".(SolidColorBrush.Color)".
+std::pair<std::wstring_view, std::wstring_view> SplitFirstPathStep(
+    std::wstring_view path) {
+    size_t end =
+        path.starts_with(L'(') ? path.find(L')') : path.find_first_of(L".[");
+    if (end == path.npos) {
+        return {path, {}};
+    }
+
+    if (path[end] == L')') {
+        end++;
+    }
+
+    auto step = path.substr(0, end);
+    if (step.starts_with(L'(')) {
+        step = step.substr(1, step.size() - 2);
+    }
+    step.remove_prefix(step.rfind(L'.') + 1);
+
+    return {step, path.substr(end)};
+}
+
+// Whether a path which continues from a property, such as
+// ".(SolidColorBrush.Color)", resolves with `value` as the property's value.
+// The path is resolved on a holder, as in IsXamlAnimationCopy. A value which
+// no holder takes is taken to resolve.
+bool AnimationPathResolvesThrough(
+    winrt::Windows::Foundation::IInspectable const& value,
+    std::wstring_view restOfPath) {
+    DependencyObject holder{nullptr};
+    DependencyProperty property{nullptr};
+    std::wstring path;
+    if (value.try_as<Media::Brush>()) {
+        holder = Controls::Border();
+        property = Controls::Border::BackgroundProperty();
+        path = L"(Border.Background)";
+    } else if (value.try_as<Media::Transform>()) {
+        holder = Media::SolidColorBrush();
+        property = Media::Brush::TransformProperty();
+        path = L"(Brush.Transform)";
+    } else {
+        return true;
+    }
+
+    path += restOfPath;
+
+    try {
+        holder.SetValue(property, value);
+    } catch (winrt::hresult_error const& ex) {
+        Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+        return true;
+    }
+
+    try {
+        // Without key frames, beginning the storyboard only resolves the path.
+        Media::Animation::ObjectAnimationUsingKeyFrames animation;
+        Media::Animation::Storyboard::SetTarget(animation, holder);
+        Media::Animation::Storyboard::SetTargetProperty(animation, path);
+        Media::Animation::Storyboard storyboard;
+        storyboard.Children().Append(animation);
+        storyboard.Begin();
+        storyboard.Stop();
+        return true;
+    } catch (winrt::hresult_error const& ex) {
+        Wh_Log(L"%s doesn't resolve with %s: %08X", path.c_str(),
+               winrt::get_class_name(value).c_str(), ex.code());
+        return false;
+    }
+}
+
+// Changes a storyboard's animations, which can't be changed while it's active,
+// so an active one is stopped for the change and begun again.
+template <typename F>
+void ChangeStoryboardChildren(Media::Animation::Storyboard const& storyboard,
+                              F&& change) {
+    bool active =
+        storyboard.GetCurrentState() != Media::Animation::ClockState::Stopped;
+    if (active) {
+        storyboard.Stop();
+    }
+
+    change(storyboard.Children());
+
+    if (active) {
+        storyboard.Begin();
+    }
+}
+
+// Calls `f` with each visual state group whose storyboards can name the
+// element, and the element which has the group. A storyboard names its targets
+// in the namescope of the element which has its visual state groups, which is
+// the element itself or an ancestor below its templated parent.
+template <typename F>
+void ForEachVisualStateGroupNaming(FrameworkElement const& element, F&& f) {
+    auto owner = element;
+    while (true) {
+        for (const auto& group :
+             VisualStateManager::GetVisualStateGroups(owner)) {
+            f(owner, group);
+        }
+
+        auto parentDo = Media::VisualTreeHelper::GetParent(owner);
+        auto parent = parentDo ? parentDo.try_as<FrameworkElement>() : nullptr;
+        if (!parent || parent.try_as<Controls::Control>()) {
+            break;
+        }
+
+        owner = parent;
+    }
+}
+
+// The path of an animation which reaches into the element's property, such as
+// (Shape.Fill).(SolidColorBrush.Color) into Fill, or an empty string.
+std::wstring AnimationPathIntoProperty(
+    FrameworkElement const& owner,
+    FrameworkElement const& element,
+    std::wstring_view propertyName,
+    Media::Animation::Timeline const& timeline) {
+    std::wstring path(
+        Media::Animation::Storyboard::GetTargetProperty(timeline));
+    auto [step, rest] = SplitFirstPathStep(path);
+    if (step != propertyName || !rest.starts_with(L'.')) {
+        return {};
+    }
+
+    auto targetName = Media::Animation::Storyboard::GetTargetName(timeline);
+    if (targetName.empty() || owner.FindName(targetName) != element) {
+        return {};
+    }
+
+    return path;
+}
+
+// Puts back the animations withheld for the element's property which resolve
+// with `value`, the property's new value, or all of them for a null value. A
+// null element stands for every element.
+void PutBackWithheldAnimations(
+    DependencyObject const& elementDo,
+    DependencyProperty const& property,
+    winrt::Windows::Foundation::IInspectable const& value) {
+    std::vector<WithheldAnimation> putBack;
+    for (auto it = g_withheldAnimations.begin();
+         it != g_withheldAnimations.end();) {
+        if ((elementDo &&
+             (it->element != elementDo || it->property != property)) ||
+            (value && !AnimationPathResolvesThrough(
+                          value, SplitFirstPathStep(it->path).second))) {
+            ++it;
+            continue;
+        }
+
+        putBack.push_back(std::move(*it));
+        it = g_withheldAnimations.erase(it);
+    }
+
+    // The last one withheld goes back first, so that each goes back to its
+    // index.
+    for (auto it = putBack.rbegin(); it != putBack.rend(); ++it) {
+        Wh_Log(L"Putting back %s of %s",
+               it->storyboard ? L"an animation" : L"a setter",
+               it->path.c_str());
+        try {
+            if (it->storyboard) {
+                ChangeStoryboardChildren(
+                    it->storyboard, [&](auto const& children) {
+                        children.InsertAt(std::min(it->index, children.Size()),
+                                          it->timeline);
+                    });
+            } else {
+                auto setters = it->state.Setters();
+                setters.InsertAt(std::min(it->index, setters.Size()),
+                                 it->setter);
+            }
+        } catch (winrt::hresult_error const& ex) {
+            Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+        }
+    }
+}
+
+// Withholds the animations of a storyboard which reach into the element's
+// property through a path which doesn't resolve with `value`.
+void WithholdStoryboardAnimationsFailingWith(
+    FrameworkElement const& owner,
+    FrameworkElement const& element,
+    DependencyProperty const& property,
+    std::wstring_view propertyName,
+    winrt::Windows::Foundation::IInspectable const& value,
+    Media::Animation::Storyboard const& storyboard) {
+    auto children = storyboard.Children();
+    std::vector<std::pair<uint32_t, std::wstring>> failing;
+    for (uint32_t i = 0; i < children.Size(); i++) {
+        auto path = AnimationPathIntoProperty(owner, element, propertyName,
+                                              children.GetAt(i));
+        if (path.empty() || AnimationPathResolvesThrough(
+                                value, SplitFirstPathStep(path).second)) {
+            continue;
+        }
+
+        Wh_Log(L"Withholding an animation of %s", path.c_str());
+        failing.push_back({i, std::move(path)});
+    }
+
+    if (failing.empty()) {
+        return;
+    }
+
+    ChangeStoryboardChildren(storyboard, [&](auto const& children) {
+        // The last one first, so that the indexes before it stay.
+        for (auto it = failing.rbegin(); it != failing.rend(); ++it) {
+            auto& [index, path] = *it;
+            g_withheldAnimations.push_back({
+                .element = element,
+                .property = property,
+                .path = std::move(path),
+                .storyboard = storyboard,
+                .timeline = children.GetAt(index),
+                .index = index,
+            });
+            children.RemoveAt(index);
+        }
+    });
+}
+
+// Withholds the setters of a visual state which set one of `paths`.
+void WithholdStateSettersSetting(FrameworkElement const& element,
+                                 DependencyProperty const& property,
+                                 std::unordered_set<std::wstring> const& paths,
+                                 VisualState const& state) {
+    auto setters = state.Setters();
+    // From the last, so that the indexes before it stay.
+    for (uint32_t i = setters.Size(); i-- > 0;) {
+        auto setterBase = setters.GetAt(i);
+        auto setter = setterBase.try_as<Setter>();
+        auto target = setter ? setter.Target() : nullptr;
+        auto targetPath = target ? target.Path() : nullptr;
+        if (!targetPath) {
+            continue;
+        }
+
+        std::wstring path(targetPath.Path());
+        if (!paths.contains(path)) {
+            continue;
+        }
+
+        Wh_Log(L"Withholding a setter of %s", path.c_str());
+        g_withheldAnimations.push_back({
+            .element = element,
+            .property = property,
+            .path = std::move(path),
+            .state = state,
+            .setter = setterBase,
+            .index = i,
+        });
+        setters.RemoveAt(i);
+    }
+}
+
+// Withholds the animations and setters of the element's visual states which
+// reach into the property through a path which doesn't resolve with `value`,
+// which is about to be set, and puts back those withheld for an earlier value
+// which resolve with this one. Values which can't be animated through aren't
+// checked, and neither is a solid color brush, through which templates animate
+// the color.
+void WithholdAnimationsFailingWith(
+    DependencyObject const& elementDo,
+    DependencyProperty const& property,
+    winrt::Windows::Foundation::IInspectable const& value) {
+    bool check =
+        value && !value.try_as<Media::SolidColorBrush>() &&
+        (value.try_as<Media::Brush>() || value.try_as<Media::Transform>());
+    PutBackWithheldAnimations(elementDo, property, check ? value : nullptr);
+
+    auto element = elementDo.try_as<FrameworkElement>();
+    auto propertyName = GetPropertyName(property);
+    if (!check || !element || propertyName.empty()) {
+        return;
+    }
+
+    try {
+        std::vector<VisualState> states;
+        ForEachVisualStateGroupNaming(
+            element,
+            [&](FrameworkElement const& owner, VisualStateGroup const& group) {
+                for (const auto& state : group.States()) {
+                    states.push_back(state);
+                    if (auto storyboard = state.Storyboard()) {
+                        WithholdStoryboardAnimationsFailingWith(
+                            owner, element, property, propertyName, value,
+                            storyboard);
+                    }
+                }
+
+                for (const auto& transition : group.Transitions()) {
+                    if (auto storyboard = transition.Storyboard()) {
+                        WithholdStoryboardAnimationsFailingWith(
+                            owner, element, property, propertyName, value,
+                            storyboard);
+                    }
+                }
+            });
+
+        // A setter's target can't be read, so a setter is taken to target the
+        // element when it sets a path of an animation of the element which is
+        // withheld.
+        std::unordered_set<std::wstring> paths;
+        for (const auto& withheld : g_withheldAnimations) {
+            if (withheld.storyboard && withheld.element == elementDo &&
+                withheld.property == property) {
+                paths.insert(withheld.path);
+            }
+        }
+
+        if (!paths.empty()) {
+            for (const auto& state : states) {
+                WithholdStateSettersSetting(element, property, paths, state);
+            }
+        }
+    } catch (winrt::hresult_error const& ex) {
+        Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+    }
+}
+
+bool IsXamlAnimationCopy(winrt::Windows::Foundation::IInspectable const& value);
+bool IsCompositionBrushCopy(
+    winrt::Windows::Foundation::IInspectable const& value);
+
+// Stops the active storyboards of the element's visual states which animate
+// into the property's value, such as the color of its brush, to be begun again
+// once a new value is set. Such an animation keeps animating XAML's copy of the
+// value after the value is replaced, and beginning its storyboard again can
+// then fail. The copy replaces the value, so storyboards are only looked for if
+// the value is one.
+std::vector<Media::Animation::Storyboard> StopAnimationsIntoValue(
+    DependencyObject const& elementDo,
+    DependencyProperty const& property) {
+    std::vector<Media::Animation::Storyboard> stopped;
+    auto element = elementDo.try_as<FrameworkElement>();
+    auto propertyName = GetPropertyName(property);
+    if (!element || propertyName.empty()) {
+        return stopped;
+    }
+
+    try {
+        auto localValue = element.ReadLocalValue(property);
+        if (!IsCompositionBrushCopy(localValue) &&
+            !IsXamlAnimationCopy(localValue)) {
+            return stopped;
+        }
+
+        auto stopIfAnimatingInto =
+            [&](FrameworkElement const& owner,
+                Media::Animation::Storyboard const& storyboard) {
+                if (!storyboard || storyboard.GetCurrentState() ==
+                                       Media::Animation::ClockState::Stopped) {
+                    return;
+                }
+
+                for (const auto& timeline : storyboard.Children()) {
+                    auto path = AnimationPathIntoProperty(
+                        owner, element, propertyName, timeline);
+                    if (!path.empty()) {
+                        Wh_Log(L"Stopping a storyboard which animates %s",
+                               path.c_str());
+                        storyboard.Stop();
+                        stopped.push_back(storyboard);
+                        return;
+                    }
+                }
+            };
+
+        ForEachVisualStateGroupNaming(
+            element,
+            [&](FrameworkElement const& owner, VisualStateGroup const& group) {
+                if (auto state = group.CurrentState()) {
+                    stopIfAnimatingInto(owner, state.Storyboard());
+                }
+
+                for (const auto& transition : group.Transitions()) {
+                    stopIfAnimatingInto(owner, transition.Storyboard());
+                }
+            });
+    } catch (winrt::hresult_error const& ex) {
+        Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+    }
+
+    return stopped;
+}
+
+void BeginStoryboards(
+    std::vector<Media::Animation::Storyboard> const& storyboards) {
+    for (const auto& storyboard : storyboards) {
+        try {
+            storyboard.Begin();
+        } catch (winrt::hresult_error const& ex) {
+            Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+        }
+    }
+}
+
 // Returns the value written, UnsetValue for a clear, so that callers can
 // record what they applied. Reading it back is not an option: while a visual
 // state has a setter on the property, ReadLocalValue keeps reporting the value
@@ -15105,6 +15528,18 @@ winrt::Windows::Foundation::IInspectable SetOrClearValue(
         return value;
     }
 
+    // Before the value is set, since setting it while a storyboard animates
+    // into the previous one makes that animation fail. Storyboards are stopped
+    // only on the first apply, since a later one can run while XAML begins a
+    // storyboard.
+    std::vector<Media::Animation::Storyboard> stoppedStoryboards;
+    if (styleValue) {
+        WithholdAnimationsFailingWith(elementDo, property, value);
+        if (initialApply) {
+            stoppedStoryboards = StopAnimationsIntoValue(elementDo, property);
+        }
+    }
+
     if (value == DependencyProperty::UnsetValue()) {
         Wh_Log(L"Clearing property value");
         try {
@@ -15112,6 +15547,7 @@ winrt::Windows::Foundation::IInspectable SetOrClearValue(
         } catch (winrt::hresult_error const& ex) {
             Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
         }
+        BeginStoryboards(stoppedStoryboards);
         return value;
     }
 
@@ -15207,6 +15643,8 @@ winrt::Windows::Foundation::IInspectable SetOrClearValue(
     } catch (winrt::hresult_error const& ex) {
         Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
     }
+
+    BeginStoryboards(stoppedStoryboards);
 
     return value;
 }
@@ -17444,22 +17882,27 @@ void RestoreOriginalValue(DependencyObject elementDo,
     UntrackImageTarget(elementDo, property);
 
     auto element = elementDo.try_as<FrameworkElement>();
+    bool restored = false;
     if (element && originalValue.binding) {
         try {
             element.SetBinding(property, originalValue.binding);
-            return;
+            restored = true;
         } catch (winrt::hresult_error const& ex) {
             Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
         }
     }
 
-    if (element && originalValue.templateBound &&
-        BindToTemplatedParent(element, property)) {
-        return;
+    if (!restored && element && originalValue.templateBound) {
+        restored = BindToTemplatedParent(element, property);
     }
 
-    SetOrClearValue(elementDo, property, originalValue.value,
-                    /*initialApply=*/false, /*styleValue=*/false);
+    if (!restored) {
+        SetOrClearValue(elementDo, property, originalValue.value,
+                        /*initialApply=*/false, /*styleValue=*/false);
+    }
+
+    // After the value, since an active storyboard is begun again with them.
+    PutBackWithheldAnimations(elementDo, property, nullptr);
 }
 
 // Before animating a property of a brush or a transform, such as Fill.Color in
@@ -22221,6 +22664,10 @@ void UninitializeSettingsAndTap() {
             restoredElements.push_back(std::move(restored));
         }
     }
+
+    // Whatever restoring the values above didn't put back.
+    PutBackWithheldAnimations(nullptr, nullptr, nullptr);
+    ResetThreadLocal(g_withheldAnimations);
 
     ReapplyVisualStates(restoredElements);
 
