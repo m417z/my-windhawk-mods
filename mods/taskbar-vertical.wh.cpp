@@ -1589,6 +1589,51 @@ ResourceDictionary_Lookup_Hook(void* pThis,
     return ret;
 }
 
+// Shows the taskbar context menu. The menu avoids the element it's shown for,
+// so it must be placed beside the vertical taskbar rather than above it.
+using ShowFlyoutAtPointerPosition_t =
+    void(WINAPI*)(void* flyout,
+                  const FrameworkElement& element,
+                  void* args,
+                  HWND hWnd,
+                  Controls::Primitives::FlyoutPlacementMode placement);
+ShowFlyoutAtPointerPosition_t ShowFlyoutAtPointerPosition_Original;
+void WINAPI ShowFlyoutAtPointerPosition_Hook(
+    void* flyout,
+    const FrameworkElement& element,
+    void* args,
+    HWND hWnd,
+    Controls::Primitives::FlyoutPlacementMode placement) {
+    Wh_Log(L">");
+
+    HMONITOR monitor = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
+    TaskbarLocation taskbarLocation = GetTaskbarLocationForMonitor(monitor);
+    if (g_unloading || IsHorizontalTaskbarLocation(taskbarLocation)) {
+        ShowFlyoutAtPointerPosition_Original(flyout, element, args, hWnd,
+                                             placement);
+        return;
+    }
+
+    placement = taskbarLocation == TaskbarLocation::left
+                    ? Controls::Primitives::FlyoutPlacementMode::Right
+                    : Controls::Primitives::FlyoutPlacementMode::Left;
+
+    // The taskbar frame extends beyond the taskbar, its root grid covers just
+    // the taskbar.
+    FrameworkElement target = element;
+    try {
+        if (auto rootGrid = FindChildByName(element, L"RootGrid")) {
+            target = rootGrid;
+        }
+    } catch (...) {
+        HRESULT hr = winrt::to_hresult();
+        Wh_Log(L"Error %08X", hr);
+    }
+
+    ShowFlyoutAtPointerPosition_Original(flyout, target, args, hWnd,
+                                         placement);
+}
+
 using SystemTrayController_GetFrameSize_t =
     double(WINAPI*)(void* pThis, int enumTaskbarSize);
 SystemTrayController_GetFrameSize_t SystemTrayController_GetFrameSize_Original;
@@ -7146,6 +7191,12 @@ bool HookTaskbarViewDllSymbols(HMODULE module,
                 &HoverFlyoutController_UpdateFlyoutWindowPosition_Original,
                 HoverFlyoutController_UpdateFlyoutWindowPosition_Hook,
                 true,  // New XAML thumbnails, enabled in late Windows 11 24H2.
+            },
+            {
+                {LR"(void __cdecl ShowFlyoutAtPointerPosition(struct winrt::Windows::UI::Xaml::Controls::Primitives::FlyoutBase const &,struct winrt::Windows::UI::Xaml::FrameworkElement const &,struct winrt::Windows::UI::Xaml::Input::ContextRequestedEventArgs const &,unsigned __int64,enum winrt::Windows::UI::Xaml::Controls::Primitives::FlyoutPlacementMode))"},
+                &ShowFlyoutAtPointerPosition_Original,
+                ShowFlyoutAtPointerPosition_Hook,
+                true,  // Missing in older Windows 11 builds.
             },
     };
 
