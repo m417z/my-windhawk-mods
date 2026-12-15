@@ -9,7 +9,7 @@
 // @homepage        https://m417z.com/
 // @include         explorer.exe
 // @architecture    x86-64
-// @compilerOptions -ldxgi -lole32 -loleaut32 -lpdh -lpowrprof -lruntimeobject -lshlwapi -lversion -lwininet
+// @compilerOptions -lcfgmgr32 -ldxgi -lole32 -loleaut32 -lpdh -lpowrprof -lruntimeobject -lshlwapi -lversion -lwininet
 // ==/WindhawkMod==
 
 // Source code is published under The GNU General Public License v3.0.
@@ -107,8 +107,9 @@ be used:
   * `%ram_committed_total%` - total committed RAM amount in GB.
   * `%gpu%` - GPU usage.
   * `%gpu_nvidia%` - Graphics and compute usage (including CUDA) reported by
-    the NVIDIA driver for the selected GPU over the last second. Shows zero
-    when the GPU is powered down and `-` when the reading is unavailable.
+    the NVIDIA driver for the selected GPU. The clock displays the latest
+    completed one-second sample on the next update. Shows zero while the GPU
+    sleeps and `-` when the reading is unavailable.
   * `%vram%` - VRAM usage as a percentage of total dedicated VRAM.
   * `%vram_used%` - used dedicated VRAM amount in GB.
   * `%vram_total%` - total dedicated VRAM amount in GB.
@@ -589,6 +590,7 @@ using namespace std::string_view_literals;
 
 #include <initguid.h>  // Must come before mshtml.h
 
+#include <cfgmgr32.h>
 #include <comutil.h>
 #include <dxgi.h>
 #include <mshtmdid.h>
@@ -2957,7 +2959,7 @@ enum class MetricType {
     kCount,
 };
 
-// D3DKMT is used to read the GPU temperature, which has no PDH counter. The
+// D3DKMT supplies GPU temperature and the selected adapter's device path. The
 // types and gdi32 exports below are declared directly to avoid depending on the
 // d3dkmthk.h header, which isn't available in all build environments.
 using D3DKMT_HANDLE = UINT32;
@@ -2978,6 +2980,13 @@ typedef struct _D3DKMT_QUERYADAPTERINFO {
     UINT PrivateDriverDataSize;
 } D3DKMT_QUERYADAPTERINFO;
 
+struct D3DKMT_QUERY_PHYSICAL_ADAPTER_PNP_KEY {
+    UINT PhysicalAdapterIndex;
+    UINT PnPKeyType;
+    WCHAR* pDest;
+    UINT* pCchDest;
+};
+
 typedef struct _D3DKMT_ADAPTER_PERFDATA {
     UINT PhysicalAdapterIndex;
     ULONGLONG MemoryFrequency;
@@ -2990,6 +2999,9 @@ typedef struct _D3DKMT_ADAPTER_PERFDATA {
     ULONG Temperature;
     UCHAR PowerStateOverride;
 } D3DKMT_ADAPTER_PERFDATA;
+
+// KMTQAITYPE_PHYSICALADAPTERPNPKEY.
+constexpr UINT kAdapterPnpKeyQueryType = 41;
 
 // KMTQAITYPE_ADAPTERPERFDATA.
 constexpr UINT kAdapterPerfDataQueryType = 62;
@@ -3004,9 +3016,103 @@ D3DKMTQueryAdapterInfo_t pD3DKMTQueryAdapterInfo;
 using D3DKMTCloseAdapter_t = NTSTATUS(WINAPI*)(const D3DKMT_CLOSEADAPTER*);
 D3DKMTCloseAdapter_t pD3DKMTCloseAdapter;
 
+// Match the device by LUID so power checks work with identically named GPUs.
+std::optional<DEVINST> GetGpuDevInst(LUID luid) {
+    if (!pD3DKMTOpenAdapterFromLuid || !pD3DKMTQueryAdapterInfo ||
+        !pD3DKMTCloseAdapter) {
+        return std::nullopt;
+    }
+
+    D3DKMT_OPENADAPTERFROMLUID openAdapter{luid};
+    if (pD3DKMTOpenAdapterFromLuid(&openAdapter) != 0) {
+        return std::nullopt;
+    }
+
+    WCHAR path[512]{};
+    UINT length = ARRAYSIZE(path);
+    D3DKMT_QUERY_PHYSICAL_ADAPTER_PNP_KEY key{
+        0, 1 /* D3DKMT_PNP_KEY_HARDWARE */, path, &length};
+    D3DKMT_QUERYADAPTERINFO query{openAdapter.hAdapter, kAdapterPnpKeyQueryType,
+                                  &key, sizeof(key)};
+    NTSTATUS status = pD3DKMTQueryAdapterInfo(&query);
+    D3DKMT_CLOSEADAPTER closeAdapter{openAdapter.hAdapter};
+    pD3DKMTCloseAdapter(&closeAdapter);
+    if (status != 0) {
+        return std::nullopt;
+    }
+
+    // The hardware key ends in \Enum\<instance ID>\Device Parameters.
+    constexpr WCHAR prefix[] = L"\\Enum\\";
+    PWSTR instance = StrStrIW(path, prefix);
+    if (!instance) {
+        return std::nullopt;
+    }
+    instance += ARRAYSIZE(prefix) - 1;
+    PWSTR end = StrStrIW(instance, L"\\Device Parameters");
+    if (!end) {
+        return std::nullopt;
+    }
+    *end = L'\0';
+    DEVINST devInst;
+    if (CM_Locate_DevNodeW(&devInst, instance, CM_LOCATE_DEVNODE_NORMAL) !=
+        CR_SUCCESS) {
+        return std::nullopt;
+    }
+    return devInst;
+}
+
+constexpr ULONGLONG kGpuRetryMs = 5000;
+
+// The device node and NVIDIA driver can become ready at different times.
+// Each retries on clock updates, backing off from 5 seconds to 1 minute.
+struct GpuRetry {
+    ULONGLONG after = 0;
+    ULONGLONG delay = kGpuRetryMs;
+
+    bool Pending() const { return after && GetTickCount64() < after; }
+
+    void Schedule() {
+        after = GetTickCount64() + delay;
+        delay = std::min(delay * 2, 60000ULL);
+    }
+};
+
+// Read the last power state recorded by Windows before calling the driver.
+// Temperature and NVAPI use separate instances so the worker needs no lock.
+struct GpuPowerState {
+    std::optional<DEVINST> devInst;
+    GpuRetry retry;
+
+    DEVICE_POWER_STATE Read(LUID luid) {
+        if (retry.Pending()) {
+            return PowerDeviceUnspecified;
+        }
+        if (!devInst) {
+            devInst = GetGpuDevInst(luid);
+        }
+
+        CM_POWER_DATA power{};
+        ULONG size = sizeof(power);
+        if (devInst &&
+            CM_Get_DevNode_Registry_PropertyW(*devInst,
+                                              CM_DRP_DEVICE_POWER_DATA, nullptr,
+                                              &power, &size, 0) == CR_SUCCESS &&
+            power.PD_MostRecentPowerState >= PowerDeviceD0 &&
+            power.PD_MostRecentPowerState <= PowerDeviceD3) {
+            retry = {};
+            return power.PD_MostRecentPowerState;
+        }
+
+        // A device node can disappear while the adapter is being restarted.
+        devInst.reset();
+        retry.Schedule();
+        return PowerDeviceUnspecified;
+    }
+};
+
 // GPU adapter info from DXGI. This is static hardware capacity, independent of
-// the PDH sampling session: it is queried lazily and cached, keyed by the
-// configured adapter name so that changing the selection re-queries.
+// the PDH sampling session. It is queried lazily and cached until the
+// configured name or the DXGI adapter list changes.
 struct DxgiAdapterInfo {
     std::wstring description;
     std::wstring luid;
@@ -3014,36 +3120,58 @@ struct DxgiAdapterInfo {
     SIZE_T dedicated_video_memory;
     SIZE_T shared_system_memory;
     UINT vendorId;
+    GpuPowerState power{};
+
+    bool IsNvidia() const { return vendorId == 0x10DE; }
 };
 
+[[clang::no_destroy]] winrt::com_ptr<IDXGIFactory1> g_dxgiFactory;
 std::optional<std::wstring> g_dxgiAdapterInfoGpuName;
 std::optional<DxgiAdapterInfo> g_dxgiAdapterInfo;
+ULONGLONG g_dxgiRetryAfter;
 
-std::optional<DxgiAdapterInfo> GetDxgiAdapterInfo(PCWSTR gpu_name, bool quiet) {
-    std::wstring gpu_name_key = gpu_name ? gpu_name : L"";
+void InvalidateDxgiAdapterInfo();
+
+// Borrowed under g_formatLineMutex until the next adapter invalidation.
+DxgiAdapterInfo* GetDxgiAdapterInfo(PCWSTR gpu_name, bool quiet) {
+    std::wstring_view gpu_name_key = gpu_name ? gpu_name : L"";
+
+    // Cache a missing GPU too. IsCurrent() detects when it is re-enabled.
     if (g_dxgiAdapterInfoGpuName == gpu_name_key) {
-        return g_dxgiAdapterInfo;
+        if (g_dxgiFactory && g_dxgiFactory->IsCurrent()) {
+            return g_dxgiAdapterInfo ? &*g_dxgiAdapterInfo : nullptr;
+        }
+        if (GetTickCount64() < g_dxgiRetryAfter) {
+            return nullptr;
+        }
     }
 
+    InvalidateDxgiAdapterInfo();
     g_dxgiAdapterInfoGpuName = gpu_name_key;
-    g_dxgiAdapterInfo.reset();
-
-    winrt::com_ptr<IDXGIFactory> factory;
-    if (FAILED(CreateDXGIFactory(IID_PPV_ARGS(factory.put())))) {
-        return std::nullopt;
+    // Retry an incomplete scan after a delay, even if several metrics need it.
+    g_dxgiRetryAfter = GetTickCount64() + kGpuRetryMs;
+    winrt::com_ptr<IDXGIFactory1> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.put())))) {
+        return nullptr;
     }
 
     DXGI_ADAPTER_DESC best_desc{};
     bool found = false;
+    bool incomplete = false;
 
     for (UINT i = 0;; i++) {
         winrt::com_ptr<IDXGIAdapter> adapter;
-        if (factory->EnumAdapters(i, adapter.put()) == DXGI_ERROR_NOT_FOUND) {
+        HRESULT hr = factory->EnumAdapters(i, adapter.put());
+        if (hr == DXGI_ERROR_NOT_FOUND) {
             break;
+        }
+        if (FAILED(hr)) {
+            return nullptr;
         }
 
         DXGI_ADAPTER_DESC desc{};
         if (FAILED(adapter->GetDesc(&desc))) {
+            incomplete = true;
             continue;
         }
 
@@ -3070,8 +3198,15 @@ std::optional<DxgiAdapterInfo> GetDxgiAdapterInfo(PCWSTR gpu_name, bool quiet) {
         }
     }
 
+    // An explicit match is usable even if another adapter failed GetDesc.
+    // Auto-selection needs the full list to compare dedicated memory.
+    if (incomplete && (!found || gpu_name_key.empty())) {
+        return nullptr;
+    }
+    g_dxgiFactory = std::move(factory);
+    g_dxgiRetryAfter = 0;
     if (!found) {
-        return std::nullopt;
+        return nullptr;
     }
 
     WCHAR luid_str[32];
@@ -3084,13 +3219,7 @@ std::optional<DxgiAdapterInfo> GetDxgiAdapterInfo(PCWSTR gpu_name, bool quiet) {
         best_desc.SharedSystemMemory, best_desc.VendorId,
     };
 
-    return g_dxgiAdapterInfo;
-}
-
-// Makes the next GetDxgiAdapterInfo call enumerate the adapters again. A driver
-// update or a GPU reset assigns the adapter a new LUID.
-void InvalidateDxgiAdapterInfo() {
-    g_dxgiAdapterInfoGpuName.reset();
+    return &*g_dxgiAdapterInfo;
 }
 
 // The Windows GPU Engine counters can stay idle during CUDA workloads. Read
@@ -3099,15 +3228,93 @@ void InvalidateDxgiAdapterInfo() {
 // nvapi.h and nvapi_interface.h, so building the mod doesn't require the SDK.
 class NvidiaGpuUsage {
    public:
+    // Discard both the displayed value and any sample still in flight.
+    void InvalidateAdapter() {
+        adapterChanged_ = true;
+        displayed_.reset();
+    }
+
     std::optional<double> Read(LUID luid) {
-        if (!luid_ || luid_->LowPart != luid.LowPart ||
-            luid_->HighPart != luid.HighPart) {
-            Reset();
-            luid_ = luid;
-            Bind(luid);
+        // While busy, the worker owns the adapter and driver. Keep displaying
+        // the last completed sample without queuing another job.
+        if (busy_) {
+            return displayed_;
         }
-        if (!gpu_) {
+        if (!work_) {
+            work_ = CreateThreadpoolWork(Sample, this, nullptr);
+            if (!work_) {
+                return std::nullopt;
+            }
+        }
+
+        if (adapterChanged_) {
+            // Drop the old handle even if Windows reused the same LUID.
+            adapter_ = {luid};
+            gpu_ = nullptr;
+            adapterChanged_ = false;
+        } else if (adapter_.handleInvalidated) {
+            // Only the formatting thread may invalidate the shared DXGI cache.
+            InvalidateDxgiAdapterInfo();
             return std::nullopt;
+        }
+
+        displayed_ = adapter_.result;
+        // No power data means the worker can't sample until the next retry.
+        if (!adapter_.power.retry.Pending()) {
+            busy_ = true;
+            SubmitThreadpoolWork(work_);
+        }
+        return displayed_;
+    }
+
+    void Uninit() {
+        if (work_) {
+            WaitForThreadpoolWorkCallbacks(work_, TRUE);
+            CloseThreadpoolWork(work_);
+            work_ = nullptr;
+        }
+        busy_ = false;
+        Reset();
+    }
+
+   private:
+    static void CALLBACK Sample(PTP_CALLBACK_INSTANCE,
+                                void* context,
+                                PTP_WORK) {
+        auto self = static_cast<NvidiaGpuUsage*>(context);
+        self->adapter_.result = self->ReadDriver();
+        // Clearing busy_ publishes the result to the clock.
+        self->busy_ = false;
+    }
+
+    std::optional<double> ReadDriver() {
+        constexpr ULONGLONG kWakeDelayMs = 1500;
+        // Even initializing or unloading NVAPI can wake a laptop GPU.
+        // Only touch the driver once Windows reports it is fully powered.
+        auto state = adapter_.power.Read(adapter_.luid);
+        if (state == PowerDeviceUnspecified) {
+            return std::nullopt;
+        }
+        if (state != PowerDeviceD0) {
+            // Skip brief wakes that can last just one clock tick.
+            adapter_.resumeAfter = GetTickCount64() + kWakeDelayMs;
+            return 0.0;
+        }
+        if (GetTickCount64() < adapter_.resumeAfter) {
+            return 0.0;
+        }
+        if (adapter_.retry.Pending()) {
+            return std::nullopt;
+        }
+
+        if (!gpu_) {
+            Bind(adapter_.luid);
+            if (!gpu_) {
+                // DXGI can see the GPU before the NVIDIA driver is ready.
+                reloadDriver_ = true;
+                adapter_.retry.Schedule();
+                return std::nullopt;
+            }
         }
 
         DynamicPstates states{};
@@ -3115,17 +3322,22 @@ class NvidiaGpuUsage {
         int status = getPstates_(gpu_, &states);
         if (status == -220) {  // NVAPI_GPU_NOT_POWERED
             // A laptop's discrete GPU can power down between idle samples.
+            adapter_.retry = {};
+            adapter_.resumeAfter = GetTickCount64() + kWakeDelayMs;
             return 0.0;
         }
         if (status == -10) {  // NVAPI_HANDLE_INVALIDATED
-            Reset();
-            InvalidateDxgiAdapterInfo();
+            adapter_.handleInvalidated = true;
+            reloadDriver_ = true;
+            return std::nullopt;
         }
         // The first domain measures GPU core activity, including compute.
         const auto& core = states.utilization[0];
         if (status != 0 || !(core.present & 1) || core.percentage > 100) {
+            adapter_.retry.Schedule();
             return std::nullopt;
         }
+        adapter_.retry = {};
         return core.percentage;
     }
 
@@ -3136,14 +3348,15 @@ class NvidiaGpuUsage {
         if (module_) {
             FreeLibrary(module_);
         }
-        luid_.reset();
         module_ = nullptr;
+        reloadDriver_ = false;
         unload_ = nullptr;
+        enumLogicalGpus_ = nullptr;
+        getLogicalGpuInfo_ = nullptr;
         getPstates_ = nullptr;
         gpu_ = nullptr;
     }
 
-   private:
     struct LogicalGpuData {
         UINT version;
         LUID* osAdapterId;
@@ -3160,7 +3373,7 @@ class NvidiaGpuUsage {
         } utilization[8];
     };
 
-    void Bind(LUID luid) {
+    void LoadDriver() {
         module_ = LoadLibraryExW(L"nvapi64.dll", nullptr,
                                  LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!module_) {
@@ -3183,10 +3396,26 @@ class NvidiaGpuUsage {
             return;
         }
         unload_ = unload;
+        enumLogicalGpus_ = enumLogicalGpus;
+        getLogicalGpuInfo_ = getLogicalGpuInfo;
+    }
+
+    void Bind(LUID luid) {
+        // A normal adapter change needs a new handle. Reload NVAPI only
+        // after a failed bind or NVAPI_HANDLE_INVALIDATED.
+        if (reloadDriver_) {
+            Reset();
+        }
+        if (!module_) {
+            LoadDriver();
+        }
+        if (!enumLogicalGpus_) {
+            return;
+        }
 
         void* logicalGpus[64];
         UINT count = 0;
-        if (enumLogicalGpus(logicalGpus, &count) != 0) {
+        if (enumLogicalGpus_(logicalGpus, &count) != 0) {
             return;
         }
         for (UINT i = 0; i < count; i++) {
@@ -3194,7 +3423,7 @@ class NvidiaGpuUsage {
             LogicalGpuData data{};
             data.version = sizeof(data) | (1U << 16);
             data.osAdapterId = &adapterId;
-            if (getLogicalGpuInfo(logicalGpus[i], &data) == 0 &&
+            if (getLogicalGpuInfo_(logicalGpus[i], &data) == 0 &&
                 adapterId.LowPart == luid.LowPart &&
                 adapterId.HighPart == luid.HighPart) {
                 // This metric requires a single physical GPU per DXGI adapter.
@@ -3206,14 +3435,40 @@ class NvidiaGpuUsage {
         }
     }
 
-    std::optional<LUID> luid_;
+    PTP_WORK work_ = nullptr;
+    std::atomic<bool> busy_{false};
+    std::optional<double> displayed_;
+    bool adapterChanged_ = true;
+
+    // A sample can outlive its DXGI cache entry, so keep a copy of the LUID.
+    struct AdapterState {
+        LUID luid;
+        GpuPowerState power{};
+        std::optional<double> result{};
+        ULONGLONG resumeAfter = 0;
+        GpuRetry retry{};
+        bool handleInvalidated = false;
+    } adapter_{};
+
+    bool reloadDriver_ = false;
     HMODULE module_ = nullptr;
     int (*unload_)() = nullptr;
+    int (*enumLogicalGpus_)(void**, UINT*) = nullptr;
+    int (*getLogicalGpuInfo_)(void*, LogicalGpuData*) = nullptr;
     int (*getPstates_)(void*, DynamicPstates*) = nullptr;
     void* gpu_ = nullptr;
 };
 
 NvidiaGpuUsage g_nvidiaGpuUsage;
+
+// Keep GPU usage, VRAM and temperature on the same adapter after a change.
+void InvalidateDxgiAdapterInfo() {
+    g_nvidiaGpuUsage.InvalidateAdapter();
+    g_dxgiAdapterInfo.reset();
+    g_dxgiAdapterInfoGpuName.reset();
+    g_dxgiFactory = nullptr;
+    g_dxgiRetryAfter = 0;
+}
 
 // Invalidates the cached adapter info if D3DKMT no longer recognizes its LUID.
 // This is much cheaper than enumerating the adapters again.
@@ -3267,6 +3522,14 @@ std::optional<double> GetGpuTemperatureCelsius() {
     auto info =
         GetDxgiAdapterInfo(g_settings.dataCollection.gpuAdapterName, true);
     if (!info) {
+        return std::nullopt;
+    }
+
+    // A temperature query can wake a sleeping GPU. If Windows has no power
+    // data, keep the existing temperature support for non-NVIDIA adapters.
+    auto state = info->power.Read(info->luidValue);
+    bool allowUnknown = state == PowerDeviceUnspecified && !info->IsNvidia();
+    if (state != PowerDeviceD0 && !allowUnknown) {
         return std::nullopt;
     }
 
@@ -4162,7 +4425,7 @@ void DataCollectionSessionInit() {
 }
 
 void DataCollectionSessionUninit() {
-    g_nvidiaGpuUsage.Reset();
+    InvalidateDxgiAdapterInfo();
     g_dataCollectionSession.reset();
     g_dataCollectionLastFormatIndex = 0;
     g_dataCollectionPatternUsed = false;
@@ -4765,7 +5028,7 @@ PCWSTR GetGpuNvidiaFormatted() {
         g_gpuNvidiaFormatted, [](PWSTR buffer, size_t bufferSize) {
             auto info = GetDxgiAdapterInfo(
                 g_settings.dataCollection.gpuAdapterName, true);
-            if (!info || info->vendorId != 0x10DE) {
+            if (!info || !info->IsNvidia()) {
                 return false;
             }
             auto usage = g_nvidiaGpuUsage.Read(info->luidValue);
@@ -7559,6 +7822,7 @@ void Wh_ModUninit() {
     {
         std::lock_guard<std::mutex> guard(g_formatLineMutex);
         DataCollectionSessionUninit();
+        g_nvidiaGpuUsage.Uninit();
     }
 
     ApplySettings();
