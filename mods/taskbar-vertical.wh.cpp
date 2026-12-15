@@ -1554,9 +1554,14 @@ ResourceDictionary_Lookup_Hook(void* pThis,
         return ret;
     }
 
-    HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd();
-    if (!hTaskbarWnd) {
-        return ret;
+    // The taskbar window of the Start button is made the foreground window
+    // before the menu is shown.
+    HWND hTaskbarWnd = GetForegroundWindow();
+    if (!hTaskbarWnd || !IsTaskbarWindow(hTaskbarWnd)) {
+        hTaskbarWnd = FindCurrentProcessTaskbarWnd();
+        if (!hTaskbarWnd) {
+            return ret;
+        }
     }
 
     RECT rc;
@@ -1564,8 +1569,8 @@ ResourceDictionary_Lookup_Hook(void* pThis,
         return ret;
     }
 
-    // TODO: Handle secondary taskbars.
-    switch (g_settings.taskbarLocation) {
+    HMONITOR monitor = MonitorFromWindow(hTaskbarWnd, MONITOR_DEFAULTTONEAREST);
+    switch (GetTaskbarLocationForMonitor(monitor)) {
         case TaskbarLocation::left:
             valueThickness->Bottom -=
                 MulDiv(rc.bottom - rc.top, 96, GetDpiForWindow(hTaskbarWnd));
