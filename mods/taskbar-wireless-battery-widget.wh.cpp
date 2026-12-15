@@ -124,8 +124,8 @@ devices twice.
   M5 on its USB cable (3434:D068) are read by the mod itself. BatteryHub reads
   that receiver only for the Nape Pro trackball, and not that cable.
 - Some devices are asked less often: the Razer BlackShark V3 / V3 X rate limit
-  (one query per 5 minutes) also counts failed queries, and the ATK Z87
-  receiver is asked every 10 minutes, also after a failed query.
+  (one query per 5 minutes) also counts failed queries, and the ATK Z87 and
+  AJAZZ AK992 receivers are asked every 10 minutes, also after a failed query.
 - The Logitech G435 on its newer dongle is read only when enabled in settings,
   at most every 10 minutes while an app uses its audio, and the dongle's mode
   is set back after each read. Its voltage curve, measured down to the
@@ -273,6 +273,8 @@ The dedicated host follows the official Windhawk "Mods as tools" example.
 //    and V2's case type), keys the headphones like the Bluetooth fallback and skips the devices to exclude.
 //  * The BlackShark V3 / V3 X rate limit also applies to queries that fail, and the ATK Z87 receiver is
 //    not asked again 30 s after a failed query.
+//  * ajazz_ak992 asks the receiver at most every 10 minutes rather than every poll, waits up to 1 s for a reply
+//    rather than 600 ms, and once the keyboard has answered, lists it as asleep while it doesn't.
 //  * A device missing from a poll is not asked again at once; its last value stays shown for one more poll.
 //  * The Phone Link card is read from its layout, percent text and battery icon instead of its English and
 //    Japanese text, so any display language and regional format works.
@@ -508,8 +510,7 @@ void PollDarmoshark(PollContext& ctx);        // Darmoshark M3 / M3S
 void PollDarmosharkNrf(PollContext& ctx);     // Darmoshark M3S Pro / M3 PRO (Nordic receivers)
 void PollAtkSerial(PollContext& ctx);         // ATK N9 Pro / N9 Ultra headsets (virtual COM port)
 void PollAtkMercury(PollContext& ctx);        // ATK Mercury I / M1 headset
-void PollAtkKeyboard(PollContext& ctx);       // ATK / VGN / VXE Evision keyboards, ATK Z87
-void PollAjazzAk992(PollContext& ctx);        // AJAZZ AK992 on the Telink 2.4 GHz receiver (320F:50C3)
+void PollAtkKeyboard(PollContext& ctx);       // ATK / VGN / VXE Evision keyboards, ATK Z87, AJAZZ AK992
 void PollPulsar(PollContext& ctx);            // Pulsar X2 V3 and other Sonix-based Pulsar mice, PRO Dongle
 void PollAtkBitmouse(PollContext& ctx);       // ATK / VXE NearLink and 8K Nano dongles
 void PollHub5565Headsets(PollContext& ctx);   // MCHOSE X9 / V9 Turbo+, ATK N9 V2, VXE V1, Havit H2039BG headsets
@@ -2475,6 +2476,9 @@ namespace wb_driver_atk_keyboard {
 // instead (every poll on the cable, which powers the keyboard anyway).
 // The ATK Z87 receiver (373B:1012, "ATK Z87 Dongle") answers the same request without the VGN byte; a reply
 // with FF in place of 1A means the keyboard is asleep.
+// The AJAZZ AK992 receiver (320F:50C3, interface 1) answers it the same way: ported from BatteryHub's
+// ajazz_ak992, where it was verified on this receiver. Its product string is the generic "2.4G Receiver", so the
+// keyboard is only listed once it has answered since the receiver was plugged in.
 
 namespace {
 
@@ -2545,12 +2549,12 @@ bool ReadBattery(const HidColl& c, bool vgn, int& percent, bool& charging) {
 }
 
 constexpr USHORT kZ87Vid = 0x373B, kZ87Receiver = 0x1012;
-bool ReadZ87Battery(const HidColl& c, USHORT& seq, int& percent, bool& charging) {
+bool ReadReceiverBattery(const HidColl& c, USHORT& seq, int& percent, bool& charging) {
     seq = (USHORT)(seq % 0xFFFF + 1);
     HidDev d;
     if (!d.Open(c)) return false;
     d.Flush();
-    std::vector<BYTE> req(32, 0);  // HidDev pads to the output report length (64 on the Z87).
+    std::vector<BYTE> req(32, 0);  // HidDev pads to the output report length (64 on these receivers).
     req[0] = 0x04;
     req[1] = (BYTE)(seq & 0xFF);
     req[2] = (BYTE)(seq >> 8);
@@ -2573,38 +2577,78 @@ bool ReadZ87Battery(const HidColl& c, USHORT& seq, int& percent, bool& charging)
     }
 }
 
-// The Z87 keeps its own cache, separate from the VGN / VXE / Feker / V75X path.
-void PollZ87(PollContext& ctx) {
-    struct Cache { USHORT sequence=0; ULONGLONG nextAsk=0; int percent=-1; bool charging=false; };
-    static Cache cache;
-    if (ctx.IsClaimed(kZ87Vid, kZ87Receiver)) return;
-    for (const HidColl* c : ctx.Find(kZ87Vid, kZ87Receiver, [](const HidColl& c) {
-        return c.page()==0xFF1C && c.usage()==0x0092 && c.inLen()==64 && c.outLen()==64;
-    })) {
-        std::wstring name=HidProduct(*c);
-        while (!name.empty() && name.back()==L' ') name.pop_back();
-        if (_wcsicmp(name.c_str(),L"ATK Z87 Dongle")!=0) continue;
-        ULONGLONG now=GetTickCount64();
-        if (now>=cache.nextAsk) {
-            cache.nextAsk=now+kReceiverIntervalMs;
-            if (!ReadZ87Battery(*c,cache.sequence,cache.percent,cache.charging)) {
-                cache.percent=-1; cache.charging=false;
+// Receivers of a single keyboard model, asked without the VGN byte.
+struct ReceiverKeyboard {
+    USHORT vid, pid;
+    int iface;               // -1: any interface
+    const wchar_t* product;  // product string of the receiver, null when it doesn't identify the keyboard
+    const wchar_t* key;
+    const wchar_t* name;
+};
+const ReceiverKeyboard kReceiverKeyboards[] = {
+    { kZ87Vid, kZ87Receiver, -1, L"ATK Z87 Dongle", L"atk_keyboard:1012", L"ATK Z87" },
+    { 0x320F, 0x50C3, 1, nullptr, L"ajazz-ak992:320F:50C3", L"AJAZZ AK992" },
+};
+
+// Each receiver keeps its own cache, separate from the VGN / VXE / Feker / V75X path.
+void PollReceiverKeyboards(PollContext& ctx) {
+    struct Cache {
+        USHORT sequence = 0;
+        ULONGLONG nextAsk = 0;
+        int percent = -1;
+        bool charging = false;
+        bool answered = false;
+    };
+    static Cache caches[std::size(kReceiverKeyboards)];
+    for (size_t i = 0; i < std::size(kReceiverKeyboards); i++) {
+        const ReceiverKeyboard& kb = kReceiverKeyboards[i];
+        Cache& cache = caches[i];
+        if (ctx.IsClaimed(kb.vid, kb.pid)) continue;
+        const HidColl* found = nullptr;
+        for (const HidColl* c : ctx.Find(kb.vid, kb.pid, [&](const HidColl& c) {
+                 return (kb.iface < 0 || c.iface == kb.iface) && c.page() == 0xFF1C && c.usage() == 0x0092 &&
+                        c.inLen() == 64 && c.outLen() == 64;
+             })) {
+            if (kb.product) {
+                std::wstring name = HidProduct(*c);
+                while (!name.empty() && name.back() == L' ') name.pop_back();
+                if (_wcsicmp(name.c_str(), kb.product) != 0) continue;
+            }
+            found = c;
+            break;
+        }
+        if (!found) {
+            cache = {};  // Reconnects should not inherit an old receiver reading.
+            continue;
+        }
+        ULONGLONG now = GetTickCount64();
+        if (now >= cache.nextAsk) {
+            cache.nextAsk = now + kReceiverIntervalMs;
+            if (ReadReceiverBattery(*found, cache.sequence, cache.percent, cache.charging)) {
+                cache.answered = true;
+            } else {
+                cache.percent = -1;
+                cache.charging = false;
             }
         }
+        if (!kb.product && !cache.answered) continue;
         DeviceStatus s;
-        s.key=L"atk_keyboard:1012"; s.name=L"ATK Z87";
-        s.kind=DeviceKind::Keyboard; s.via=L"2.4 GHz receiver";
-        s.graceSec=1800; s.percent=cache.percent; s.charging=cache.charging;
-        s.asleep=s.percent<0;
-        ctx.Add(s,kZ87Vid,kZ87Receiver);return;
+        s.key = kb.key;
+        s.name = kb.name;
+        s.kind = DeviceKind::Keyboard;
+        s.via = L"2.4 GHz receiver";
+        s.graceSec = 1800;
+        s.percent = cache.percent;
+        s.charging = cache.charging;
+        s.asleep = s.percent < 0;
+        ctx.Add(s, kb.vid, kb.pid);
     }
-    cache={}; // Reconnects should not inherit an old receiver reading.
 }
 
 }  // namespace
 
 void PollAtkKeyboard(PollContext& ctx) {
-    PollZ87(ctx);
+    PollReceiverKeyboards(ctx);
     static ULONGLONG lastAsk = 0;
     static int lastPercent = -1;
     static bool lastCharging = false;
@@ -2654,73 +2698,6 @@ void PollAtkKeyboard(PollContext& ctx) {
 }
 
 void PollAtkKeyboard(PollContext& ctx) { wb_driver_atk_keyboard::PollAtkKeyboard(ctx); }
-
-namespace wb_driver_ajazz_ak992 {
-// AJAZZ AK992 on the Telink 2.4 GHz receiver (320F:50C3, "2.4G Receiver"). Ported from BatteryHub's
-// src/drivers/ajazz_ak992.cpp, where it was verified on this receiver. Vendor collection FF1C:0092 on interface 1,
-// numbered 64-byte reports:
-//   request  04 [seq lo][seq hi] 1A
-//   reply    04 [seq lo][seq hi] 1A [..] 00 00 [..] [percent] [state: 0 on battery, 1/2 charging]
-// Unlike upstream, the receiver isn't asked on every poll: every 10 minutes after a reply, like the other Evision
-// keyboards above, and every minute while there is none. Without a reply the last level is shown, dimmed.
-
-namespace {
-
-constexpr USHORT kVid = 0x320F, kPid = 0x50C3;
-constexpr ULONGLONG kIntervalMs = 10 * 60 * 1000, kRetryMs = 60 * 1000;
-
-bool ReadBattery(const HidColl& c, int& percent, bool& charging) {
-    HidDev d;
-    if (!d.Open(c)) return false;
-    USHORT seq = (USHORT)GetTickCount64();
-    BYTE lo = (BYTE)(seq & 0xFF), hi = (BYTE)(seq >> 8);
-    return AskHid(d, { 0x04, lo, hi, 0x1A }, 1000, [&](const std::vector<BYTE>& r) {
-        if (r.size() < 10 || r[0] != 0x04 || r[1] != lo || r[2] != hi || r[3] != 0x1A || r[5] || r[6] ||
-            r[8] > 100 || r[9] > 2)
-            return false;
-        percent = r[8];
-        charging = r[9] != 0;
-        return true;
-    });
-}
-
-}  // namespace
-
-void PollAjazzAk992(PollContext& ctx) {
-    static ULONGLONG nextAsk = 0;
-    static int percent = -1;
-    static bool charging = false;
-    if (ctx.IsClaimed(kVid, kPid)) return;
-    auto colls = ctx.Find(kVid, kPid, [](const HidColl& c) {
-        return c.iface == 1 && c.page() == 0xFF1C && c.usage() == 0x0092 && c.inLen() == 64 && c.outLen() == 64;
-    });
-    if (colls.empty()) {  // receiver unplugged: ask right away when it's back
-        nextAsk = 0;
-        percent = -1;
-        charging = false;
-        return;
-    }
-    if (GetTickCount64() >= nextAsk) {
-        percent = -1;
-        charging = false;
-        bool ok = ReadBattery(*colls[0], percent, charging);
-        nextAsk = GetTickCount64() + (ok ? kIntervalMs : kRetryMs);
-    }
-    DeviceStatus s;
-    s.key = L"ajazz-ak992:320F:50C3";
-    s.name = L"AJAZZ AK992";
-    s.kind = DeviceKind::Keyboard;
-    s.via = L"2.4 GHz receiver";
-    s.graceSec = 1800;
-    s.percent = percent;
-    s.charging = charging;
-    s.asleep = percent < 0;
-    ctx.Add(s, kVid, kPid);
-}
-
-}
-
-void PollAjazzAk992(PollContext& ctx) { wb_driver_ajazz_ak992::PollAjazzAk992(ctx); }
 
 namespace wb_driver_atk_mercury {
 // ATK Mercury I / M1 headset on its 373B:107C 2.4 GHz receiver. The receiver exposes a
@@ -14509,8 +14486,6 @@ std::vector<DeviceStatus> PollAllDevices(HANDLE stopEvent) {
     PollAtkMercury(ctx);
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollAtkKeyboard(ctx);
-    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
-    PollAjazzAk992(ctx);
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
     PollPulsar(ctx);  // before Kysona, which also reads vendor 3710
     if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return ctx.out;
