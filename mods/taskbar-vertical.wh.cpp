@@ -3121,6 +3121,15 @@ int WINAPI TaskbarFrame_MeasureOverride_Hook(
                          winrt::put_abi(taskbarFrame));
     if (taskbarFrame) {
         QueueApplyStyle(taskbarFrame);
+
+        // The width that the taskbar host sets limits this measure pass.
+        // ApplyStyle resets it, but if the queued apply runs during the pass,
+        // the frame isn't measured again, so measure it for the full width.
+        if (!g_unloading && !std::isnan(taskbarFrame.Width())) {
+            if (auto xamlRoot = taskbarFrame.XamlRoot()) {
+                size.Width = std::max(size.Width, xamlRoot.Size().Width);
+            }
+        }
     }
 
     int ret = TaskbarFrame_MeasureOverride_Original(pThis, size, resultSize);
