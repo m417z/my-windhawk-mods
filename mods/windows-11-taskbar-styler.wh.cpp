@@ -11547,6 +11547,8 @@ void ApplyCustomizations(ElementId elementId,
                          bool waitForMeasure = true);
 void CleanupCustomizations(ElementId elementId);
 void QueueDiagnosticsRelease(InstanceHandle handle);
+void RealizeProgressBarVisualStateGroups(
+    winrt::Windows::UI::Xaml::FrameworkElement element);
 
 void HandleClickThroughIslandRoot(
     winrt::Windows::Foundation::IInspectable const& inspectable);
@@ -11823,6 +11825,7 @@ HRESULT VisualTreeWatcher::OnVisualTreeChange(ParentChildRelation relation, Visu
             if (frameworkElement)
             {
                 Wh_Log(L"FrameworkElement name: %s", frameworkElement.Name().c_str());
+                RealizeProgressBarVisualStateGroups(frameworkElement);
                 if (elementId == ElementId::None)
                 {
                     Wh_Log(L"Skipping element which can't be given an id");
@@ -17366,6 +17369,28 @@ VisualStateGroup GetVisualStateGroup(FrameworkElement element,
     }
 
     return nullptr;
+}
+
+// Visual states in their optimized form load their transitions and storyboards
+// from the compiled template on every state change. While XAML diagnostics is
+// enabled, each load adds entries to a table which is never pruned and is
+// searched on every insert, and a progress bar changes states on every progress
+// update. Reading an item of the groups realizes them, so they load only once.
+void RealizeProgressBarVisualStateGroups(FrameworkElement element) {
+    try {
+        auto parent = Media::VisualTreeHelper::GetParent(element);
+        if (!parent || winrt::get_class_name(parent) !=
+                           L"Microsoft.UI.Xaml.Controls.ProgressBar") {
+            return;
+        }
+
+        auto groups = VisualStateManager::GetVisualStateGroups(element);
+        if (groups.Size() > 0) {
+            groups.GetAt(0);
+        }
+    } catch (winrt::hresult_error const& ex) {
+        Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+    }
 }
 
 // Locale-independent double formatter. Uses `std::to_chars` shortest round-trip
