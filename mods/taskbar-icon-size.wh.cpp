@@ -3033,6 +3033,7 @@ bool HookTaskbarViewDllSymbols(HMODULE module,
                 {LR"(public: static double __cdecl winrt::Taskbar::implementation::TaskbarConfiguration::GetIconHeightInViewPixels(enum winrt::WindowsUdk::UI::Shell::TaskbarSize))"},
                 &TaskbarConfiguration_GetIconHeightInViewPixels_taskbarSizeEnum_Original,
                 TaskbarConfiguration_GetIconHeightInViewPixels_taskbarSizeEnum_Hook,
+                true,  // Gone in KB5137282 (Taskbar.View.dll 2611.17000.0.0).
             },
             {
                 // Pre-DynamicIconScaling.
