@@ -2397,10 +2397,23 @@ void WINAPI ExperienceToggleButton_UpdateButtonPadding_Hook(void* pThis) {
         return;
     }
 
+    FrameworkElement toggleButtonElement = nullptr;
+    ((IUnknown**)pThis)[1]->QueryInterface(winrt::guid_of<FrameworkElement>(),
+                                           winrt::put_abi(toggleButtonElement));
+
+    // AugmentedEntryPointButton::UpdateButtonPadding has no exit of its own,
+    // it tail calls this one, so the widgets button arrives here as well.
+    bool isAugmentedEntryPoint =
+        toggleButtonElement && winrt::get_class_name(toggleButtonElement) ==
+                                   L"Taskbar.AugmentedEntryPointButton";
+
     // The button sizes itself from the extents it stored when its template was
     // applied. The template isn't applied again, so the extents are set to the
-    // settings here, or to the defaults when unloading.
-    if (LONG offset = GetExperienceToggleButtonMediumExtentOffset()) {
+    // settings here, or to the defaults when unloading. The widgets button sets
+    // them itself right before, from its own copy or, when it shows the
+    // weather text, from the text's width, so they're left alone.
+    if (LONG offset = GetExperienceToggleButtonMediumExtentOffset();
+        offset && !isAugmentedEntryPoint) {
         double* mediumExtent = (double*)((BYTE*)pThis + offset);
         if (*mediumExtent >= 1 && *mediumExtent < 10000) {
             *mediumExtent = g_unloading ? 44 : g_settings.taskbarButtonWidth;
@@ -2439,9 +2452,6 @@ void WINAPI ExperienceToggleButton_UpdateButtonPadding_Hook(void* pThis) {
         SetExperienceToggleButtonIconHeight(pThis, *prevIconHeight);
     }
 
-    FrameworkElement toggleButtonElement = nullptr;
-    ((IUnknown**)pThis)[1]->QueryInterface(winrt::guid_of<FrameworkElement>(),
-                                           winrt::put_abi(toggleButtonElement));
     if (!toggleButtonElement) {
         return;
     }
@@ -2455,9 +2465,7 @@ void WINAPI ExperienceToggleButton_UpdateButtonPadding_Hook(void* pThis) {
 
     auto className = winrt::get_class_name(toggleButtonElement);
 
-    // AugmentedEntryPointButton::UpdateButtonPadding has no exit of its own,
-    // it tail calls this one, so the widgets button arrives here as well.
-    if (className == L"Taskbar.AugmentedEntryPointButton") {
+    if (isAugmentedEntryPoint) {
         UpdateAugmentedEntryPointContent(panelElement);
         return;
     }
