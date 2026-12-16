@@ -71,8 +71,7 @@ Moves the Windows 11 taskbar to the top of the screen.
   $name: Use the native taskbar when possible
   $description: >-
     Newer Windows 11 builds include a native option to show the taskbar on top.
-    If disabled, the mod's own implementation is used instead, and the taskbar
-    position in Windows settings should be kept at Bottom.
+    If disabled, the mod's own implementation is used instead.
 */
 // ==/WindhawkModSettings==
 
@@ -142,6 +141,11 @@ Target g_target;
 // moving a bottom taskbar.
 bool g_hasNativeTaskbarOnTop;
 
+// Set instead of g_hasNativeTaskbarOnTop when the native taskbar on top is
+// disabled in the settings. The mod's own implementation moves a bottom
+// taskbar, so the location is overridden to the bottom.
+bool g_hasUnusedNativeTaskbarOnTop;
+
 // Defines data shared by all instances of the library, even across processes
 // and sessions.
 #define SHARED_SECTION __attribute__((section(".shared")))
@@ -151,6 +155,8 @@ enum class NativeTaskbarOnTop : char {
     unknown,
     unavailable,
     available,
+    // Available, but the mod's own implementation is used.
+    unused,
 };
 
 // Detected in explorer.exe and shared with the other processes of its session,
@@ -162,8 +168,12 @@ volatile NativeTaskbarOnTop* g_sessionNativeTaskbarOnTop;
 
 NativeTaskbarOnTop GetNativeTaskbarOnTop() {
     if (g_target == Target::Explorer) {
-        return g_hasNativeTaskbarOnTop ? NativeTaskbarOnTop::available
-                                       : NativeTaskbarOnTop::unavailable;
+        if (g_hasNativeTaskbarOnTop) {
+            return NativeTaskbarOnTop::available;
+        }
+
+        return g_hasUnusedNativeTaskbarOnTop ? NativeTaskbarOnTop::unused
+                                             : NativeTaskbarOnTop::unavailable;
     }
 
     if (!g_sessionNativeTaskbarOnTop) {
@@ -687,6 +697,16 @@ DWORD TaskbarLocationToEdge(TaskbarLocation taskbarLocation) {
     }
 }
 
+// The location the native taskbar is laid out for, as a screen edge.
+DWORD GetNativeTaskbarEdge(bool secondary) {
+    if (GetNativeTaskbarOnTop() != NativeTaskbarOnTop::available) {
+        return ABE_BOTTOM;
+    }
+
+    return TaskbarLocationToEdge(secondary ? GetTaskbarLocationSecondary()
+                                           : g_settings.taskbarLocation);
+}
+
 constexpr WCHAR kTaskbarSettingsSubKey[] =
     LR"(SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced)";
 // The native taskbar location, stored as a screen edge (ABE_*).
@@ -734,7 +754,9 @@ bool ShouldOverrideTaskbarLocation() {
     // Quick Settings and the notification center, in other processes, read the
     // primary taskbar location from the registry too.
     if (g_target != Target::Explorer) {
-        return GetNativeTaskbarOnTop() == NativeTaskbarOnTop::available;
+        NativeTaskbarOnTop nativeTaskbarOnTop = GetNativeTaskbarOnTop();
+        return nativeTaskbarOnTop == NativeTaskbarOnTop::available ||
+               nativeTaskbarOnTop == NativeTaskbarOnTop::unused;
     }
 
     return g_inTrayUI__GetSaveStateAndInitRects ||
@@ -768,10 +790,7 @@ LONG WINAPI RegGetValueW_Hook(HKEY hkey,
     } else if (!g_unloading && ShouldOverrideTaskbarLocation() &&
                hkey == HKEY_CURRENT_USER &&
                _wcsicmp(lpValue, kTaskbarLocationValueName) == 0) {
-        TaskbarLocation taskbarLocation = g_inCSecondaryTray__LoadSettings
-                                              ? GetTaskbarLocationSecondary()
-                                              : g_settings.taskbarLocation;
-        value = TaskbarLocationToEdge(taskbarLocation);
+        value = GetNativeTaskbarEdge(g_inCSecondaryTray__LoadSettings);
     } else {
         return ret;
     }
@@ -887,14 +906,12 @@ bool IsSecondaryTaskbarSettings(void* taskbarSettings) {
 using TaskbarSettings_Location_t = int(WINAPI*)(void* pThis);
 TaskbarSettings_Location_t TaskbarSettings_Location_Original;
 int WINAPI TaskbarSettings_Location_Hook(void* pThis) {
-    if (!g_hasNativeTaskbarOnTop || g_unloading) {
+    if ((!g_hasNativeTaskbarOnTop && !g_hasUnusedNativeTaskbarOnTop) ||
+        g_unloading) {
         return TaskbarSettings_Location_Original(pThis);
     }
 
-    TaskbarLocation taskbarLocation = IsSecondaryTaskbarSettings(pThis)
-                                          ? GetTaskbarLocationSecondary()
-                                          : g_settings.taskbarLocation;
-    return TaskbarLocationToEdge(taskbarLocation);
+    return GetNativeTaskbarEdge(IsSecondaryTaskbarSettings(pThis));
 }
 
 void TaskbarWndProcPreProcess(HWND hWnd,
@@ -930,8 +947,9 @@ void TaskbarWndProcPreProcess(HWND hWnd,
         case 0x5CA: {
             // A taskbar setting change, 6 being the location, which the
             // Settings app sends along with storing the location it's set to.
-            if (g_hasNativeTaskbarOnTop && !g_unloading && *wParam == 6) {
-                *lParam = TaskbarLocationToEdge(g_settings.taskbarLocation);
+            if ((g_hasNativeTaskbarOnTop || g_hasUnusedNativeTaskbarOnTop) &&
+                !g_unloading && *wParam == 6) {
+                *lParam = GetNativeTaskbarEdge(/*secondary=*/false);
             }
             break;
         }
@@ -3145,6 +3163,7 @@ StartMenuAdjustment GetStartMenuAdjustment(TaskbarLocation taskbarLocation) {
             return StartMenuAdjustment::none;
 
         case NativeTaskbarOnTop::unavailable:
+        case NativeTaskbarOnTop::unused:
             return taskbarLocation == TaskbarLocation::top
                        ? StartMenuAdjustment::full
                        : StartMenuAdjustment::none;
@@ -3501,6 +3520,28 @@ void ApplySettingsNative(HWND hTaskbarWnd) {
         previousTaskbarLocationSecondary != taskbarLocationSecondary) {
         RecreateSecondaryTaskbars(hTaskbarWnd);
     }
+}
+
+// Moves the taskbars from the stored location to the bottom, or back when
+// unloading. The move back is done after the hooks are removed, since they lay
+// out a taskbar at the bottom.
+void MoveTaskbarsForUnusedNativeTaskbarOnTop() {
+    DWORD storedEdge = GetStoredTaskbarLocation();
+    if (storedEdge == ABE_BOTTOM) {
+        return;
+    }
+
+    HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd();
+    if (!hTaskbarWnd) {
+        return;
+    }
+
+    DWORD edge = g_unloading ? storedEdge : ABE_BOTTOM;
+    Wh_Log(L"Moving taskbars to edge %u", edge);
+
+    // As in ApplySettingsNative.
+    SendMessage(hTaskbarWnd, 0x5CA, 6, edge);
+    SendMessage(hTaskbarWnd, WM_SETTINGCHANGE, 0, (LPARAM)L"TraySettings");
 }
 
 void ApplySettings() {
@@ -3953,9 +3994,10 @@ bool HookTaskbarDllSymbols() {
     if (g_hasNativeTaskbarOnTop && !g_settings.useNativeTaskbar) {
         Wh_Log(L"Not using native taskbar on top due to settings");
         g_hasNativeTaskbarOnTop = false;
+        g_hasUnusedNativeTaskbarOnTop = true;
     }
 
-    if (g_hasNativeTaskbarOnTop &&
+    if ((g_hasNativeTaskbarOnTop || g_hasUnusedNativeTaskbarOnTop) &&
         (!TrayUI__GetSaveStateAndInitRects_Original ||
          !CSecondaryTray__LoadSettings_Original ||
          !TaskbarSettings_Location_Original)) {
@@ -3964,9 +4006,7 @@ bool HookTaskbarDllSymbols() {
     }
 
     if (g_sessionNativeTaskbarOnTop) {
-        *g_sessionNativeTaskbarOnTop = g_hasNativeTaskbarOnTop
-                                           ? NativeTaskbarOnTop::available
-                                           : NativeTaskbarOnTop::unavailable;
+        *g_sessionNativeTaskbarOnTop = GetNativeTaskbarOnTop();
     }
 
     return true;
@@ -4099,11 +4139,13 @@ BOOL Wh_ModInit() {
                                        &LoadLibraryExW_Original);
     }
 
+    if (g_hasNativeTaskbarOnTop || g_hasUnusedNativeTaskbarOnTop) {
+        HookRegGetValueW();
+    }
+
     // The native taskbar on top places its flyouts and windows itself, other
     // than the Start menu on monitors with a different taskbar location.
-    if (g_hasNativeTaskbarOnTop) {
-        HookRegGetValueW();
-    } else {
+    if (!g_hasNativeTaskbarOnTop) {
         WindhawkUtils::SetFunctionHook(CreateWindowExW, CreateWindowExW_Hook,
                                        &CreateWindowExW_Original);
 
@@ -4168,6 +4210,10 @@ void Wh_ModAfterInit() {
             }
         }
 
+        if (g_hasUnusedNativeTaskbarOnTop) {
+            MoveTaskbarsForUnusedNativeTaskbarOnTop();
+        }
+
         ApplySettings();
     } else if (g_target == Target::StartMenuExperienceHost) {
         if (HMODULE startMenuModule = StartMenuUI::GetStartMenuModuleHandle()) {
@@ -4217,6 +4263,10 @@ void Wh_ModUninit() {
 
     while (g_hookCallCounter > 0) {
         Sleep(100);
+    }
+
+    if (g_target == Target::Explorer && g_hasUnusedNativeTaskbarOnTop) {
+        MoveTaskbarsForUnusedNativeTaskbarOnTop();
     }
 }
 
