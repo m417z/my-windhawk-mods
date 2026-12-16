@@ -23367,6 +23367,81 @@ bool RunFromWindowThread(HWND hWnd,
     return true;
 }
 
+// Defer cold-start XAML TAP injection slightly so Windows.UI.Xaml.dll finishes
+// creating DesktopWindowContentBridge before InitializeXamlDiagnosticsEx runs
+// (prevents 0xc000027b crash loop on Windows 11 26100.9974 / XAML 26100.9818).
+std::mutex g_deferredInitMutex;
+PTP_TIMER g_deferredInitTimer = nullptr;
+std::atomic<bool> g_modUninitializing = false;
+
+HWND GetTaskbarUiWnd();
+std::vector<HWND> GetXamlHostWnds();
+
+void RunDeferredInitialization() {
+    if (g_modUninitializing.load() || g_initialized.load()) {
+        return;
+    }
+
+    Wh_Log(L"Running deferred cold-start initialization");
+
+    bool initialize = false;
+
+    HWND hTaskbarUiWnd = GetTaskbarUiWnd();
+    if (hTaskbarUiWnd) {
+        RunFromWindowThread(
+            hTaskbarUiWnd, [](PVOID) { InitializeForCurrentThread(); },
+            nullptr);
+        initialize = true;
+    }
+
+    for (auto hXamlHostWnd : GetXamlHostWnds()) {
+        RunFromWindowThread(
+            hXamlHostWnd, [](PVOID) { InitializeForCurrentThread(); }, nullptr);
+        initialize = true;
+    }
+
+    if (initialize && !g_modUninitializing.load()) {
+        InitializeSettingsAndTap();
+    }
+}
+
+void ScheduleDeferredInitialization(DWORD delayMs) {
+    std::lock_guard<std::mutex> lock(g_deferredInitMutex);
+    if (g_modUninitializing.load() || g_initialized.load()) {
+        return;
+    }
+
+    if (!g_deferredInitTimer) {
+        g_deferredInitTimer = CreateThreadpoolTimer(
+            [](PTP_CALLBACK_INSTANCE, PVOID, PTP_TIMER) {
+                RunDeferredInitialization();
+            },
+            nullptr, nullptr);
+    }
+
+    if (g_deferredInitTimer) {
+        LONGLONG rel = -static_cast<LONGLONG>(delayMs) * 10000LL;
+        FILETIME ft;
+        ft.dwLowDateTime = static_cast<DWORD>(rel & 0xFFFFFFFF);
+        ft.dwHighDateTime = static_cast<DWORD>(rel >> 32);
+        SetThreadpoolTimer(g_deferredInitTimer, &ft, 0, 100);
+    }
+}
+
+void CancelDeferredInitialization() {
+    PTP_TIMER timer = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_deferredInitMutex);
+        timer = g_deferredInitTimer;
+        g_deferredInitTimer = nullptr;
+    }
+    if (timer) {
+        SetThreadpoolTimer(timer, nullptr, 0, 0);
+        WaitForThreadpoolTimerCallbacks(timer, TRUE);
+        CloseThreadpoolTimer(timer);
+    }
+}
+
 void OnWindowCreated(HWND hWnd,
                      HWND hWndParent,
                      LPCWSTR lpClassName,
@@ -23387,8 +23462,11 @@ void OnWindowCreated(HWND hWnd,
         GetClassName(hWndParent, className, ARRAYSIZE(className)) &&
         _wcsicmp(className, L"Shell_TrayWnd") == 0) {
         Wh_Log(L"Initializing - Created DesktopWindowContentBridge window");
-        InitializeForCurrentThread();
-        InitializeSettingsAndTap();
+        if (g_initialized.load()) {
+            InitializeForCurrentThread();
+        } else {
+            ScheduleDeferredInitialization(1500);
+        }
         return;
     }
 
@@ -23397,8 +23475,11 @@ void OnWindowCreated(HWND hWnd,
          _wcsicmp(lpClassName, L"Shell_InputSwitchTopLevelWindow") == 0)) {
         Wh_Log(L"Initializing - Created XAML host window: %08X via %S",
                (DWORD)(ULONG_PTR)hWnd, funcName);
-        InitializeForCurrentThread();
-        InitializeSettingsAndTap();
+        if (g_initialized.load()) {
+            InitializeForCurrentThread();
+        } else {
+            ScheduleDeferredInitialization(1500);
+        }
         return;
     }
 }
@@ -23990,6 +24071,9 @@ void Wh_ModUninit() {
         g_restartExplorerPromptThread = nullptr;
     }
 
+    g_modUninitializing = true;
+    CancelDeferredInitialization();
+
     StopStatsTimer();
 
     StopImageDownloads();
@@ -24019,6 +24103,7 @@ void Wh_ModUninit() {
 }
 
 void Wh_ModSettingsChanged() {
+    CancelDeferredInitialization();
     Wh_Log(L">");
 
     auto unadvisedWatcher = UninitializeSettingsAndTap();
