@@ -123,8 +123,7 @@ With labels:
   $name: Use the native taskbar when possible
   $description: >-
     Newer Windows 11 builds include a native vertical taskbar. If disabled, the
-    mod's own implementation is used instead, and the taskbar position in
-    Windows settings should be kept at Bottom.
+    mod's own implementation is used instead.
 */
 // ==/WindhawkModSettings==
 
@@ -211,6 +210,11 @@ Target g_target;
 // rotating a horizontal taskbar.
 bool g_hasNativeVerticalTaskbar;
 
+// Set instead of g_hasNativeVerticalTaskbar when the native vertical taskbar is
+// disabled in the settings. The mod's own implementation rotates a horizontal
+// taskbar, so the location is overridden to the bottom.
+bool g_hasUnusedNativeVerticalTaskbar;
+
 // Defines data shared by all instances of the library, even across processes
 // and sessions.
 #define SHARED_SECTION __attribute__((section(".shared")))
@@ -220,6 +224,8 @@ enum class NativeVerticalTaskbar : char {
     unknown,
     unavailable,
     available,
+    // Available, but the mod's own implementation is used.
+    unused,
 };
 
 // Detected in explorer.exe and shared with the other processes of its session,
@@ -232,8 +238,13 @@ volatile NativeVerticalTaskbar* g_sessionNativeVerticalTaskbar;
 
 NativeVerticalTaskbar GetNativeVerticalTaskbar() {
     if (g_target == Target::Explorer) {
-        return g_hasNativeVerticalTaskbar ? NativeVerticalTaskbar::available
-                                          : NativeVerticalTaskbar::unavailable;
+        if (g_hasNativeVerticalTaskbar) {
+            return NativeVerticalTaskbar::available;
+        }
+
+        return g_hasUnusedNativeVerticalTaskbar
+                   ? NativeVerticalTaskbar::unused
+                   : NativeVerticalTaskbar::unavailable;
     }
 
     if (!g_sessionNativeVerticalTaskbar) {
@@ -808,6 +819,16 @@ DWORD TaskbarLocationToEdge(TaskbarLocation taskbarLocation) {
     return ABE_LEFT;
 }
 
+// The location the native taskbar is laid out for, as a screen edge.
+DWORD GetNativeTaskbarEdge(bool secondary) {
+    if (GetNativeVerticalTaskbar() != NativeVerticalTaskbar::available) {
+        return ABE_BOTTOM;
+    }
+
+    return TaskbarLocationToEdge(secondary ? GetTaskbarLocationSecondary()
+                                           : g_settings.taskbarLocation);
+}
+
 constexpr WCHAR kTaskbarSettingsSubKey[] =
     LR"(SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced)";
 // The native taskbar location, stored as a screen edge (ABE_*).
@@ -855,7 +876,10 @@ bool ShouldOverrideTaskbarLocation() {
     // Quick Settings and the notification center, in other processes, read the
     // primary taskbar location from the registry too.
     if (g_target != Target::Explorer) {
-        return GetNativeVerticalTaskbar() == NativeVerticalTaskbar::available;
+        NativeVerticalTaskbar nativeVerticalTaskbar =
+            GetNativeVerticalTaskbar();
+        return nativeVerticalTaskbar == NativeVerticalTaskbar::available ||
+               nativeVerticalTaskbar == NativeVerticalTaskbar::unused;
     }
 
     return g_inTrayUI__GetSaveStateAndInitRects ||
@@ -889,10 +913,7 @@ LONG WINAPI RegGetValueW_Hook(HKEY hkey,
     } else if (!g_unloading && ShouldOverrideTaskbarLocation() &&
                hkey == HKEY_CURRENT_USER &&
                _wcsicmp(lpValue, kTaskbarLocationValueName) == 0) {
-        TaskbarLocation taskbarLocation = g_inCSecondaryTray__LoadSettings
-                                              ? GetTaskbarLocationSecondary()
-                                              : g_settings.taskbarLocation;
-        value = TaskbarLocationToEdge(taskbarLocation);
+        value = GetNativeTaskbarEdge(g_inCSecondaryTray__LoadSettings);
     } else {
         return ret;
     }
@@ -1004,14 +1025,12 @@ bool IsSecondaryTaskbarSettings(void* taskbarSettings) {
 using TaskbarSettings_Location_t = int(WINAPI*)(void* pThis);
 TaskbarSettings_Location_t TaskbarSettings_Location_Original;
 int WINAPI TaskbarSettings_Location_Hook(void* pThis) {
-    if (!g_hasNativeVerticalTaskbar || g_unloading) {
+    if ((!g_hasNativeVerticalTaskbar && !g_hasUnusedNativeVerticalTaskbar) ||
+        g_unloading) {
         return TaskbarSettings_Location_Original(pThis);
     }
 
-    TaskbarLocation taskbarLocation = IsSecondaryTaskbarSettings(pThis)
-                                          ? GetTaskbarLocationSecondary()
-                                          : g_settings.taskbarLocation;
-    return TaskbarLocationToEdge(taskbarLocation);
+    return GetNativeTaskbarEdge(IsSecondaryTaskbarSettings(pThis));
 }
 
 void TaskbarWndProcPreProcess(HWND hWnd,
@@ -1044,8 +1063,10 @@ void TaskbarWndProcPreProcess(HWND hWnd,
         case 0x5CA: {
             // A taskbar setting change, 6 being the location, which the
             // Settings app sends along with storing the location it's set to.
-            if (g_hasNativeVerticalTaskbar && !g_unloading && *wParam == 6) {
-                *lParam = TaskbarLocationToEdge(g_settings.taskbarLocation);
+            if ((g_hasNativeVerticalTaskbar ||
+                 g_hasUnusedNativeVerticalTaskbar) &&
+                !g_unloading && *wParam == 6) {
+                *lParam = GetNativeTaskbarEdge(/*secondary=*/false);
             }
             break;
         }
@@ -6208,6 +6229,7 @@ StartMenuAdjustment GetStartMenuAdjustment(TaskbarLocation taskbarLocation) {
             return StartMenuAdjustment::none;
 
         case NativeVerticalTaskbar::unavailable:
+        case NativeVerticalTaskbar::unused:
             return StartMenuAdjustment::full;
 
         case NativeVerticalTaskbar::available:
@@ -6482,7 +6504,9 @@ namespace CoreWindowUI {
 // Windows positions the windows for the native vertical taskbar. They're also
 // left alone until explorer.exe determines whether it's available.
 bool ShouldAdjustCoreWindows() {
-    return GetNativeVerticalTaskbar() == NativeVerticalTaskbar::unavailable;
+    NativeVerticalTaskbar nativeVerticalTaskbar = GetNativeVerticalTaskbar();
+    return nativeVerticalTaskbar == NativeVerticalTaskbar::unavailable ||
+           nativeVerticalTaskbar == NativeVerticalTaskbar::unused;
 }
 
 bool IsTargetCoreWindow(HWND hWnd, int* extraXAdjustment) {
@@ -6796,6 +6820,28 @@ void ApplySettingsNative(HWND hTaskbarWnd) {
           IsHorizontalTaskbarLocation(*previousTaskbarLocationSecondary)))) {
         RecreateSecondaryTaskbars(hTaskbarWnd);
     }
+}
+
+// Moves the taskbars from the stored location to the bottom, or back when
+// unloading. The move back is done after the hooks are removed, since they lay
+// out a taskbar at the bottom.
+void MoveTaskbarsForUnusedNativeVerticalTaskbar() {
+    DWORD storedEdge = GetStoredTaskbarLocation();
+    if (storedEdge == ABE_BOTTOM) {
+        return;
+    }
+
+    HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd();
+    if (!hTaskbarWnd) {
+        return;
+    }
+
+    DWORD edge = g_unloading ? storedEdge : ABE_BOTTOM;
+    Wh_Log(L"Moving taskbars to edge %u", edge);
+
+    // As in ApplySettingsNative.
+    SendMessage(hTaskbarWnd, 0x5CA, 6, edge);
+    SendMessage(hTaskbarWnd, WM_SETTINGCHANGE, 0, (LPARAM)L"TraySettings");
 }
 
 void ApplySettings(bool settingsChanged = false) {
@@ -7633,9 +7679,10 @@ bool HookTaskbarDllSymbols() {
     if (g_hasNativeVerticalTaskbar && !g_settings.useNativeTaskbar) {
         Wh_Log(L"Not using native vertical taskbar due to settings");
         g_hasNativeVerticalTaskbar = false;
+        g_hasUnusedNativeVerticalTaskbar = true;
     }
 
-    if (g_hasNativeVerticalTaskbar &&
+    if ((g_hasNativeVerticalTaskbar || g_hasUnusedNativeVerticalTaskbar) &&
         (!TrayUI__GetSaveStateAndInitRects_Original ||
          !CSecondaryTray__LoadSettings_Original ||
          !TaskbarSettings_Location_Original)) {
@@ -7644,9 +7691,7 @@ bool HookTaskbarDllSymbols() {
     }
 
     if (g_sessionNativeVerticalTaskbar) {
-        *g_sessionNativeVerticalTaskbar =
-            g_hasNativeVerticalTaskbar ? NativeVerticalTaskbar::available
-                                       : NativeVerticalTaskbar::unavailable;
+        *g_sessionNativeVerticalTaskbar = GetNativeVerticalTaskbar();
     }
 
     return true;
@@ -7770,9 +7815,11 @@ BOOL Wh_ModInit() {
                                        &LoadLibraryExW_Original);
     }
 
-    if (g_hasNativeVerticalTaskbar) {
+    if (g_hasNativeVerticalTaskbar || g_hasUnusedNativeVerticalTaskbar) {
         HookRegGetValueW();
-    } else {
+    }
+
+    if (!g_hasNativeVerticalTaskbar) {
         if (HMODULE user32Module = LoadLibraryEx(
                 L"user32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
             pGetWindowBand =
@@ -7841,6 +7888,10 @@ void Wh_ModAfterInit() {
                     }
                 }
             }
+        }
+
+        if (g_hasUnusedNativeVerticalTaskbar) {
+            MoveTaskbarsForUnusedNativeVerticalTaskbar();
         }
 
         ApplySettings();
@@ -7932,6 +7983,10 @@ void Wh_ModUninit() {
     // The hooks are removed, so no more callbacks can be queued.
     while (g_queuedApplyStyleCount > 0) {
         Sleep(100);
+    }
+
+    if (g_target == Target::Explorer && g_hasUnusedNativeVerticalTaskbar) {
+        MoveTaskbarsForUnusedNativeVerticalTaskbar();
     }
 }
 
