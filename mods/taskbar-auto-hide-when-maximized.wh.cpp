@@ -39,11 +39,16 @@ taskbar.
   - intersected: Auto-hide when a window is maximized or intersects the taskbar
   - maximized: Auto-hide only when a window is maximized
   - never: Never auto-hide
-- foregroundWindowOnly: false
+- foregroundWindowOnly: "0"
   $name: Apply only to foreground window
   $description: >-
-    Enable this option to apply the auto-hide taskbar feature only to the
-    front window on each monitor.
+    Apply the auto-hide taskbar feature only to the foreground window, or to
+    the front window on each monitor. With the foreground window only, moving
+    the focus to another monitor shows the taskbar of the monitor it left.
+  $options:
+  - 0: Off
+  - 1: Only the foreground window
+  - frontWindowOnEachMonitor: The front window on each monitor
 - excludedPrograms: [""]
   $name: Excluded programs
   $description: >-
@@ -91,9 +96,15 @@ enum class Mode {
     never,
 };
 
+enum class ForegroundWindowOnlyMode {
+    off,
+    foregroundWindow,
+    frontWindowOnEachMonitor,
+};
+
 struct {
     Mode mode;
-    bool foregroundWindowOnly;
+    ForegroundWindowOnlyMode foregroundWindowOnly;
     std::unordered_set<std::wstring> excludedPrograms;
     bool primaryMonitorOnly;
     bool oldTaskbarOnWin11;
@@ -757,7 +768,23 @@ bool ShouldKeepTaskbarShown(HWND hTaskbarWnd, HMONITOR monitor) {
     RECT taskbarRect{};
     GetTaskbarRectForMonitor(monitor, &taskbarRect);
 
-    if (g_settings.foregroundWindowOnly) {
+    if (g_settings.foregroundWindowOnly ==
+        ForegroundWindowOnlyMode::foregroundWindow) {
+        // Also check the owners, so that an owned window such as a dialog
+        // doesn't show the taskbar over its maximized owner.
+        for (HWND hWnd = GetForegroundWindow(); hWnd;
+             hWnd = GetWindow(hWnd, GW_OWNER)) {
+            if (CanHideTaskbarForWindow(hWnd, monitor, &monitorInfo,
+                                        &taskbarRect)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    if (g_settings.foregroundWindowOnly ==
+        ForegroundWindowOnlyMode::frontWindowOnEachMonitor) {
         return !CanHideTaskbarForFrontWindow(hTaskbarWnd, monitor, &monitorInfo,
                                              &taskbarRect);
     }
@@ -1287,7 +1314,8 @@ void CALLBACK WinEventProc(HWINEVENTHOOK hWinEventHook,
         HANDLE prop = GetProp(hWnd, kCanHideTaskbarEligibilityProp);
         if (prop == kCanHideTaskbarNotEligible ||
             (prop == kCanHideTaskbarExcluded &&
-             !g_settings.foregroundWindowOnly)) {
+             g_settings.foregroundWindowOnly !=
+                 ForegroundWindowOnlyMode::frontWindowOnEachMonitor)) {
             return;  // position change irrelevant
         }
     } else {
@@ -1340,7 +1368,7 @@ DWORD WINAPI WinEventHookThread(LPVOID lpThreadParameter) {
     }
 
     HWINEVENTHOOK winSystemEventHook1 = nullptr;
-    if (g_settings.foregroundWindowOnly) {
+    if (g_settings.foregroundWindowOnly != ForegroundWindowOnlyMode::off) {
         winSystemEventHook1 =
             SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
                             nullptr, WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT);
@@ -1740,7 +1768,16 @@ void LoadSettings() {
     }
     Wh_FreeStringSetting(mode);
 
-    g_settings.foregroundWindowOnly = Wh_GetIntSetting(L"foregroundWindowOnly");
+    PCWSTR foregroundWindowOnly = Wh_GetStringSetting(L"foregroundWindowOnly");
+    g_settings.foregroundWindowOnly = ForegroundWindowOnlyMode::off;
+    if (wcscmp(foregroundWindowOnly, L"1") == 0) {
+        g_settings.foregroundWindowOnly =
+            ForegroundWindowOnlyMode::foregroundWindow;
+    } else if (wcscmp(foregroundWindowOnly, L"frontWindowOnEachMonitor") == 0) {
+        g_settings.foregroundWindowOnly =
+            ForegroundWindowOnlyMode::frontWindowOnEachMonitor;
+    }
+    Wh_FreeStringSetting(foregroundWindowOnly);
 
     g_settings.excludedPrograms.clear();
 
@@ -1898,7 +1935,8 @@ void Wh_ModUninit() {
 BOOL Wh_ModSettingsChanged(BOOL* bReload) {
     Wh_Log(L">");
 
-    bool prevForegroundWindowOnly = g_settings.foregroundWindowOnly;
+    ForegroundWindowOnlyMode prevForegroundWindowOnly =
+        g_settings.foregroundWindowOnly;
     bool prevOldTaskbarOnWin11 = g_settings.oldTaskbarOnWin11;
 
     LoadSettings();
