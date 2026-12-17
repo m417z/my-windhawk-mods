@@ -13712,6 +13712,80 @@ LSTATUS WINAPI RegQueryValueExW_Hook(HKEY hKey,
     return ERROR_SUCCESS;
 }
 
+#if defined(_M_X64)
+// With XAML diagnostics enabled, Diagnostics::ResourceGraph::
+// CacheMarkupExtensionToTarget adds an entry for each markup extension value,
+// e.g. each {Binding} of a template, to a table which is never pruned and is
+// searched on every addition, so Settings slows down with every page it builds.
+// The table is only read when a debugger edits a binding.
+using CacheMarkupExtensionToTarget_t = void(WINAPI*)(void* pThis,
+                                                     void* ext,
+                                                     USHORT targetProp,
+                                                     void* targetObj);
+CacheMarkupExtensionToTarget_t CacheMarkupExtensionToTarget_Original;
+void WINAPI CacheMarkupExtensionToTarget_Hook(void* pThis,
+                                              void* ext,
+                                              USHORT targetProp,
+                                              void* targetObj) {}
+
+// mov rdx, r9
+// call RemoveMarkupExtensionToTarget
+// mov rdx, r64  ; targetObj
+// lea rcx, [rsp+30h]
+// call xref::get_weakref<CDependencyObject>
+// nop
+// mov [rsp+50h], r16  ; targetProp
+void FindCacheMarkupExtensionToTargetCode(CodeRange range,
+                                          std::vector<const BYTE*>& found) {
+    constexpr BYTE kRemoveCall[] = {0x49, 0x8B, 0xD1, 0xE8};
+    constexpr BYTE kGetWeakRefCall[] = {0x48, 0x8D, 0x4C, 0x24, 0x30, 0xE8};
+    for (const BYTE* p = range.begin; p + 27 <= range.end; p++) {
+        if (memcmp(p, kRemoveCall, sizeof(kRemoveCall)) != 0 || p[8] != 0x48 ||
+            p[9] != 0x8B || (p[10] & 0xF0) != 0xD0 ||
+            memcmp(p + 11, kGetWeakRefCall, sizeof(kGetWeakRefCall)) != 0 ||
+            p[21] != 0x90 || p[22] != 0x66 || p[23] != 0x89 || p[25] != 0x24 ||
+            p[26] != 0x50) {
+            continue;
+        }
+
+        found.push_back(p);
+    }
+}
+
+void HookCacheMarkupExtensionToTarget() {
+    HMODULE module = LoadLibraryEx(L"Windows.UI.Xaml.dll", nullptr,
+                                   LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!module) {
+        Wh_Log(L"Windows.UI.Xaml.dll couldn't be loaded");
+        return;
+    }
+
+    std::vector<const BYTE*> found;
+    for (const auto& range : GetNativeCodeRanges(module)) {
+        FindCacheMarkupExtensionToTargetCode(range, found);
+    }
+
+    if (found.size() != 1) {
+        Wh_Log(L"Found %zu CacheMarkupExtensionToTarget candidates",
+               found.size());
+        return;
+    }
+
+    DWORD64 imageBase;
+    auto* function = RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(found[0]),
+                                            &imageBase, nullptr);
+    if (!function) {
+        Wh_Log(L"No function entry for CacheMarkupExtensionToTarget");
+        return;
+    }
+
+    void* address = reinterpret_cast<void*>(imageBase + function->BeginAddress);
+    Wh_Log(L"Hooking CacheMarkupExtensionToTarget at %p", address);
+    Wh_SetFunctionHook(address, (void*)CacheMarkupExtensionToTarget_Hook,
+                       (void**)&CacheMarkupExtensionToTarget_Original);
+}
+#endif
+
 HWND GetCoreWnd() {
     struct ENUM_WINDOWS_PARAM {
         HWND* hWnd;
@@ -13930,6 +14004,10 @@ BOOL Wh_ModInit() {
     Wh_SetFunctionHook(pKernelBaseRegQueryValueExW,
                        (void*)RegQueryValueExW_Hook,
                        (void**)&RegQueryValueExW_Original);
+
+#if defined(_M_X64)
+    HookCacheMarkupExtensionToTarget();
+#endif
 
     StartStatsTimer();
 
