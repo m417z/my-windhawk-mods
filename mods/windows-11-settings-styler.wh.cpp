@@ -13712,7 +13712,6 @@ LSTATUS WINAPI RegQueryValueExW_Hook(HKEY hKey,
     return ERROR_SUCCESS;
 }
 
-#if defined(_M_X64)
 // With XAML diagnostics enabled, Diagnostics::ResourceGraph::
 // CacheMarkupExtensionToTarget adds an entry for each markup extension value,
 // e.g. each {Binding} of a template, to a table which is never pruned and is
@@ -13728,6 +13727,7 @@ void WINAPI CacheMarkupExtensionToTarget_Hook(void* pThis,
                                               USHORT targetProp,
                                               void* targetObj) {}
 
+#if defined(_M_X64)
 // mov rdx, r9
 // call RemoveMarkupExtensionToTarget
 // mov rdx, r64  ; targetObj
@@ -13751,6 +13751,38 @@ void FindCacheMarkupExtensionToTargetCode(CodeRange range,
         found.push_back(p);
     }
 }
+#elif defined(_M_ARM64)
+// bl RemoveMarkupExtensionToTarget
+// mov x1, xN  ; targetObj
+// add x0, fp, #imm
+// bl xref::get_weakref<CDependencyObject>
+// nop
+// ldp xA, xB, [x0]
+// strh wN, [fp, #imm]  ; targetProp
+//
+// The last two come in either order.
+void FindCacheMarkupExtensionToTargetCode(CodeRange range,
+                                          std::vector<const BYTE*>& found) {
+    auto* begin = reinterpret_cast<const DWORD*>(range.begin);
+    auto* end = reinterpret_cast<const DWORD*>(range.end);
+
+    auto isBl = [](DWORD op) { return (op & 0xFC000000) == 0x94000000; };
+    auto isLdpFromX0 = [](DWORD op) { return (op & 0xFFFF83E0) == 0xA9400000; };
+    auto isStrhToFp = [](DWORD op) { return (op & 0xFFC003E0) == 0x790003A0; };
+
+    for (const DWORD* p = begin; p + 7 <= end; p++) {
+        if (!isBl(p[0]) || (p[1] & 0xFFE0FFFF) != 0xAA0003E1 ||
+            (p[2] & 0xFFC003FF) != 0x910003A0 || !isBl(p[3]) ||
+            p[4] != 0xD503201F ||
+            !((isLdpFromX0(p[5]) && isStrhToFp(p[6])) ||
+              (isStrhToFp(p[5]) && isLdpFromX0(p[6])))) {
+            continue;
+        }
+
+        found.push_back(reinterpret_cast<const BYTE*>(p));
+    }
+}
+#endif
 
 void HookCacheMarkupExtensionToTarget() {
     HMODULE module = LoadLibraryEx(L"Windows.UI.Xaml.dll", nullptr,
@@ -13784,7 +13816,6 @@ void HookCacheMarkupExtensionToTarget() {
     Wh_SetFunctionHook(address, (void*)CacheMarkupExtensionToTarget_Hook,
                        (void**)&CacheMarkupExtensionToTarget_Original);
 }
-#endif
 
 HWND GetCoreWnd() {
     struct ENUM_WINDOWS_PARAM {
@@ -14005,9 +14036,7 @@ BOOL Wh_ModInit() {
                        (void*)RegQueryValueExW_Hook,
                        (void**)&RegQueryValueExW_Original);
 
-#if defined(_M_X64)
     HookCacheMarkupExtensionToTarget();
-#endif
 
     StartStatsTimer();
 
