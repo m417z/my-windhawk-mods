@@ -559,6 +559,31 @@ bool WINAPI IconContainer_IsStorageRecreationRequired_Hook(void* pThis,
                                                               flags);
 }
 
+// Icons load at the size Taskbar.View.dll last pushed. When the mod loads while
+// the taskbar is starting, the first push can carry the stock size, and the
+// push with the custom size that follows doesn't reload icons still loading.
+using TaskbarHost_IconSizeInViewPixels_t = SIZE*(WINAPI*)(void* pThis,
+                                                          SIZE* result);
+TaskbarHost_IconSizeInViewPixels_t TaskbarHost_IconSizeInViewPixels_Original;
+SIZE* WINAPI TaskbarHost_IconSizeInViewPixels_Hook(void* pThis, SIZE* result) {
+    [[maybe_unused]] static bool logged = [] {
+        Wh_Log(L"> [%S] First call, hasDynamicIconScaling=%d",
+               __PRETTY_FUNCTION__, g_hasDynamicIconScaling);
+        return true;
+    }();
+
+    SIZE* size = TaskbarHost_IconSizeInViewPixels_Original(pThis, result);
+
+    if (g_hasDynamicIconScaling && !g_unloading && size->cy > 0) {
+        int iconSize =
+            g_smallIconSize ? g_settings.iconSizeSmall : g_settings.iconSize;
+        size->cx = MulDiv(size->cx, iconSize, size->cy);
+        size->cy = iconSize;
+    }
+
+    return size;
+}
+
 using TrayUI_GetMinSize_t = void(WINAPI*)(void* pThis,
                                           HMONITOR monitor,
                                           SIZE* size);
@@ -3408,6 +3433,12 @@ bool HookTaskbarDllSymbols() {
             {LR"(public: virtual bool __cdecl IconContainer::IsStorageRecreationRequired(class CCoSimpleArray<unsigned int,4294967294,class CSimpleArrayStandardCompareHelper<unsigned int> > const &,enum IconContainerFlags))"},
             &IconContainer_IsStorageRecreationRequired_Original,
             IconContainer_IsStorageRecreationRequired_Hook,
+        },
+        {
+            {LR"(public: struct tagSIZE __cdecl TaskbarHost::IconSizeInViewPixels(void)const )"},
+            &TaskbarHost_IconSizeInViewPixels_Original,
+            TaskbarHost_IconSizeInViewPixels_Hook,
+            true,  // From KB5018496 (October 2022).
         },
         {
             {LR"(public: virtual void __cdecl TrayUI::GetMinSize(struct HMONITOR__ *,struct tagSIZE *))"},
