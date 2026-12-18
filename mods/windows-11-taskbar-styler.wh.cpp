@@ -20423,20 +20423,22 @@ void UpdateClickThroughRegion(ClickThroughTaskbarState& state) {
     }
 
     // Bounds of a frame relative to the island root, in DIPs, where the frame
-    // rests. The region can be applied mid-animation, e.g. Explorer resets it
-    // as the auto-hide slide starts, and no layout pass follows the animation.
-    auto frameRect = [&content](FrameworkElement const& frame)
+    // rests. The XamlRoot content can be the taskbar frame itself, which a
+    // style can move away from the island's origin, e.g. by centering it. The
+    // region can be applied mid-animation, e.g. Explorer resets it as the
+    // auto-hide slide starts, and no layout pass follows the animation.
+    auto frameRect = [](FrameworkElement const& frame)
         -> std::optional<winrt::Windows::Foundation::Rect> {
         if (!frame) {
             return std::nullopt;
         }
-        auto rect = frame.TransformToVisual(content).TransformBounds(
+        auto rect = frame.TransformToVisual(nullptr).TransformBounds(
             {0, 0, static_cast<float>(frame.ActualWidth()),
              static_cast<float>(frame.ActualHeight())});
         if (rect.Width <= 0 || rect.Height <= 0) {
             return std::nullopt;
         }
-        auto animatedOffset = AnimatedOffsetInAncestor(frame, content);
+        auto animatedOffset = AnimatedOffsetInAncestor(frame, nullptr);
         rect.X -= animatedOffset.X;
         rect.Y -= animatedOffset.Y;
         return rect;
