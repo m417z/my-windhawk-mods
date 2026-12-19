@@ -13701,12 +13701,13 @@ struct Styler {
     // Keyed by the object's IUnknown pointer: COM only guarantees a stable
     // pointer for that interface, and the same element is reached both as a
     // FrameworkElement and as a VisualTreeHelper::GetParent result.
-    static inline std::unordered_map<void*, std::weak_ptr<ElementTreeNode>>
-        g_elementTreeNodes;
+    static inline thread_local std::
+        unordered_map<void*, std::weak_ptr<ElementTreeNode>>
+            g_elementTreeNodes;
 
     // Expired pool entries are reaped once the map grows past this, which is
     // then set to twice the surviving size, making the sweep amortized O(1).
-    static inline size_t g_elementTreeNodesReapThreshold = 64;
+    static inline thread_local size_t g_elementTreeNodesReapThreshold = 64;
 
     static void* ElementIdentityKey(DependencyObject const& object) {
         return winrt::get_abi(
@@ -13837,7 +13838,7 @@ struct Styler {
         PropertyOverridesMaybeUnresolved propertyOverrides;
     };
 
-    [[clang::no_destroy]] static inline std::optional<
+    [[clang::no_destroy]] static inline thread_local std::optional<
         std::vector<ElementCustomizationRules>> g_elementsCustomizationRules{
         std::in_place};
 
@@ -13935,7 +13936,7 @@ struct Styler {
         std::wstring waitingFallbackClassName;
     };
 
-    [[clang::no_destroy]] static inline std::optional<
+    [[clang::no_destroy]] static inline thread_local std::optional<
         std::unordered_map<ElementId, ElementCustomizationState>>
         g_elementsCustomizationState{std::in_place};
 
@@ -14161,11 +14162,11 @@ struct Styler {
         std::unordered_set<ElementId> withdrawnCaptureOwners;
     };
 
-    static inline StyleVariableState g_styleVariableState;
+    static inline thread_local StyleVariableState g_styleVariableState;
 
     // Non-zero while PropagateStyleVariableChange is running, so nested calls
     // queue instead of recursing.
-    static inline int g_styleVariablePropagationDepth;
+    static inline thread_local int g_styleVariablePropagationDepth;
 
     struct PendingStyleVariablePropagation {
         StyleVariableState* state;
@@ -14201,7 +14202,7 @@ struct Styler {
 
     // Propagations queued while another one is running, drained by the
     // outermost PropagateStyleVariableChange frame.
-    static inline std::vector<PendingStyleVariablePropagation>
+    static inline thread_local std::vector<PendingStyleVariablePropagation>
         g_pendingStyleVariablePropagations;
 
     static StyleVariableState* GetStyleVariableState() {
@@ -14222,7 +14223,7 @@ struct Styler {
         std::unordered_map<ElementId, WebViewCustomizationState>>
         g_webViewsCustomizationState{std::in_place};
 
-    static inline bool g_elementPropertyModifying;
+    static inline thread_local bool g_elementPropertyModifying;
 
     [[clang::no_destroy]] static inline winrt::Windows::Foundation::
         IAsyncOperation<bool> g_delayedAllAppsRootVisibilitySet;
@@ -14393,28 +14394,29 @@ struct Styler {
         ResourceVariableType type;
     };
 
-    static inline std::vector<ResourceVariableEntry> g_resourceVariables;
+    static inline thread_local std::vector<ResourceVariableEntry>
+        g_resourceVariables;
 
     // Track original resource values for restoration (per-thread since
     // Application::Current().Resources() is per-thread).
-    [[clang::no_destroy]] static inline std::optional<
+    [[clang::no_destroy]] static inline thread_local std::optional<
         std::unordered_map<std::wstring,
                            winrt::Windows::Foundation::IInspectable>>
         g_originalResourceValues{std::in_place};
 
     // Track our merged theme dictionary for cleanup (per-thread).
-    [[clang::no_destroy]] static inline ResourceDictionary
+    [[clang::no_destroy]] static inline thread_local ResourceDictionary
         g_resourceVariablesThemeDict{nullptr};
-    static inline bool g_resourceVariablesThemeDictMerged;
+    static inline thread_local bool g_resourceVariablesThemeDictMerged;
 
     // The application resources that the resource variables were merged into
     // (per-thread).
-    [[clang::no_destroy]] static inline ResourceDictionary
+    [[clang::no_destroy]] static inline thread_local ResourceDictionary
         g_resourceVariablesTargetResources{nullptr};
 
     // For listening to theme color changes (per-thread).
-    [[clang::no_destroy]] static inline winrt::Windows::UI::ViewManagement::
-        UISettings g_uiSettings{nullptr};
+    [[clang::no_destroy]] static inline thread_local winrt::Windows::UI::
+        ViewManagement::UISettings g_uiSettings{nullptr};
     static inline thread_local winrt::event_token g_colorValuesChangedToken;
 
     // `bound` is set when the value is read through a binding or a

@@ -4481,8 +4481,9 @@ struct Styler {
         PropertyOverridesMaybeUnresolved propertyOverrides;
     };
 
-    static inline thread_local std::vector<ElementCustomizationRules>
-        g_elementsCustomizationRules;
+    [[clang::no_destroy]] static inline thread_local std::optional<
+        std::vector<ElementCustomizationRules>> g_elementsCustomizationRules{
+        std::in_place};
 
     // A property's pre-style value, and how it was set when that was through a
     // binding, which writing the value back would replace for good.
@@ -4578,9 +4579,9 @@ struct Styler {
         std::wstring waitingFallbackClassName;
     };
 
-    static inline thread_local std::unordered_map<ElementId,
-                                                  ElementCustomizationState>
-        g_elementsCustomizationState;
+    [[clang::no_destroy]] static inline thread_local std::optional<
+        std::unordered_map<ElementId, ElementCustomizationState>>
+        g_elementsCustomizationState{std::in_place};
 
     // Empties a thread local container and frees its storage, which clear()
     // keeps. A thread local isn't destroyed when the module is unloaded while
@@ -5020,23 +5021,24 @@ struct Styler {
 
     // Track original resource values for restoration (per-thread since
     // Application::Current().Resources() is per-thread).
-    static inline thread_local std::
-        unordered_map<std::wstring, winrt::Windows::Foundation::IInspectable>
-            g_originalResourceValues;
+    [[clang::no_destroy]] static inline thread_local std::optional<
+        std::unordered_map<std::wstring,
+                           winrt::Windows::Foundation::IInspectable>>
+        g_originalResourceValues{std::in_place};
 
     // Track our merged theme dictionary for cleanup (per-thread).
-    static inline thread_local ResourceDictionary g_resourceVariablesThemeDict{
-        nullptr};
+    [[clang::no_destroy]] static inline thread_local ResourceDictionary
+        g_resourceVariablesThemeDict{nullptr};
     static inline thread_local bool g_resourceVariablesThemeDictMerged;
 
     // The application resources that the resource variables were merged into
     // (per-thread).
-    static inline thread_local ResourceDictionary
+    [[clang::no_destroy]] static inline thread_local ResourceDictionary
         g_resourceVariablesTargetResources{nullptr};
 
     // For listening to theme color changes (per-thread).
-    static inline thread_local winrt::Windows::UI::ViewManagement::UISettings
-        g_uiSettings{nullptr};
+    [[clang::no_destroy]] static inline thread_local winrt::Windows::UI::
+        ViewManagement::UISettings g_uiSettings{nullptr};
     static inline thread_local winrt::event_token g_colorValuesChangedToken;
 
     // `bound` is set when the value is read through a binding or a
@@ -8113,8 +8115,8 @@ struct Styler {
         std::unordered_set<DependencyProperty> propertiesAdded;
         std::unordered_set<std::wstring> capturesAdded;
 
-        for (auto it = g_elementsCustomizationRules.rbegin();
-             it != g_elementsCustomizationRules.rend(); ++it) {
+        for (auto it = g_elementsCustomizationRules->rbegin();
+             it != g_elementsCustomizationRules->rend(); ++it) {
             auto& override = *it;
 
             VisualStateGroup visualStateGroup = nullptr;
@@ -8310,8 +8312,8 @@ struct Styler {
         for (const auto& capture : captures) {
             ElementTreeNode const* captureNode = nullptr;
             if (auto elementIt =
-                    g_elementsCustomizationState.find(capture.elementId);
-                elementIt != g_elementsCustomizationState.end()) {
+                    g_elementsCustomizationState->find(capture.elementId);
+                elementIt != g_elementsCustomizationState->end()) {
                 captureNode = EnsureElementTreeNode(elementIt->second);
             }
 
@@ -8345,8 +8347,8 @@ struct Styler {
             StyleVariableCandidate candidate;
             candidate.owner = capture.elementId;
             if (auto elementIt =
-                    g_elementsCustomizationState.find(capture.elementId);
-                elementIt != g_elementsCustomizationState.end()) {
+                    g_elementsCustomizationState->find(capture.elementId);
+                elementIt != g_elementsCustomizationState->end()) {
                 auto& elementCustomizationState = elementIt->second;
                 EnsureElementTreeNode(elementCustomizationState);
                 candidate.node = elementCustomizationState.treeNode;
@@ -9586,8 +9588,8 @@ struct Styler {
         const auto& tmpl = *propertyCustomizationState->dynamicTemplate;
 
         if (!elementCustomizationState) {
-            if (auto it = g_elementsCustomizationState.find(elementId);
-                it != g_elementsCustomizationState.end()) {
+            if (auto it = g_elementsCustomizationState->find(elementId);
+                it != g_elementsCustomizationState->end()) {
                 elementCustomizationState = &it->second;
             }
         }
@@ -9696,8 +9698,8 @@ struct Styler {
         auto consumersCopy = consumersIt->second;
         for (const auto& consumer : consumersCopy) {
             auto stateIt =
-                g_elementsCustomizationState.find(consumer.elementId);
-            if (stateIt == g_elementsCustomizationState.end()) {
+                g_elementsCustomizationState->find(consumer.elementId);
+            if (stateIt == g_elementsCustomizationState->end()) {
                 continue;
             }
             // A reference rather than the iterator: applying a style below can
@@ -10247,9 +10249,9 @@ struct Styler {
                         }
 
                         auto elementStateIt =
-                            g_elementsCustomizationState.find(elementId);
+                            g_elementsCustomizationState->find(elementId);
                         if (elementStateIt ==
-                            g_elementsCustomizationState.end()) {
+                            g_elementsCustomizationState->end()) {
                             return;
                         }
 
@@ -10839,8 +10841,8 @@ struct Styler {
 
         std::vector<std::wstring> changedVarNames;
         for (ElementId owner : owners) {
-            auto it = g_elementsCustomizationState.find(owner);
-            if (it == g_elementsCustomizationState.end()) {
+            auto it = g_elementsCustomizationState->find(owner);
+            if (it == g_elementsCustomizationState->end()) {
                 continue;
             }
 
@@ -11080,8 +11082,8 @@ struct Styler {
         g_waitForMeasureTimerTickRevoker;
 
     static void ApplyCustomizationsAfterWait(ElementId elementId) {
-        auto it = g_elementsCustomizationState.find(elementId);
-        if (it == g_elementsCustomizationState.end() ||
+        auto it = g_elementsCustomizationState->find(elementId);
+        if (it == g_elementsCustomizationState->end() ||
             !it->second.loadingRevoker) {
             return;
         }
@@ -11240,7 +11242,7 @@ struct Styler {
         EnsureElementHeld(element);
 
         auto& elementCustomizationState =
-            g_elementsCustomizationState[elementId];
+            (*g_elementsCustomizationState)[elementId];
 
         for (const auto& [visualStateGroup, stateIter] :
              elementCustomizationState.perVisualStateGroup) {
@@ -11339,7 +11341,7 @@ struct Styler {
             return false;
         }
 
-        if (g_elementsCustomizationState.contains(elementId)) {
+        if (g_elementsCustomizationState->contains(elementId)) {
             return true;
         }
 
@@ -11392,7 +11394,7 @@ struct Styler {
         // its own.
         if (released) {
             for (const auto& [elementId, elementCustomizationState] :
-                 g_elementsCustomizationState) {
+                 *g_elementsCustomizationState) {
                 visualTreeWatcher->TakeDiagnosticsReference(
                     elementCustomizationState.element);
             }
@@ -11496,8 +11498,8 @@ struct Styler {
         g_recycledElements.erase(elementId);
         g_elementMatchedItems.erase(elementId);
 
-        auto it = g_elementsCustomizationState.find(elementId);
-        if (it == g_elementsCustomizationState.end()) {
+        auto it = g_elementsCustomizationState->find(elementId);
+        if (it == g_elementsCustomizationState->end()) {
             return;
         }
 
@@ -11529,7 +11531,7 @@ struct Styler {
 
         // By elementId, not by `it`: a re-entrant apply above may have rehashed
         // the map since the lookup.
-        g_elementsCustomizationState.erase(elementId);
+        g_elementsCustomizationState->erase(elementId);
 
         ReapElementTreeNodesIfNeeded();
 
@@ -12007,7 +12009,7 @@ struct Styler {
             first = false;
         }
 
-        g_elementsCustomizationRules.push_back(
+        g_elementsCustomizationRules->push_back(
             std::move(elementCustomizationRules));
     }
 
@@ -12196,7 +12198,7 @@ struct Styler {
         }
 
         auto [it, inserted] =
-            g_originalResourceValues.try_emplace(entry.key, existingResource);
+            g_originalResourceValues->try_emplace(entry.key, existingResource);
         if (!inserted) {
             Wh_Log(L"Resource variable key '%s' already modified, skipping",
                    entry.key.c_str());
@@ -12384,7 +12386,7 @@ struct Styler {
                     L"Application resources were replaced, merging resource "
                     L"variables again");
                 // The original values belong to the replaced resources.
-                g_originalResourceValues.clear();
+                g_originalResourceValues->clear();
                 MergeResourceVariables();
                 return;
             }
@@ -12542,13 +12544,14 @@ struct Styler {
         g_uiSettings = nullptr;
         ResetThreadLocal(g_resourceVariables);
 
-        if (g_originalResourceValues.empty() && !g_resourceVariablesThemeDict) {
+        if (g_originalResourceValues->empty() &&
+            !g_resourceVariablesThemeDict) {
             return;
         }
 
         // Restore original resource values.
         auto resources = Application::Current().Resources();
-        for (const auto& [key, originalValue] : g_originalResourceValues) {
+        for (const auto& [key, originalValue] : *g_originalResourceValues) {
             try {
                 resources.Insert(winrt::box_value(key), originalValue);
             } catch (...) {
@@ -12556,7 +12559,7 @@ struct Styler {
                 Wh_Log(L"Error %08X", hr);
             }
         }
-        ResetThreadLocal(g_originalResourceValues);
+        g_originalResourceValues.emplace();
 
         // Remove our merged theme dictionary.
         if (g_resourceVariablesThemeDict) {
@@ -12613,8 +12616,8 @@ struct Styler {
         // leaving the global empty makes those lookups miss, which is what
         // teardown wants.
         auto elementsCustomizationState =
-            std::move(g_elementsCustomizationState);
-        g_elementsCustomizationState.clear();
+            std::move(*g_elementsCustomizationState);
+        g_elementsCustomizationState.emplace();
 
         std::vector<RestoredElement> restoredElements;
         restoredElements.reserve(elementsCustomizationState.size());
@@ -12663,7 +12666,7 @@ struct Styler {
         ResetThreadLocal(g_elementIds);
         g_elementIdsReapThreshold = 64;
 
-        ResetThreadLocal(g_elementsCustomizationRules);
+        g_elementsCustomizationRules.emplace();
 
         UninitializeResourceVariables();
 
