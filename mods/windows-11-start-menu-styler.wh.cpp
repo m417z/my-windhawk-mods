@@ -12,7 +12,7 @@
 // @include         SearchApp.exe
 // @include         ShellHost.exe
 // @architecture    x86-64
-// @compilerOptions -lcomctl32 -lole32 -loleaut32 -lruntimeobject -lshlwapi -lversion
+// @compilerOptions -lcomctl32 -lole32 -loleaut32 -lruntimeobject -lshell32 -lshlwapi -lversion
 // ==/WindhawkMod==
 
 // Source code is published under The GNU General Public License v3.0.
@@ -11126,6 +11126,7 @@ using namespace std::string_view_literals;
 #include <commctrl.h>
 #include <d2d1_1.h>
 #include <roapi.h>
+#include <shellapi.h>
 #include <shlwapi.h>
 #include <windows.graphics.effects.h>
 #include <winstring.h>
@@ -24478,6 +24479,23 @@ void ReinitializeStyler(bool revertSeparatePinnedScroll) {
     }
 }
 
+// Checks whether the process was started as
+// "ShellHost.exe LoadComponent <componentId> ...".
+bool IsShellHostComponent(PCWSTR componentId) {
+    int argc;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLine(), &argc);
+    if (!argv) {
+        Wh_Log(L"CommandLineToArgvW failed");
+        return false;
+    }
+
+    bool result = argc >= 3 && _wcsicmp(argv[1], L"LoadComponent") == 0 &&
+                  _wcsicmp(argv[2], componentId) == 0;
+
+    LocalFree(argv);
+    return result;
+}
+
 BOOL Wh_ModInit() {
     Wh_Log(L">");
 
@@ -24499,7 +24517,7 @@ BOOL Wh_ModInit() {
                     g_target = Target::SearchHost;
                 } else if (_wcsicmp(moduleFileName, L"ShellHost.exe") == 0) {
                     // Other ShellHost.exe processes host other components.
-                    if (!StrStrI(GetCommandLine(), L"SystemComposerControl")) {
+                    if (!IsShellHostComponent(L"SystemComposerControl")) {
                         Wh_Log(L"Not the SystemComposer process");
                         return FALSE;
                     }
