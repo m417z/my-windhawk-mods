@@ -11440,9 +11440,6 @@ const Theme g_themeOne_UI_8_5_variant_Taskbar = {{
 
 // clang-format on
 
-std::atomic<bool> g_initialized;
-thread_local bool g_initializedForThread;
-
 HANDLE g_restartExplorerPromptThread;
 std::atomic<HWND> g_restartExplorerPromptWindow;
 
@@ -11527,7 +11524,6 @@ void PromptToRestartExplorer(HRESULT statusCode) {
         reinterpret_cast<LPVOID>(static_cast<ULONG_PTR>(statusCode)), 0,
         nullptr);
 }
-
 // An InstanceHandle is the address of an interface on the element, so it names
 // an element only for as long as that element lives: an element allocated over
 // a destroyed one is reported under the same handle. Everything the mod records
@@ -11535,27 +11531,8 @@ void PromptToRestartExplorer(HRESULT statusCode) {
 // reused, rather than by the handle itself.
 enum class ElementId : uint64_t { None = 0 };
 
-static ElementId GetOrCreateElementId(
-    InstanceHandle handle,
-    winrt::Windows::Foundation::IInspectable const& element);
-static ElementId FindElementId(InstanceHandle handle);
-static void ForgetElementId(InstanceHandle handle);
-
-static void ApplyCustomizations(
-    ElementId elementId,
-    winrt::Windows::UI::Xaml::FrameworkElement element,
-    PCWSTR fallbackClassName,
-    bool waitForMeasure = true);
-static void CleanupCustomizations(ElementId elementId);
-static void QueueDiagnosticsRelease(InstanceHandle handle);
-static void RealizeProgressBarVisualStateGroups(
-    winrt::Windows::UI::Xaml::FrameworkElement element);
-
-static void HandleClickThroughIslandRoot(
-    winrt::Windows::Foundation::IInspectable const& inspectable);
-static void TrackIslandRootWindow(
-    InstanceHandle handle,
-    winrt::Windows::Foundation::IInspectable const& inspectable);
+template <typename WinUI>
+struct Styler;
 
 HMODULE GetCurrentModuleHandle() {
     HMODULE module;
@@ -11594,11 +11571,15 @@ namespace winrt {
         namespace Foundation {}
         namespace UI::Xaml {}
     }
+    namespace Microsoft {
+        namespace UI::Xaml {}
+    }
 }
 
 // alias some long namespaces for convenience
 namespace wf = winrt::Windows::Foundation;
 namespace wux = winrt::Windows::UI::Xaml;
+namespace mux = winrt::Microsoft::UI::Xaml;
 
 // A weak reference for the object, or an empty one when the object is null or
 // doesn't support weak references: cppwinrt's make_weak dereferences a null
@@ -11619,14 +11600,9 @@ winrt::weak_ref<wf::IInspectable> TryMakeWeak(wf::IInspectable const& object)
 
 #pragma region visualtreewatcher_hpp
 
-#include <winrt/Windows.UI.Xaml.h>
-
 // XamlDiagnostics implements this interface too, and xamlom.h does not declare
 // it. UnregisterInstance closes the runtime object cached for a handle, the
 // only reference the diagnostics keep to an element once it was reported.
-static constexpr GUID IID_IXamlDiagnosticsTestHooks =
-    {0x735941a2, 0x3ee3, 0x495a, {0x8d, 0xa9, 0x97, 0x26, 0x27, 0x00, 0x30, 0x75}};
-
 struct IXamlDiagnosticsTestHooks : IUnknown
 {
     virtual HRESULT STDMETHODCALLTYPE UnregisterInstance(InstanceHandle handle) = 0;
@@ -11646,7 +11622,8 @@ InstanceHandle HandleFromInspectable(wf::IInspectable const& instance)
     return reinterpret_cast<InstanceHandle>(inspectable.get());
 }
 
-class VisualTreeWatcher : public winrt::implements<VisualTreeWatcher, IVisualTreeServiceCallback2, winrt::non_agile>
+template <typename WinUI>
+class VisualTreeWatcher : public winrt::implements<VisualTreeWatcher<WinUI>, IVisualTreeServiceCallback2, winrt::non_agile>
 {
 public:
     VisualTreeWatcher(winrt::com_ptr<IUnknown> site);
@@ -11691,12 +11668,13 @@ private:
 
 #pragma region visualtreewatcher_cpp
 
-VisualTreeWatcher::VisualTreeWatcher(winrt::com_ptr<IUnknown> site) :
+template <typename WinUI>
+VisualTreeWatcher<WinUI>::VisualTreeWatcher(winrt::com_ptr<IUnknown> site) :
     m_XamlDiagnostics(site.as<IXamlDiagnostics>())
 {
     Wh_Log(L"Constructing VisualTreeWatcher");
 
-    HRESULT hr = m_XamlDiagnostics->QueryInterface(IID_IXamlDiagnosticsTestHooks, m_XamlDiagnosticsTestHooks.put_void());
+    HRESULT hr = m_XamlDiagnostics->QueryInterface(WinUI::IID_IXamlDiagnosticsTestHooks, m_XamlDiagnosticsTestHooks.put_void());
     if (FAILED(hr)) {
         Wh_Log(L"IXamlDiagnosticsTestHooks is unavailable, elements will be leaked: %08X", hr);
     }
@@ -11710,7 +11688,7 @@ VisualTreeWatcher::VisualTreeWatcher(winrt::com_ptr<IUnknown> site) :
         nullptr, 0,
         [](LPVOID lpParam) -> DWORD {
             auto watcher = reinterpret_cast<VisualTreeWatcher*>(lpParam);
-            auto service = watcher->m_XamlDiagnostics.as<IVisualTreeService3>();
+            auto service = watcher->m_XamlDiagnostics.template as<IVisualTreeService3>();
             g_reportCompositionDiagAsDisabled = true;
             HRESULT hr = service->AdviseVisualTreeChange(watcher);
             g_reportCompositionDiagAsDisabled = false;
@@ -11723,26 +11701,29 @@ VisualTreeWatcher::VisualTreeWatcher(winrt::com_ptr<IUnknown> site) :
         },
         this, 0, nullptr);
     if (thread) {
-        AddRef();
+        this->AddRef();
         CloseHandle(thread);
     }
 }
 
-VisualTreeWatcher::~VisualTreeWatcher()
+template <typename WinUI>
+VisualTreeWatcher<WinUI>::~VisualTreeWatcher()
 {
     Wh_Log(L"Destructing VisualTreeWatcher");
 }
 
-void VisualTreeWatcher::UnadviseVisualTreeChange()
+template <typename WinUI>
+void VisualTreeWatcher<WinUI>::UnadviseVisualTreeChange()
 {
     Wh_Log(L"UnadviseVisualTreeChange VisualTreeWatcher");
-    HRESULT hr = m_XamlDiagnostics.as<IVisualTreeService3>()->UnadviseVisualTreeChange(this);
+    HRESULT hr = m_XamlDiagnostics.template as<IVisualTreeService3>()->UnadviseVisualTreeChange(this);
     if (FAILED(hr)) {
         Wh_Log(L"UnadviseVisualTreeChange failed with error %08X", hr);
     }
 }
 
-void VisualTreeWatcher::ReleaseDiagnosticsReference(InstanceHandle handle)
+template <typename WinUI>
+void VisualTreeWatcher<WinUI>::ReleaseDiagnosticsReference(InstanceHandle handle)
 {
     if (!m_XamlDiagnosticsTestHooks) {
         return;
@@ -11756,7 +11737,8 @@ void VisualTreeWatcher::ReleaseDiagnosticsReference(InstanceHandle handle)
 
 // GetHandleFromIInspectable creates the runtime object of an element which has
 // none cached, and that object holds the element until its removal is reported.
-bool VisualTreeWatcher::TakeDiagnosticsReference(wf::IInspectable const& element)
+template <typename WinUI>
+bool VisualTreeWatcher<WinUI>::TakeDiagnosticsReference(wf::IInspectable const& element)
 {
     InstanceHandle handle;
     HRESULT hr = m_XamlDiagnostics->GetHandleFromIInspectable(reinterpret_cast<::IInspectable*>(winrt::get_abi(element)), &handle);
@@ -11768,13 +11750,15 @@ bool VisualTreeWatcher::TakeDiagnosticsReference(wf::IInspectable const& element
     return true;
 }
 
-std::vector<DWORD> VisualTreeWatcher::GetCallbackThreadIds()
+template <typename WinUI>
+std::vector<DWORD> VisualTreeWatcher<WinUI>::GetCallbackThreadIds()
 {
     winrt::slim_lock_guard lock(m_callbackThreadIdsLock);
     return m_callbackThreadIds;
 }
 
-void VisualTreeWatcher::RecordCallbackThread()
+template <typename WinUI>
+void VisualTreeWatcher<WinUI>::RecordCallbackThread()
 {
     DWORD threadId = GetCurrentThreadId();
 
@@ -11784,7 +11768,8 @@ void VisualTreeWatcher::RecordCallbackThread()
     }
 }
 
-HRESULT VisualTreeWatcher::OnVisualTreeChange(ParentChildRelation relation, VisualElement element, VisualMutationType mutationType) try
+template <typename WinUI>
+HRESULT VisualTreeWatcher<WinUI>::OnVisualTreeChange(ParentChildRelation relation, VisualElement element, VisualMutationType mutationType) try
 {
     RecordCallbackThread();
 
@@ -11807,7 +11792,7 @@ HRESULT VisualTreeWatcher::OnVisualTreeChange(ParentChildRelation relation, Visu
 
     Wh_Log(L"Element type: %s", element.Type);
 
-    if (!g_initializedForThread)
+    if (!Styler<WinUI>::g_initializedForThread)
     {
         Wh_Log(L"Not initialized for thread %u", GetCurrentThreadId());
         return S_OK;
@@ -11821,31 +11806,31 @@ HRESULT VisualTreeWatcher::OnVisualTreeChange(ParentChildRelation relation, Visu
         if (mutationType == Add)
         {
             const auto inspectable = FromHandle(element.Handle);
-            auto elementId = GetOrCreateElementId(element.Handle, inspectable);
-            auto frameworkElement = inspectable.try_as<wux::FrameworkElement>();
+            auto elementId = Styler<WinUI>::GetOrCreateElementId(element.Handle, inspectable);
+            auto frameworkElement = inspectable.template try_as<typename WinUI::FrameworkElement>();
             if (frameworkElement)
             {
                 Wh_Log(L"FrameworkElement name: %s", frameworkElement.Name().c_str());
-                RealizeProgressBarVisualStateGroups(frameworkElement);
+                Styler<WinUI>::RealizeProgressBarVisualStateGroups(frameworkElement);
                 if (elementId == ElementId::None)
                 {
                     Wh_Log(L"Skipping element which can't be given an id");
                 }
                 else
                 {
-                    ApplyCustomizations(elementId, frameworkElement, element.Type);
+                    Styler<WinUI>::ApplyCustomizations(elementId, frameworkElement, element.Type);
                 }
             }
             else
             {
                 Wh_Log(L"Skipping non-FrameworkElement");
-                HandleClickThroughIslandRoot(inspectable);
-                TrackIslandRootWindow(element.Handle, inspectable);
+                Styler<WinUI>::HandleClickThroughIslandRoot(inspectable);
+                Styler<WinUI>::TrackIslandRootWindow(element.Handle, inspectable);
             }
         }
         else if (mutationType == Remove)
         {
-            CleanupCustomizations(FindElementId(element.Handle));
+            Styler<WinUI>::CleanupCustomizations(Styler<WinUI>::FindElementId(element.Handle));
         }
     }
     catch (...)
@@ -11855,15 +11840,15 @@ HRESULT VisualTreeWatcher::OnVisualTreeChange(ParentChildRelation relation, Visu
 
     if (mutationType == Add)
     {
-        QueueDiagnosticsRelease(element.Handle);
-        QueueDiagnosticsRelease(relation.Parent);
+        Styler<WinUI>::QueueDiagnosticsRelease(element.Handle);
+        Styler<WinUI>::QueueDiagnosticsRelease(relation.Parent);
     }
     else if (mutationType == Remove)
     {
         // Queued rather than released outright: this report arrives from inside
         // the Leave walk which is still visiting the subtree being removed.
-        QueueDiagnosticsRelease(element.Handle);
-        ForgetElementId(element.Handle);
+        Styler<WinUI>::QueueDiagnosticsRelease(element.Handle);
+        Styler<WinUI>::ForgetElementId(element.Handle);
     }
 
     return S_OK;
@@ -11879,7 +11864,8 @@ catch (...)
     return S_OK;
 }
 
-HRESULT VisualTreeWatcher::OnElementStateChanged(InstanceHandle, VisualElementState, LPCWSTR) noexcept
+template <typename WinUI>
+HRESULT VisualTreeWatcher<WinUI>::OnElementStateChanged(InstanceHandle, VisualElementState, LPCWSTR) noexcept
 {
     return S_OK;
 }
@@ -11892,13 +11878,13 @@ HRESULT VisualTreeWatcher::OnElementStateChanged(InstanceHandle, VisualElementSt
 
 // Read by the UI threads while the thread which injects or uninitializes the TAP
 // replaces it.
-[[clang::no_destroy]] winrt::com_ptr<VisualTreeWatcher> g_visualTreeWatcher;
+template <typename WinUI>
+[[clang::no_destroy]] winrt::com_ptr<VisualTreeWatcher<WinUI>> g_visualTreeWatcher;
+template <typename WinUI>
 SRWLOCK g_visualTreeWatcherLock = SRWLOCK_INIT;
 
-// {C85D8CC7-5463-40E8-A432-F5916B6427E5}
-static constexpr CLSID CLSID_WindhawkTAP = { 0xc85d8cc7, 0x5463, 0x40e8, { 0xa4, 0x32, 0xf5, 0x91, 0x6b, 0x64, 0x27, 0xe5 } };
-
-class WindhawkTAP : public winrt::implements<WindhawkTAP, IObjectWithSite, winrt::non_agile>
+template <typename WinUI>
+class WindhawkTAP : public winrt::implements<WindhawkTAP<WinUI>, IObjectWithSite, winrt::non_agile>
 {
 public:
     HRESULT STDMETHODCALLTYPE SetSite(IUnknown *pUnkSite) override;
@@ -11912,28 +11898,31 @@ private:
 
 #pragma region tap_cpp
 
-winrt::com_ptr<VisualTreeWatcher> GetVisualTreeWatcher()
+template <typename WinUI>
+winrt::com_ptr<VisualTreeWatcher<WinUI>> GetVisualTreeWatcher()
 {
-    AcquireSRWLockShared(&g_visualTreeWatcherLock);
-    auto watcher = g_visualTreeWatcher;
-    ReleaseSRWLockShared(&g_visualTreeWatcherLock);
+    AcquireSRWLockShared(&g_visualTreeWatcherLock<WinUI>);
+    auto watcher = g_visualTreeWatcher<WinUI>;
+    ReleaseSRWLockShared(&g_visualTreeWatcherLock<WinUI>);
     return watcher;
 }
 
 // Hands the previous watcher back to be unadvised and released outside the
 // lock: both can wait on the UI threads, which take it.
-winrt::com_ptr<VisualTreeWatcher> ExchangeVisualTreeWatcher(winrt::com_ptr<VisualTreeWatcher> watcher)
+template <typename WinUI>
+winrt::com_ptr<VisualTreeWatcher<WinUI>> ExchangeVisualTreeWatcher(winrt::com_ptr<VisualTreeWatcher<WinUI>> watcher)
 {
-    AcquireSRWLockExclusive(&g_visualTreeWatcherLock);
-    std::swap(g_visualTreeWatcher, watcher);
-    ReleaseSRWLockExclusive(&g_visualTreeWatcherLock);
+    AcquireSRWLockExclusive(&g_visualTreeWatcherLock<WinUI>);
+    std::swap(g_visualTreeWatcher<WinUI>, watcher);
+    ReleaseSRWLockExclusive(&g_visualTreeWatcherLock<WinUI>);
     return watcher;
 }
 
-HRESULT WindhawkTAP::SetSite(IUnknown *pUnkSite) try
+template <typename WinUI>
+HRESULT WindhawkTAP<WinUI>::SetSite(IUnknown *pUnkSite) try
 {
     // Only ever 1 VTW at once.
-    if (auto previous = ExchangeVisualTreeWatcher(nullptr))
+    if (auto previous = ExchangeVisualTreeWatcher<WinUI>(nullptr))
     {
         previous->UnadviseVisualTreeChange();
     }
@@ -11945,7 +11934,7 @@ HRESULT WindhawkTAP::SetSite(IUnknown *pUnkSite) try
         // Decrease refcount increased by InitializeXamlDiagnosticsEx.
         FreeLibrary(GetCurrentModuleHandle());
 
-        ExchangeVisualTreeWatcher(winrt::make_self<VisualTreeWatcher>(site));
+        ExchangeVisualTreeWatcher<WinUI>(winrt::make_self<VisualTreeWatcher<WinUI>>(site));
     }
 
     return S_OK;
@@ -11957,7 +11946,8 @@ catch (...)
     return hr;
 }
 
-HRESULT WindhawkTAP::GetSite(REFIID riid, void **ppvSite) noexcept
+template <typename WinUI>
+HRESULT WindhawkTAP<WinUI>::GetSite(REFIID riid, void **ppvSite) noexcept
 {
     return site.as(riid, ppvSite);
 }
@@ -11998,56 +11988,13 @@ struct SimpleFactory : winrt::implements<SimpleFactory<T>, IClassFactory, winrt:
 
 #pragma endregion  // simplefactory_hpp
 
-#pragma region module_cpp
-
-#include <combaseapi.h>
-
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdll-attribute-on-redeclaration"
-
-__declspec(dllexport)
-_Use_decl_annotations_ STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv) try
-{
-    if (rclsid == CLSID_WindhawkTAP)
-    {
-        *ppv = nullptr;
-        return winrt::make<SimpleFactory<WindhawkTAP>>().as(riid, ppv);
-    }
-    else
-    {
-        return CLASS_E_CLASSNOTAVAILABLE;
-    }
-}
-catch (...)
-{
-    HRESULT hr = winrt::to_hresult();
-    Wh_Log(L"Error %08X", hr);
-    return hr;
-}
-
-__declspec(dllexport)
-_Use_decl_annotations_ STDAPI DllCanUnloadNow()
-{
-    if (winrt::get_module_lock())
-    {
-        return S_FALSE;
-    }
-    else
-    {
-        return S_OK;
-    }
-}
-
-#pragma clang diagnostic pop
-
-#pragma endregion  // module_cpp
-
 #pragma region api_cpp
 
 bool g_inInjectWindhawkTAP = false;
 
 using PFN_INITIALIZE_XAML_DIAGNOSTICS_EX = decltype(&InitializeXamlDiagnosticsEx);
 
+template <typename WinUI>
 HRESULT InjectWindhawkTAP() noexcept
 {
     HMODULE module = GetCurrentModuleHandle();
@@ -12064,13 +12011,13 @@ HRESULT InjectWindhawkTAP() noexcept
         return HRESULT_FROM_WIN32(GetLastError());
     }
 
-    const HMODULE wux(LoadLibraryEx(L"Windows.UI.Xaml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32));
-    if (!wux) [[unlikely]]
+    const HMODULE xamlModule(WinUI::GetXamlDiagnosticsModule());
+    if (!xamlModule) [[unlikely]]
     {
         return HRESULT_FROM_WIN32(GetLastError());
     }
 
-    const auto ixde = reinterpret_cast<PFN_INITIALIZE_XAML_DIAGNOSTICS_EX>(GetProcAddress(wux, "InitializeXamlDiagnosticsEx"));
+    const auto ixde = reinterpret_cast<PFN_INITIALIZE_XAML_DIAGNOSTICS_EX>(GetProcAddress(xamlModule, "InitializeXamlDiagnosticsEx"));
     if (!ixde) [[unlikely]]
     {
         return HRESULT_FROM_WIN32(GetLastError());
@@ -12085,9 +12032,9 @@ HRESULT InjectWindhawkTAP() noexcept
     for (int i = 0; i < 10000; i++)
     {
         WCHAR connectionName[256];
-        wsprintf(connectionName, L"VisualDiagConnection%d", i + 1);
+        wsprintf(connectionName, L"%s%d", WinUI::kVisualDiagConnectionPrefix, i + 1);
 
-        hr = ixde(connectionName, GetCurrentProcessId(), L"", location, CLSID_WindhawkTAP, nullptr);
+        hr = ixde(connectionName, GetCurrentProcessId(), L"", location, WinUI::CLSID_WindhawkTAP, nullptr);
         if (hr != HRESULT_FROM_WIN32(ERROR_NOT_FOUND))
         {
             break;
@@ -12165,12 +12112,7 @@ using namespace std::string_view_literals;
 #define WH_WINRT_WINUI2
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
 
-using namespace winrt::Windows::UI::Xaml;
-
-namespace muxc = winrt::Microsoft::UI::Xaml::Controls;
 namespace wge = winrt::Windows::Graphics::Effects;
-namespace wuc = winrt::Windows::UI::Composition;
-namespace wuxh = wux::Hosting;
 namespace awge = ABI::Windows::Graphics::Effects;
 
 enum class XamlDiagnosticsHandling {
@@ -12194,1210 +12136,6 @@ struct deleter_from_fn {
 };
 using string_setting_unique_ptr =
     std::unique_ptr<const WCHAR[], deleter_from_fn<Wh_FreeStringSetting>>;
-
-    using PropertyKeyValue =
-        std::pair<DependencyProperty, winrt::Windows::Foundation::IInspectable>;
-
-    using PropertyValuesUnresolved =
-        std::vector<std::pair<std::wstring, std::wstring>>;
-    using PropertyValues = std::vector<PropertyKeyValue>;
-    // Nullopt once resolving has failed, which no element matches.
-    using PropertyValuesMaybeUnresolved =
-        std::variant<PropertyValuesUnresolved, std::optional<PropertyValues>>;
-
-    struct ElementMatcher {
-        enum class Kind {
-            Element,   // Normal element matcher.
-            Wildcard,  // '*': matches zero or more intermediate ancestors.
-            Root,      // ':root': asserts the next element has no parent.
-        };
-        Kind kind = Kind::Element;
-        std::wstring type;
-        std::wstring name;
-        std::optional<std::wstring> visualStateGroupName;
-        int oneBasedIndex = 0;
-        PropertyValuesMaybeUnresolved propertyValues;
-    };
-
-    // A `Property[@VisualState][:]=value` rule that sets a control property.
-    // `value` may contain `{{...}}` placeholders, in which case `isDynamic()`
-    // returns true and the rule is re-resolved on every apply.
-    struct ValueRule {
-        std::wstring propertyName;
-        std::wstring visualState;
-        std::wstring value;
-        bool isXamlValue = false;
-
-        bool isDynamic() const {
-            return value.find(L"{{") != std::wstring::npos;
-        }
-    };
-
-    // A `Property=>VarName` rule that observes a control property and writes
-    // its current value into the named mod-global style variable.
-    struct CaptureRule {
-        std::wstring propertyName;
-        std::wstring varName;
-    };
-
-    // Parsed-but-not-yet-resolved rules for one target. Captures and
-    // value-rules are intentionally split: they live in different fields of
-    // `ResolvedRules` post-resolution, and the parser already validates that
-    // captures cannot carry `:=` or `@VisualState`.
-    struct UnresolvedRules {
-        std::vector<ValueRule> valueRules;
-        std::vector<CaptureRule> captureRules;
-    };
-
-    struct XamlBlurBrushParams {
-        float blurAmount;
-        winrt::Windows::UI::Color tint;
-        std::optional<uint8_t> tintOpacity;
-        std::wstring tintThemeResourceKey;  // Empty if not from ThemeResource
-        std::optional<float> tintLuminosityOpacity;
-        std::optional<float> tintSaturation;
-        std::optional<float> noiseOpacity;
-        std::optional<float> noiseDensity;
-        std::optional<winrt::Windows::UI::Color> fallbackColor;
-        // Empty if not from ThemeResource
-        std::wstring fallbackThemeResourceKey;
-    };
-
-    // Holds the raw rule body for a style whose value depends on `{{...}}`
-    // substitutions. Re-resolved on every apply and on every variable change.
-    // `propertyName` is kept alongside the value because Windows.UI.Xaml's
-    // DependencyProperty does not expose its name, and the re-resolution path
-    // needs to feed the name back to the XAML parser.
-    struct DynamicStyleTemplate {
-        std::wstring propertyName;
-        std::wstring rawValue;
-        bool isXamlValue = false;
-    };
-
-    // Tagged value for one (property, visualState) cell of PropertyOverrides.
-    // Possible states:
-    // - IInspectable        : fully resolved WinRT value (literal or static
-    // XAML).
-    //                         Apply directly via SetValue.
-    // - XamlBlurBrushParams : parsed `<WindhawkBlur .../>` parameters. The
-    // brush
-    //                         instance is constructed at apply time (needs the
-    //                         live UIElement).
-    // - DynamicStyleTemplate: rule body contains `{{...}}` substitutions.
-    //                         Re-resolved on every apply and on every variable
-    //                         change. This arm appears only inside
-    //                         PropertyOverrides cells; it is never stored in
-    //                         ElementPropertyCustomizationState::customValue
-    //                         (see notes there).
-    using PropertyOverrideValue =
-        std::variant<winrt::Windows::Foundation::IInspectable,
-                     XamlBlurBrushParams,
-                     DynamicStyleTemplate>;
-
-    // Property -> visual state -> value.
-    using PropertyOverrides = std::unordered_map<
-        DependencyProperty,
-        std::unordered_map<std::wstring, PropertyOverrideValue>>;
-
-    // Resolved counterpart to CaptureRule: the property name string has been
-    // turned into an actual DependencyProperty by the XAML parser, so the apply
-    // path can call RegisterPropertyChangedCallback / GetValue directly without
-    // re-resolving on every use.
-    struct CaptureSpec {
-        DependencyProperty property{nullptr};
-        std::wstring varName;
-    };
-
-    // Property -> visual state -> setter XAML.
-    using PropertyOverrideSetters =
-        std::unordered_map<DependencyProperty,
-                           std::unordered_map<std::wstring, std::wstring>>;
-
-    struct ResolvedRules {
-        PropertyOverrides propertyOverrides;
-        // Setters of the values in propertyOverrides that are objects, other
-        // than ones from resources. Each element gets its own instance parsed
-        // from them: an element or a geometry can't be shared, and a template
-        // animating a shared object, e.g. a brush's color, would change it for
-        // every element.
-        PropertyOverrideSetters elementInstanceSetters;
-        std::vector<CaptureSpec> captures;
-        // Whether this target consumes style variables. Lets
-        // ApplyCustomizations skip the visual-tree bookkeeping that only
-        // variable users need.
-        bool hasDynamicValues = false;
-    };
-
-    using PropertyOverridesMaybeUnresolved =
-        std::variant<UnresolvedRules, ResolvedRules>;
-
-    // A `{{Var}}` reference resolved for one consuming property. The owner lets
-    // a value change on some other capture of the same name be skipped.
-    struct StyleVariableDependency {
-        std::wstring name;
-        ElementId owner =
-            ElementId::None;  // None when the variable was undefined
-    };
-
-    // Interned node of an element's visual-tree spine. Nodes are shared by
-    // every tracked element under the same ancestor, so the pool holds one node
-    // per distinct ancestor rather than a full path per element. Once a node
-    // exists its `parent` and `depth` are final; an element that is later
-    // reparented keeps the spine it was first seen with, and only the nodes of
-    // a spine interned before its root object was attached (see
-    // GetOrCreateElementTreeNode) are ever replaced.
-    struct ElementTreeNode {
-        // A node can outlive the object it describes -- descendant nodes and
-        // not-yet-cleaned-up ElementCustomizationState entries keep it alive --
-        // so this is what proves a pool hit isn't a recycled address.
-        winrt::weak_ref<DependencyObject> ref;
-        std::shared_ptr<ElementTreeNode> parent;
-        uint32_t depth = 0;
-        // The depth-0 node this spine hangs from, `this` for a root itself. The
-        // parent chain keeps it alive, so a raw pointer is enough.
-        ElementTreeNode* root = nullptr;
-    };
-
-    // Keyed by the object's IUnknown pointer: COM only guarantees a stable
-    // pointer for that interface, and the same element is reached both as a
-    // FrameworkElement and as a VisualTreeHelper::GetParent result.
-    static inline thread_local std::
-        unordered_map<void*, std::weak_ptr<ElementTreeNode>>
-            g_elementTreeNodes;
-
-    // Expired pool entries are reaped once the map grows past this, which is
-    // then set to twice the surviving size, making the sweep amortized O(1).
-    static inline thread_local size_t g_elementTreeNodesReapThreshold = 64;
-
-    static void* ElementIdentityKey(DependencyObject const& object) {
-        return winrt::get_abi(
-            object.as<winrt::Windows::Foundation::IUnknown>());
-    }
-
-    // A depth-0 node is a placeholder root until proven otherwise: if its
-    // object has since gained a parent, the spine was interned before that
-    // object was attached and stops short of the real root. Asked of any node
-    // on the spine, not just of the root itself, so that a descendant interned
-    // through a placeholder root is repaired too.
-    static bool IsStaleSpine(ElementTreeNode const& node) {
-        auto object = node.root->ref.get();
-        return object && Media::VisualTreeHelper::GetParent(object);
-    }
-
-    // Fetch (or build) the spine node for `object`. Uses
-    // VisualTreeHelper::GetParent rather than Parent(), same reason as in
-    // FindElementPropertyOverrides. Returns nullptr if a node can't be built,
-    // leaving callers with no proximity information rather than a wrong answer.
-    static std::shared_ptr<ElementTreeNode> GetOrCreateElementTreeNode(
-        DependencyObject object) {
-        if (!object) {
-            return nullptr;
-        }
-
-        std::shared_ptr<ElementTreeNode> node;
-
-        // Ancestors still lacking a node, innermost first. The walk stops at
-        // the first ancestor that is already interned, so a new sibling of an
-        // already-seen element costs one GetParent call.
-        std::vector<DependencyObject> missing;
-
-        try {
-            for (auto iter = object; iter;
-                 iter = Media::VisualTreeHelper::GetParent(iter)) {
-                auto key = ElementIdentityKey(iter);
-
-                if (auto it = g_elementTreeNodes.find(key);
-                    it != g_elementTreeNodes.end()) {
-                    auto existing = it->second.lock();
-                    // A weak_ref never resolves to an object other than its
-                    // own, so a live ref proves this address hasn't been
-                    // recycled since.
-                    if (!existing || !existing->ref.get()) {
-                        Wh_Log(
-                            L"Replacing stale tree node for a reused address");
-                        g_elementTreeNodes.erase(it);
-                    } else if (!IsStaleSpine(*existing)) {
-                        node = std::move(existing);
-                        break;
-                    } else {
-                        // Drop the node and keep walking: the ancestors above
-                        // it are stale for the same reason, up to the
-                        // placeholder root, above which the real spine gets
-                        // built. A stale shared_ptr already cached elsewhere
-                        // (see EnsureElementTreeNode) is refreshed the same way
-                        // on its own next use, so no element is stuck
-                        // unrankable.
-                        Wh_Log(
-                            L"Rebuilding tree node interned before attachment");
-                        g_elementTreeNodes.erase(it);
-                    }
-                }
-
-                missing.push_back(iter);
-            }
-
-            for (auto it = missing.rbegin(); it != missing.rend(); ++it) {
-                auto fresh = std::make_shared<ElementTreeNode>();
-                fresh->ref = *it;
-                fresh->depth = node ? node->depth + 1 : 0;
-                fresh->root = node ? node->root : fresh.get();
-                fresh->parent = std::move(node);
-                g_elementTreeNodes[ElementIdentityKey(*it)] = fresh;
-                node = std::move(fresh);
-            }
-        } catch (winrt::hresult_error const& ex) {
-            Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
-            return nullptr;
-        }
-
-        return node;
-    }
-
-    static void ReapElementTreeNodesIfNeeded() {
-        if (g_elementTreeNodes.size() < g_elementTreeNodesReapThreshold) {
-            return;
-        }
-
-        std::erase_if(g_elementTreeNodes,
-                      [](const auto& item) { return item.second.expired(); });
-        g_elementTreeNodesReapThreshold =
-            std::max<size_t>(64, g_elementTreeNodes.size() * 2);
-    }
-
-    // Depth of the lowest common ancestor of two spine nodes, or -1 when they
-    // have none (separate visual trees, or a node that couldn't be built). A
-    // node counts as its own ancestor, so an element on the other's parent
-    // chain scores its own depth -- the deepest score that element can reach.
-    static int ElementTreeLcaDepth(ElementTreeNode const* a,
-                                   ElementTreeNode const* b) {
-        if (!a || !b) {
-            return -1;
-        }
-
-        while (a->depth > b->depth) {
-            a = a->parent.get();
-        }
-        while (b->depth > a->depth) {
-            b = b->parent.get();
-        }
-
-        while (a != b) {
-            a = a->parent.get();
-            b = b->parent.get();
-            if (!a || !b) {
-                return -1;
-            }
-        }
-
-        return static_cast<int>(a->depth);
-    }
-
-    struct ElementCustomizationRules {
-        ElementMatcher elementMatcher;
-        std::vector<ElementMatcher> parentElementMatchers;
-        PropertyOverridesMaybeUnresolved propertyOverrides;
-    };
-
-    static inline thread_local std::vector<ElementCustomizationRules>
-        g_elementsCustomizationRules;
-
-    // A property's pre-style value, and how it was set when that was through a
-    // binding, which writing the value back would replace for good.
-    struct OriginalValue {
-        winrt::Windows::Foundation::IInspectable value;
-        Data::BindingBase binding{nullptr};
-        // A TemplateBinding to the templated parent's property of the same
-        // name, which reads back as nothing and can't be set again.
-        bool templateBound = false;
-    };
-
-    struct ElementPropertyCustomizationState {
-        std::optional<OriginalValue> originalValue;
-        // The most recently applied value, re-pushed by the per-DP property-
-        // changed callback when something external (animation, system Setter)
-        // overrides it. Although PropertyOverrideValue's variant declares a
-        // DynamicStyleTemplate arm, customValue here is always either
-        // IInspectable or XamlBlurBrushParams in practice -- dynamic styles get
-        // resolved into one of those before being stored, and the source
-        // template lives separately in `dynamicTemplate` below.
-        std::optional<PropertyOverrideValue> customValue;
-        // The value SetOrClearValue wrote for customValue, or XAML's animation
-        // copy of it, which is what a write by something else is told apart
-        // from.
-        winrt::Windows::Foundation::IInspectable lastAppliedValue{nullptr};
-        int64_t propertyChangedToken = 0;
-        // Source template for dynamic styles whose value contains `{{...}}`
-        // substitutions; re-evaluated whenever a referenced variable changes,
-        // with the resolved result written back into `customValue`. Empty for
-        // static styles.
-        std::optional<DynamicStyleTemplate> dynamicTemplate;
-        // Style variables this property's value depends on, each with the
-        // capture that supplied it. Populated alongside `dynamicTemplate`;
-        // empty for static styles.
-        std::vector<StyleVariableDependency> variableDependencies;
-        // Makes this property re-resolve on any change to any of its variables:
-        // expansion aborts at the first failure, so the names past that point
-        // have no recorded owner and a targeted propagation would never reach
-        // them.
-        bool lastResolveFailed = false;
-    };
-
-    struct CapturePropertyCustomizationState {
-        std::wstring varName;
-        int64_t propertyChangedToken = 0;
-    };
-
-    struct ElementCustomizationStateForVisualStateGroup {
-        std::unordered_map<DependencyProperty,
-                           ElementPropertyCustomizationState>
-            propertyCustomizationStates;
-        winrt::event_token visualStateGroupCurrentStateChangedToken;
-    };
-
-    struct StyleVariableState;
-
-    struct ElementCustomizationState {
-        // Held for as long as the state is, as is each visual state group
-        // below: what is registered on them can only be unregistered through
-        // them.
-        FrameworkElement element{nullptr};
-
-        // The registry of the XamlRoot the element was matched in, which it can
-        // leave before its state is cleaned up.
-        std::shared_ptr<StyleVariableState> styleVariableState;
-
-        // Scores how close each capture of a style variable is to this element.
-        // Only built for elements that capture or consume a variable.
-        std::shared_ptr<ElementTreeNode> treeNode;
-
-        // Capture state lives at the element level: capture rules (`Prop=>Var`)
-        // are intentionally not visual-state-aware (the parser rejects
-        // `@VisualState` on them), and a single element observed by multiple
-        // targets with different VSGs should still only register one
-        // RegisterPropertyChangedCallback per DP and one SizeChanged
-        // subscription.
-        std::unordered_map<DependencyProperty,
-                           CapturePropertyCustomizationState>
-            captureCustomizationStates;
-
-        // ActualWidth/ActualHeight (and other layout-driven DPs) do not fire
-        // RegisterPropertyChangedCallback on UWP, so any element with capture
-        // rules also subscribes to `FrameworkElement.SizeChanged` to pick up
-        // size changes.
-        winrt::event_token captureSizeChangedToken;
-
-        // The group is null for rules without one. The callbacks registered for
-        // a group find its state gone if they outlive it, and keep it alive
-        // while they run, since applying a value can tear it down.
-        std::list<std::pair<
-            VisualStateGroup,
-            std::shared_ptr<ElementCustomizationStateForVisualStateGroup>>>
-            perVisualStateGroup;
-
-        // Set while the styles wait for the element's first measure, see
-        // WaitForMeasureToApplyCustomizations.
-        FrameworkElement::Loading_revoker loadingRevoker;
-        FrameworkElement::Loading_revoker parentLoadingRevoker;
-        std::wstring waitingFallbackClassName;
-    };
-
-    static inline thread_local std::unordered_map<ElementId,
-                                                  ElementCustomizationState>
-        g_elementsCustomizationState;
-
-    // Empties a thread local container and frees its storage, which clear()
-    // keeps. A thread local isn't destroyed when the module is unloaded while
-    // its thread lives on, so what it still holds then is leaked.
-    template <typename T>
-    static void ResetThreadLocal(T& container) {
-        container = T{};
-    }
-
-    // A handle is an address, so a destroyed element can be replaced by one
-    // reporting the same handle, and an entry made for that predecessor must
-    // not name the new one. An entry holds its element until the diagnostics
-    // are made to release it, which never happens while the mod has state which
-    // needs it held, and only a weak reference after that. The weak reference
-    // isn't relied on any sooner: a XAML one stops resolving once the element's
-    // reference count drops to zero, even if the element survives that, as
-    // reported elements were seen to do.
-    struct ElementIdEntry {
-        ElementId id = ElementId::None;
-        wf::IInspectable element{nullptr};
-        winrt::weak_ref<wf::IInspectable> weakElement;
-    };
-
-    static inline thread_local std::unordered_map<InstanceHandle,
-                                                  ElementIdEntry>
-        g_elementIds;
-    static inline thread_local uint64_t g_lastElementId;
-
-    static bool ElementIdEntryNames(ElementIdEntry const& entry,
-                                    wf::IInspectable const& element) {
-        return entry.element ? entry.element == element
-                             : entry.weakElement.get() == element;
-    }
-
-    static ElementId GetOrCreateElementId(InstanceHandle handle,
-                                          wf::IInspectable const& element) {
-        if (!handle || !element) {
-            return ElementId::None;
-        }
-
-        auto& entry = g_elementIds[handle];
-        if (entry.id == ElementId::None ||
-            !ElementIdEntryNames(entry, element)) {
-            // A predecessor the diagnostics released reported no removal.
-            if (entry.id != ElementId::None) {
-                CleanupCustomizations(entry.id);
-            }
-
-            entry.id = static_cast<ElementId>(++g_lastElementId);
-
-            winrt::weak_ref<wf::IInspectable> weakElement;
-            try {
-                weakElement = TryMakeWeak(element);
-            } catch (winrt::hresult_error const& ex) {
-                Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
-            }
-
-            entry.weakElement = std::move(weakElement);
-        }
-
-        entry.element = element;
-        return entry.id;
-    }
-
-    // By handle alone, for the element which is being reported as removed: it
-    // is the element the entry was made for, and a stale entry names something
-    // already destroyed, whose state is due for teardown either way.
-    static ElementId FindElementId(InstanceHandle handle) {
-        auto it = g_elementIds.find(handle);
-        return it != g_elementIds.end() ? it->second.id : ElementId::None;
-    }
-
-    static void ForgetElementId(InstanceHandle handle) {
-        g_elementIds.erase(handle);
-    }
-
-    // For an element the diagnostics were just made to release. The entry
-    // stays, weakly, for as long as the element lives on.
-    static void ReleaseElementIdEntry(InstanceHandle handle) {
-        auto it = g_elementIds.find(handle);
-        if (it == g_elementIds.end()) {
-            return;
-        }
-
-        it->second.element = nullptr;
-        if (!it->second.weakElement.get()) {
-            ElementId elementId = it->second.id;
-            g_elementIds.erase(it);
-            CleanupCustomizations(elementId);
-        }
-    }
-
-    // For an element about to get state that holds it. No removal is reported
-    // for an element the diagnostics were made to release, so that state would
-    // hold it for good, and the diagnostics are made to hold it again.
-    static void EnsureElementHeld(wf::IInspectable const& element) {
-        InstanceHandle handle;
-        try {
-            handle = HandleFromInspectable(element);
-        } catch (winrt::hresult_error const& ex) {
-            Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
-            return;
-        }
-
-        auto it = g_elementIds.find(handle);
-        if (it == g_elementIds.end() || it->second.element ||
-            !ElementIdEntryNames(it->second, element)) {
-            return;
-        }
-
-        auto visualTreeWatcher = GetVisualTreeWatcher();
-        if (!visualTreeWatcher ||
-            !visualTreeWatcher->TakeDiagnosticsReference(element)) {
-            return;
-        }
-
-        Wh_Log(L"Holding released element %llu",
-               static_cast<uint64_t>(it->second.id));
-        it->second.element = element;
-    }
-
-    // Dead entries are reaped once the map grows past this, which is then set
-    // to twice the surviving size, making the sweep amortized O(1).
-    static inline thread_local size_t g_elementIdsReapThreshold = 64;
-
-    // An element whose diagnostics reference was handed back is destroyed
-    // without a removal being reported for it, so what the mod keys by that
-    // element has to be found rather than told. A released entry whose weak
-    // reference no longer resolves names such an element, and is torn down the
-    // way its removal would have.
-    static void ReapDeadElementIdsIfNeeded() {
-        if (g_elementIds.size() < g_elementIdsReapThreshold) {
-            return;
-        }
-
-        // Collected before anything is torn down: CleanupCustomizations runs
-        // XAML work which can re-enter ApplyCustomizations and rehash the map.
-        std::vector<std::pair<InstanceHandle, ElementId>> dead;
-        for (const auto& [handle, entry] : g_elementIds) {
-            if (!entry.element && !entry.weakElement.get()) {
-                dead.push_back({handle, entry.id});
-            }
-        }
-
-        if (!dead.empty()) {
-            Wh_Log(L"Reaping %zu of %zu element ids", dead.size(),
-                   g_elementIds.size());
-        }
-
-        for (const auto& [handle, elementId] : dead) {
-            CleanupCustomizations(elementId);
-            g_elementIds.erase(handle);
-        }
-
-        g_elementIdsReapThreshold =
-            std::max<size_t>(64, g_elementIds.size() * 2);
-    }
-
-    // The element's spine node. An element can be matched before its subtree is
-    // attached, in which case the eager build in ApplyCustomizations interns a
-    // spine that stops at a placeholder root; re-checked on every use so it's
-    // rebuilt once the subtree is actually in the tree.
-    static ElementTreeNode* EnsureElementTreeNode(
-        ElementCustomizationState& elementCustomizationState) {
-        if (!elementCustomizationState.treeNode ||
-            IsStaleSpine(*elementCustomizationState.treeNode)) {
-            elementCustomizationState.treeNode =
-                GetOrCreateElementTreeNode(elementCustomizationState.element);
-        }
-
-        return elementCustomizationState.treeNode.get();
-    }
-
-    // Mod-global style variable registry. Populated by `Property=>VarName`
-    // capture rules and consumed by `{{VarName}}` substitutions in other
-    // styles. Every capturing element gets its own entry, so a name stays
-    // defined until its last capture goes away, and a consumer reading the name
-    // resolves to whichever capture is closest to it in the visual tree.
-    struct StyleVariableValue {
-        std::wstring stringForm;  // invariant-formatted text representation
-        std::optional<double> numeric;  // only present when source was numeric
-        // True for primitive captures whose `stringForm` is meaningful to
-        // insert verbatim into a XAML attribute (numeric, boolean, string).
-        // False for opaque types -- their stringForm is the captured class
-        // name, kept only for diagnostics; bare-identifier substitution skips
-        // such variables.
-        bool substitutable = false;
-    };
-
-    // One element's capture of a variable. FindElementPropertyOverrides dedupes
-    // captures by name, so (name, elementId) identifies an entry.
-    struct StyleVariableCapture {
-        ElementId elementId;
-        StyleVariableValue value;
-    };
-
-    struct StyleVariableConsumer {
-        ElementId elementId;
-        DependencyProperty property{nullptr};
-        // Each consumer remembers its own fallbackClassName so that propagation
-        // can re-resolve dynamic styles using the consumer's match-site
-        // context, not the (potentially different) capturer's.
-        std::wstring fallbackClassName;
-    };
-
-    // Per-XamlRoot scope for the style variable registry. Multiple taskbars on
-    // one UI thread each have their own XamlRoot; keying by XamlRoot prevents
-    // `Property=>Var` captures on one taskbar from being substituted into
-    // `{{Var}}` on another. An entry is kept for as long as the state of an
-    // element matched in it, and the callbacks registered on such an element
-    // find it gone if they outlive it. std::list keeps a walk over the entries
-    // valid when a re-entrant lookup adds one.
-    struct StyleVariableState
-        : std::enable_shared_from_this<StyleVariableState> {
-        // Weak: the last reference to a XamlRoot can shut down the XAML core,
-        // which mustn't happen from TLS destructors, under the loader lock.
-        winrt::weak_ref<XamlRoot> xamlRoot;
-        std::unordered_map<std::wstring, std::vector<StyleVariableCapture>>
-            variables;
-        std::unordered_map<std::wstring, std::vector<StyleVariableConsumer>>
-            consumers;
-        // How many entries the two maps above hold for each element. They're
-        // keyed by variable name, so without this, asking whether an element
-        // appears in either of them means walking every name.
-        std::unordered_map<ElementId, size_t> elementRefs;
-        // Elements whose captures are out of `variables` while they sit in a
-        // recycled repeater item. See RefreshRecycledItemCaptures.
-        std::unordered_set<ElementId> withdrawnCaptureOwners;
-    };
-
-    static void AddStyleVariableElementRef(StyleVariableState* state,
-                                           ElementId elementId) {
-        state->elementRefs[elementId]++;
-    }
-
-    static void ReleaseStyleVariableElementRefs(StyleVariableState* state,
-                                                ElementId elementId,
-                                                size_t count) {
-        if (!count) {
-            return;
-        }
-
-        auto it = state->elementRefs.find(elementId);
-        if (it == state->elementRefs.end()) {
-            return;
-        }
-
-        if (it->second > count) {
-            it->second -= count;
-        } else {
-            state->elementRefs.erase(it);
-        }
-    }
-
-    static inline thread_local std::list<std::shared_ptr<StyleVariableState>>
-        g_styleVariableState;
-
-    // Non-zero while a frame is holding a StyleVariableState*. Suppresses
-    // reaping, which would otherwise free the entry out from under that frame:
-    // applying or restoring a style runs arbitrary XAML work that can re-enter
-    // and reap.
-    static inline thread_local int g_styleVariableStatePinDepth;
-
-    struct StyleVariableStatePin {
-        StyleVariableStatePin() { g_styleVariableStatePinDepth++; }
-        ~StyleVariableStatePin() { g_styleVariableStatePinDepth--; }
-        StyleVariableStatePin(const StyleVariableStatePin&) = delete;
-        StyleVariableStatePin& operator=(const StyleVariableStatePin&) = delete;
-    };
-
-    // Non-zero while PropagateStyleVariableChange is running, so nested calls
-    // queue instead of recursing. Separate from the pin above: a propagation
-    // started from a pinned but non-propagating frame must run, not queue with
-    // nobody to drain it.
-    static inline thread_local int g_styleVariablePropagationDepth;
-
-    struct PendingStyleVariablePropagation {
-        StyleVariableState* state;
-        std::wstring varName;
-        std::optional<ElementId> changedOwner;
-
-        bool operator==(const PendingStyleVariablePropagation&) const = default;
-    };
-
-    // Propagations queued while another one is running, drained by the
-    // outermost PropagateStyleVariableChange frame. Not kept
-    // per-StyleVariableState: a nested propagation can target a different
-    // XamlRoot than the outer frame's, and that queue still has to be drained.
-    static inline thread_local std::vector<PendingStyleVariablePropagation>
-        g_pendingStyleVariablePropagations;
-
-    // Drops the entries nothing but the list refers to.
-    static void ReapStyleVariableStates() {
-        if (g_styleVariableStatePinDepth == 0) {
-            g_styleVariableState.remove_if(
-                [](std::shared_ptr<StyleVariableState> const& entry) {
-                    return entry.use_count() == 1;
-                });
-        }
-    }
-
-    // Look up (or create) the entry for a XamlRoot.
-    static StyleVariableState* GetStyleVariableState(XamlRoot const& xamlRoot) {
-        if (!xamlRoot) {
-            return nullptr;
-        }
-        for (auto& entry : g_styleVariableState) {
-            if (entry->xamlRoot.get() == xamlRoot) {
-                return entry.get();
-            }
-        }
-        auto& fresh = g_styleVariableState.emplace_back(
-            std::make_shared<StyleVariableState>());
-        fresh->xamlRoot = xamlRoot;
-        return fresh.get();
-    }
-
-    // Convenience for entry points that have a FrameworkElement. Returns
-    // nullptr if the element is detached (no XamlRoot yet).
-    static StyleVariableState* GetStyleVariableState(
-        FrameworkElement const& element) {
-        if (!element) {
-            return nullptr;
-        }
-        XamlRoot xamlRoot{nullptr};
-        try {
-            xamlRoot = element.XamlRoot();
-        } catch (...) {
-            // Defensive: detached elements may throw on XamlRoot().
-        }
-        return GetStyleVariableState(xamlRoot);
-    }
-
-    static inline thread_local bool g_elementPropertyModifying;
-
-    static inline thread_local std::list<
-        std::pair<winrt::weak_ref<DependencyObject>,
-                  winrt::Windows::Foundation::IAsyncOperation<bool>>>
-        g_delayedBackgroundFillSet;
-
-    // An image with a remote source fails to load when the process starts
-    // before the network is up. Such images are tracked so that the load can be
-    // retried once there's internet access, and are cached in a file in the mod
-    // storage folder, which is what's loaded when it's there, so that the image
-    // shows up at once and offline. Only a target which has no image is
-    // retried, and only a source which isn't showing anything is replaced, so
-    // an image that's currently displayed can't be blanked out.
-    struct TrackedImage {
-        // An ImageBrush or an Image element. Both hold an image source which
-        // can fail to load and both report the outcome, but through unrelated
-        // types, so the source is addressed by DependencyProperty and each type
-        // gets its own revoker pair.
-        winrt::weak_ref<DependencyObject> target;
-        DependencyProperty sourceProperty{nullptr};
-        // The remote address: the entry's identity and what's downloaded, even
-        // while the cached file is what's loaded.
-        winrt::Windows::Foundation::Uri uri{nullptr};
-        std::wstring url;
-        // The cached copy of the image, empty when there's no cache folder.
-        std::filesystem::path cachePath;
-
-        // Decode properties of the BitmapImage the style declared, reapplied to
-        // the BitmapImage a retry creates.
-        int32_t decodePixelWidth = 0;
-        int32_t decodePixelHeight = 0;
-        Media::Imaging::DecodePixelType decodePixelType =
-            Media::Imaging::DecodePixelType::Physical;
-        Media::Imaging::BitmapCreateOptions createOptions =
-            Media::Imaging::BitmapCreateOptions::None;
-        bool autoPlay = true;
-
-        Media::ImageBrush::ImageFailed_revoker brushImageFailedRevoker;
-        Media::ImageBrush::ImageOpened_revoker brushImageOpenedRevoker;
-        Controls::Image::ImageFailed_revoker elementImageFailedRevoker;
-        Controls::Image::ImageOpened_revoker elementImageOpenedRevoker;
-
-        // Whether the target has an image. Retries target the ones which don't.
-        bool loaded = false;
-
-        // Whether the target is loading from the cached file rather than from
-        // the remote address, which is what a load failure is judged by.
-        bool usingCache = false;
-
-        // The BitmapImage the last retry assigned to the target, which is the
-        // mod's value just like the one the style declared.
-        winrt::weak_ref<Media::Imaging::BitmapImage> retryImage;
-
-        ULONGLONG lastRetryTick = 0;
-        int retryCount = 0;
-    };
-
-    struct TrackedImagesForThread {
-        // Entries are held by shared_ptr so that event handlers can reference
-        // them via a weak_ptr and do nothing once an entry is gone.
-        std::list<std::shared_ptr<TrackedImage>> images;
-        winrt::Windows::System::DispatcherQueue dispatcher{nullptr};
-        winrt::Windows::System::DispatcherQueueTimer retryTimer{nullptr};
-        winrt::Windows::System::DispatcherQueueTimer::Tick_revoker
-            retryTimerTickRevoker;
-        // Tick the scheduled retry round is due at, zero if none is scheduled.
-        ULONGLONG retryDueTick = 0;
-    };
-
-    static inline thread_local TrackedImagesForThread g_trackedImagesForThread;
-
-    // The remote address of each cached file which has been substituted for
-    // one, so that a target given an already substituted source is tracked as
-    // well. Outlives the entries, since the style value it describes is shared
-    // by targets which come and go. Thread local like that value.
-    static inline thread_local std::
-        unordered_map<std::wstring, winrt::Windows::Foundation::Uri>
-            g_imageCacheUriRemotes;
-
-    // A single connectivity transition raises several network status events,
-    // and the state right after the first one isn't final yet.
-    static constexpr DWORD kNetworkChangeDebounceMs = 2000;
-
-    // Minimum delay between the retries of an image, doubling with each attempt
-    // up to about five minutes. Also keeps a retry from being started while the
-    // previous one is still loading.
-    static constexpr ULONGLONG kImageRetryBaseDelayMs = 5000;
-    static constexpr int kImageRetryMaxBackoffShift = 6;
-    static constexpr ULONGLONG kImageRetryMaxDelayMs =
-        kImageRetryBaseDelayMs << kImageRetryMaxBackoffShift;
-
-    // Caps the attempts of an image, bounding the series of retries which a
-    // failure starts. The count starts over once the image has been idle for
-    // the maximum delay, so connectivity which returns much later can still
-    // recover it.
-    static constexpr int kImageRetryMaxCount = 20;
-
-    // Guards the globals below it. The network status handler acquires it, so
-    // it must never be held while adding or removing that handler: the event
-    // source can wait for an invocation which is already in flight, and
-    // registering from a UI thread pumps messages, which can re-enter this code
-    // on the same thread.
-    static inline std::mutex g_imageRetryMutex;
-    static inline bool g_imageRetryActive;
-    // Set once the mod is being unloaded, so that nothing which runs during the
-    // uninitialization tracks an image again.
-    static inline bool g_imageRetryStopping;
-    // The dispatcher of each UI thread which has tracked images, used to run a
-    // retry on the thread that owns the image.
-    static inline std::vector<
-        winrt::weak_ref<winrt::Windows::System::DispatcherQueue>>
-        g_imageRetryDispatchers;
-    static inline winrt::event_token g_networkStatusChangedToken;
-    // Set while a thread is registering the handler outside the mutex, so that
-    // a concurrent or re-entrant call doesn't register a second one.
-    static inline bool g_networkStatusChangedRegistering;
-    // Callbacks which are on their way into mod code, counted so that the
-    // module isn't freed out from under them.
-    static inline size_t g_imageRetryPendingCallbacks;
-    static inline std::condition_variable g_imageRetryPendingCallbacksCv;
-
-    // A cached file is fetched again once it's this old, and its write time is
-    // stamped whether or not the fetch gets through, so that the write time
-    // doubles as when the file was last known to be in use.
-    static constexpr ULONGLONG kImageCacheRefreshIntervalMs =
-        7ULL * 24 * 60 * 60 * 1000;
-    // A file which nothing stamps ages until it's swept. Long enough for a
-    // theme which is switched away from and back to keep its images.
-    static constexpr ULONGLONG kImageCacheMaxUnusedMs =
-        30ULL * 24 * 60 * 60 * 1000;
-
-    // Guards the globals below it.
-    static inline std::mutex g_imageDownloadMutex;
-    // The URL of each image to fetch, or an empty string for a cache sweep. The
-    // path a URL is cached at follows from the URL, so it isn't carried along.
-    static inline std::list<std::wstring> g_imageDownloadQueue;
-    // The URL of every queued and in flight job, so that one image isn't
-    // fetched twice at once. A job which failed is dropped: the retries of the
-    // image it's for are what ask again, and they're already paced and capped.
-    static inline std::unordered_set<std::wstring> g_imageDownloadUrls;
-    // The URL of every cached file which failed to load, taking the images it's
-    // for back to the remote address for the rest of the process. Not per
-    // entry, since the file is what was rejected and the entries which share
-    // the URL would otherwise hand it out again. Global for the same reason:
-    // the file is process wide, not thread wide.
-    static inline std::unordered_set<std::wstring> g_imageCacheRejectedUrls;
-    static inline PTP_WORK g_imageDownloadWork;
-    // Whether a callback is draining the queue; a job added meanwhile joins it.
-    static inline bool g_imageDownloadRunning;
-    static inline bool g_imageDownloadStopping;
-
-    enum class ResourceVariableTheme {
-        None,
-        Dark,
-        Light,
-    };
-
-    enum class ResourceVariableType {
-        String,
-        Xaml,
-        ThemeResourceReference,
-    };
-
-    struct ResourceVariableEntry {
-        std::wstring key;
-        std::wstring value;
-        ResourceVariableTheme theme;
-        ResourceVariableType type;
-    };
-
-    static inline thread_local std::vector<ResourceVariableEntry>
-        g_resourceVariables;
-
-    // Track original resource values for restoration (per-thread since
-    // Application::Current().Resources() is per-thread).
-    static inline thread_local std::
-        unordered_map<std::wstring, winrt::Windows::Foundation::IInspectable>
-            g_originalResourceValues;
-
-    // Track our merged theme dictionary for cleanup (per-thread).
-    static inline thread_local ResourceDictionary g_resourceVariablesThemeDict{
-        nullptr};
-    static inline thread_local bool g_resourceVariablesThemeDictMerged;
-
-    // The application resources that the resource variables were merged into
-    // (per-thread).
-    static inline thread_local ResourceDictionary
-        g_resourceVariablesTargetResources{nullptr};
-
-    // For listening to theme color changes (per-thread).
-    static inline thread_local winrt::Windows::UI::ViewManagement::UISettings
-        g_uiSettings{nullptr};
-    static inline thread_local winrt::event_token g_colorValuesChangedToken;
-
-    // Per-XamlRoot state for the click-through taskbar option. Each taskbar
-    // (primary and per secondary monitor) has its own XamlRoot on the shared UI
-    // thread, and is clipped independently via SetWindowRgn. Identity is
-    // tracked via weak_ref so a destroyed XamlRoot's slot cannot be confused
-    // with a new one at the same address. std::list is used so the
-    // ClickThroughTaskbarState* returned by GetClickThroughState stays valid
-    // even if a reentrant XAML call adds or reaps entries while the pointer is
-    // in use.
-    struct ClickThroughTaskbarState {
-        winrt::weak_ref<XamlRoot> xamlRoot;
-        // The XAML island's native window, from IDesktopWindowXamlSourceNative.
-        // Its GA_ROOT ancestor is the top-level taskbar window the region is
-        // applied to.
-        HWND islandHwnd = nullptr;
-        winrt::weak_ref<FrameworkElement> taskbarFrame;
-        winrt::weak_ref<FrameworkElement> systemTrayFrame;
-        FrameworkElement::LayoutUpdated_revoker layoutUpdatedRevoker;
-        // Quantized signature of the last applied region, to skip redundant
-        // work on the frequent LayoutUpdated event.
-        std::vector<long long> lastRegionSignature;
-    };
-
-    static inline thread_local std::list<ClickThroughTaskbarState>
-        g_clickThroughTaskbarState;
-
-    // Bounding box of the window region last applied, per top-level taskbar
-    // window. Tells whether the current region is still ours: Explorer can
-    // clear or replace it with no XAML layout change, e.g. on an auto-hide
-    // toggle, which the signature can't see. Keyed by window, which outlives
-    // the XamlRoot when the island is rebuilt.
-    static inline thread_local std::unordered_map<HWND, RECT>
-        g_clickThroughAppliedRgnBoxes;
-
-    // Look up (or create) the entry for a live XamlRoot. Reaps any entries
-    // whose XamlRoot has been destroyed before searching, so a recycled address
-    // cannot collide with a stale entry.
-    static ClickThroughTaskbarState* GetClickThroughState(
-        XamlRoot const& xamlRoot) {
-        if (!xamlRoot) {
-            return nullptr;
-        }
-        g_clickThroughTaskbarState.remove_if(
-            [](ClickThroughTaskbarState const& entry) {
-                return !entry.xamlRoot.get();
-            });
-        for (auto& entry : g_clickThroughTaskbarState) {
-            if (entry.xamlRoot.get() == xamlRoot) {
-                return &entry;
-            }
-        }
-        auto& fresh = g_clickThroughTaskbarState.emplace_back();
-        fresh.xamlRoot = xamlRoot;
-        return &fresh;
-    }
-
-    // Tracks XAML island roots (DesktopWindowXamlSource) seen for
-    // click-through, so the island's native window can be matched to a
-    // taskbar's XamlRoot. Needed because a freshly created island (e.g. a
-    // secondary taskbar attached after the mod loaded) reports its root before
-    // the content/XamlRoot is ready, so the association has to be resolved
-    // lazily once the frames lay out.
-    struct ClickThroughIslandRoot {
-        winrt::weak_ref<wuxh::DesktopWindowXamlSource> source;
-        HWND islandHwnd = nullptr;
-    };
-
-    static inline thread_local std::list<ClickThroughIslandRoot>
-        g_clickThroughIslandRoots;
-
-    // Top-level taskbar windows subclassed for click-through, tracked so each
-    // is subclassed once and released on cleanup. The subclass reapplies the
-    // clip region as soon as the window moves or is shown (e.g. an auto-hidden
-    // taskbar sliding into view), since Explorer resets the region across
-    // auto-hide state changes and the XAML LayoutUpdated event can lag well
-    // behind that.
-    static inline thread_local std::unordered_set<HWND>
-        g_clickThroughSubclassedWindows;
-
-    static inline thread_local bool g_applyingClickThroughRegion = false;
-
-    // Find the island native window whose root content shares the given
-    // XamlRoot. Reaps entries whose source has been destroyed. Returns nullptr
-    // if not found yet (the island's content may not be attached at the time of
-    // the call).
-    static HWND ResolveClickThroughIslandHwnd(XamlRoot const& xamlRoot) {
-        g_clickThroughIslandRoots.remove_if(
-            [](ClickThroughIslandRoot const& entry) {
-                return !entry.source.get();
-            });
-        for (auto& entry : g_clickThroughIslandRoots) {
-            auto source = entry.source.get();
-            if (!source) {
-                continue;
-            }
-            auto content = source.Content();
-            if (!content) {
-                continue;
-            }
-            XamlRoot contentXamlRoot = nullptr;
-            try {
-                contentXamlRoot = content.XamlRoot();
-            } catch (...) {
-            }
-            if (contentXamlRoot && contentXamlRoot == xamlRoot) {
-                return entry.islandHwnd;
-            }
-        }
-        return nullptr;
-    }
-
-    // `bound` is set when the value is read through a binding or a
-    // TemplateBinding, or is an explicit null.
-    static winrt::Windows::Foundation::IInspectable
-    ReadLocalValueWithWorkaround(DependencyObject elementDo,
-                                 DependencyProperty property,
-                                 bool* bound = nullptr) {
-        if (bound) {
-            *bound = false;
-        }
-
-        auto value = elementDo.ReadLocalValue(property);
-        if (!value || value.try_as<Data::BindingExpressionBase>()) {
-            // A TemplateBinding reads as null, or for some properties such as
-            // CornerRadius as a BindingExpressionBase, and a Binding reads as a
-            // BindingExpression. None of these writes back the bound value,
-            // which is the base value. An explicit null has a null base value.
-            Wh_Log(L"ReadLocalValue returned %s, using GetAnimationBaseValue",
-                   value ? winrt::get_class_name(value).c_str() : L"null");
-            value = elementDo.GetAnimationBaseValue(property);
-            if (bound) {
-                *bound = true;
-            }
-        } else if (value == DependencyProperty::UnsetValue()) {
-            // A Grid's definitions, and transitions which markup lists without
-            // naming the collection type, are in a collection which isn't a
-            // local value, and clearing the property would leave the element
-            // without them.
-            auto effectiveValue = elementDo.GetValue(property);
-            if (effectiveValue.try_as<Controls::ColumnDefinitionCollection>() ||
-                effectiveValue.try_as<Controls::RowDefinitionCollection>() ||
-                effectiveValue
-                    .try_as<Media::Animation::TransitionCollection>()) {
-                Wh_Log(L"ReadLocalValue returned unset, using GetValue for %s",
-                       winrt::get_class_name(effectiveValue).c_str());
-                value = std::move(effectiveValue);
-            }
-        }
-
-        Wh_Log(L"Read property value %s",
-               value ? (value == DependencyProperty::UnsetValue()
-                            ? L"(unset)"
-                            : winrt::get_class_name(value).c_str())
-                     : L"(null)");
-
-        return value;
-    }
-
-    // UIElement.Translation isn't a dependency property, which is what a rule's
-    // property is resolved to and keyed by. Translation rules are keyed by a
-    // stand-in attached property instead, which is never set on an element:
-    // SetOrClearValue and ReadOriginalValue use the element's Translation in
-    // its place. A change the app makes to Translation isn't noticed, since it
-    // has no change notification.
-    static constexpr std::wstring_view kTranslationPropertyName =
-        L"Translation";
-
-    // The stand-in's ABI pointer once registered. Its reference is never
-    // released: XAML keeps a registered property for the lifetime of the
-    // process, and a static's destructor would release it on unload, off the UI
-    // thread.
-    static inline std::atomic<void*> g_translationProperty;
-
-    // Registers the stand-in on first use, which a Translation rule makes. Null
-    // if registering failed.
-    static DependencyProperty TranslationProperty() {
-        static void* const abi = []() -> void* {
-            try {
-                void* registered =
-                    winrt::detach_abi(DependencyProperty::RegisterAttached(
-                        L"WindhawkStylerTranslation",
-                        winrt::xaml_typename<
-                            winrt::Windows::Foundation::IInspectable>(),
-                        winrt::xaml_typename<UIElement>(),
-                        PropertyMetadata(nullptr)));
-                g_translationProperty = registered;
-                return registered;
-            } catch (winrt::hresult_error const& ex) {
-                Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
-                return nullptr;
-            }
-        }();
-
-        DependencyProperty property{nullptr};
-        winrt::copy_from_abi(property, abi);
-        return property;
-    }
-
-    static bool IsTranslationProperty(DependencyProperty const& property) {
-        return property &&
-               winrt::get_abi(property) == g_translationProperty.load();
-    }
-
-    static bool IsTemplateBoundToSameName(
-        FrameworkElement const& element,
-        DependencyProperty const& property,
-        winrt::Windows::Foundation::IInspectable const& value);
-
-    static OriginalValue ReadOriginalValue(DependencyObject elementDo,
-                                           DependencyProperty property) {
-        if (IsTranslationProperty(property)) {
-            auto element = elementDo.try_as<UIElement>();
-            return {element ? winrt::box_value(element.Translation())
-                            : DependencyProperty::UnsetValue()};
-        }
-
-        bool bound = false;
-        OriginalValue original{
-            ReadLocalValueWithWorkaround(elementDo, property, &bound)};
-        if (!bound) {
-            return original;
-        }
-
-        auto element = elementDo.try_as<FrameworkElement>();
-        if (auto expression =
-                element ? element.GetBindingExpression(property) : nullptr) {
-            original.binding = expression.ParentBinding();
-        } else if (element) {
-            // A null is taken to be an explicit one, which a binding mustn't
-            // replace.
-            original.templateBound =
-                original.value != nullptr &&
-                IsTemplateBoundToSameName(element, property, original.value);
-        }
-
-        return original;
-    }
-
-    // The name each property was given in the rules. XAML doesn't expose a
-    // DependencyProperty's name. Keyed by pointer, since a property lives for
-    // as long as XAML does.
-    static inline std::unordered_map<void*, std::wstring> g_propertyNames;
-    static inline SRWLOCK g_propertyNamesLock = SRWLOCK_INIT;
-
-    static void RecordPropertyName(DependencyProperty const& property,
-                                   std::wstring_view name) {
-        // Only names a binding path takes as they are, which an attached
-        // property's isn't.
-        if (name.empty() || name.find_first_of(L".:(") != name.npos) {
-            return;
-        }
-
-        AcquireSRWLockExclusive(&g_propertyNamesLock);
-        g_propertyNames.try_emplace(winrt::get_abi(property), name);
-        ReleaseSRWLockExclusive(&g_propertyNamesLock);
-    }
-
-    static std::wstring GetPropertyName(DependencyProperty const& property) {
-        std::wstring name;
-        AcquireSRWLockShared(&g_propertyNamesLock);
-        if (auto it = g_propertyNames.find(winrt::get_abi(property));
-            it != g_propertyNames.end()) {
-            name = it->second;
-        }
-        ReleaseSRWLockShared(&g_propertyNamesLock);
-        return name;
-    }
 
 ////////////////////////////////////////////////////////////////////////////////
 // Noise generation
@@ -13498,63 +12236,6 @@ typedef enum MY_D2D1_GAUSSIANBLUR_OPTIMIZATION
     MY_D2D1_GAUSSIANBLUR_OPTIMIZATION_FORCE_DWORD = 0xffffffff
 
 } MY_D2D1_GAUSSIANBLUR_OPTIMIZATION;
-
-////////////////////////////////////////////////////////////////////////////////
-// XamlBlurBrush.h
-class XamlBlurBrush : public Media::XamlCompositionBrushBaseT<XamlBlurBrush>
-{
-public:
-    XamlBlurBrush(UIElement element,
-                  float blurAmount,
-                  winrt::Windows::UI::Color tint,
-                  std::optional<uint8_t> tintOpacity,
-                  winrt::hstring tintThemeResourceKey,
-                  std::optional<float> tintLuminosityOpacity,
-                  std::optional<float> tintSaturation,
-                  std::optional<float> noiseOpacity,
-                  std::optional<float> noiseDensity,
-                  std::optional<winrt::Windows::UI::Color> fallbackColor,
-                  winrt::hstring fallbackThemeResourceKey);
-    ~XamlBlurBrush();
-
-    void OnConnected();
-    void OnDisconnected();
-
-private:
-    void RefreshThemeTint();
-    void RefreshFallbackColor();
-    bool ShouldUseFallback() const;
-    void RefreshBrush();
-    wuc::CompositionBrush CreateEffectBrush();
-    wuc::CompositionBrush CreateFallbackBrush();
-
-    wuc::Compositor m_compositor;
-    float m_blurAmount;
-    winrt::Windows::UI::Color m_tint;
-    std::optional<uint8_t> m_tintOpacity;
-    winrt::hstring m_tintThemeResourceKey;
-    std::optional<float> m_tintLuminosityOpacity;
-    std::optional<float> m_tintSaturation;
-    std::optional<float> m_noiseOpacity;
-    std::optional<float> m_noiseDensity;
-    std::optional<winrt::Windows::UI::Color> m_fallbackColor;
-    winrt::hstring m_fallbackThemeResourceKey;
-    Media::SolidColorBrush m_proxyBrush{nullptr};
-    Media::SolidColorBrush m_fallbackProxyBrush{nullptr};
-    winrt::weak_ref<FrameworkElement> m_weakProxyElement;
-    winrt::hstring m_proxyKey;
-    winrt::hstring m_fallbackProxyKey;
-    winrt::Windows::UI::ViewManagement::UISettings m_uiSettings{nullptr};
-    winrt::event_token m_advancedEffectsEnabledChangedToken{};
-    winrt::event_token m_energySaverStatusChangedToken{};
-    winrt::Windows::System::DispatcherQueue m_dispatcher{nullptr};
-    HKEY m_powerKey{nullptr};
-    HANDLE m_regNotifyEvent{nullptr};
-    HANDLE m_regWaitHandle{nullptr};
-
-    static void CALLBACK OnEnergySaverRegistryChanged(PVOID context,
-                                                      BOOLEAN timerOrWaitFired);
-};
 
 ////////////////////////////////////////////////////////////////////////////////
 // windows.graphics.effects.interop.h
@@ -14350,9 +13031,321 @@ void ColorMatrixEffect::Name(winrt::hstring name)
     m_name = name;
 }
 
+// clang-format on
+////////////////////////////////////////////////////////////////////////////////
+
+// The XAML types which the engine uses, from the XAML namespace of one
+// framework, and its composition namespace. The nested structs stand for the
+// nested namespaces, which a template can't take as a parameter.
+#define WH_XAML_TYPES(xaml, composition)                                      \
+    using Application = xaml::Application;                                    \
+    using CornerRadius = xaml::CornerRadius;                                  \
+    using DependencyObject = xaml::DependencyObject;                          \
+    using DependencyProperty = xaml::DependencyProperty;                      \
+    using ExceptionRoutedEventArgs = xaml::ExceptionRoutedEventArgs;          \
+    using FocusState = xaml::FocusState;                                      \
+    using FrameworkElement = xaml::FrameworkElement;                          \
+    using FrameworkTemplate = xaml::FrameworkTemplate;                        \
+    using GridLength = xaml::GridLength;                                      \
+    using GridUnitType = xaml::GridUnitType;                                  \
+    using PropertyMetadata = xaml::PropertyMetadata;                          \
+    using PropertyPath = xaml::PropertyPath;                                  \
+    using ResourceDictionary = xaml::ResourceDictionary;                      \
+    using RoutedEventArgs = xaml::RoutedEventArgs;                            \
+    using Setter = xaml::Setter;                                              \
+    using SetterBase = xaml::SetterBase;                                      \
+    using SizeChangedEventArgs = xaml::SizeChangedEventArgs;                  \
+    using Style = xaml::Style;                                                \
+    using Thickness = xaml::Thickness;                                        \
+    using UIElement = xaml::UIElement;                                        \
+    using Visibility = xaml::Visibility;                                      \
+    using VisualState = xaml::VisualState;                                    \
+    using VisualStateChangedEventArgs = xaml::VisualStateChangedEventArgs;    \
+    using VisualStateGroup = xaml::VisualStateGroup;                          \
+    using VisualStateManager = xaml::VisualStateManager;                      \
+    using XamlRoot = xaml::XamlRoot;                                          \
+    struct Automation {                                                       \
+        struct Peers {                                                        \
+            using AutomationPeer = xaml::Automation::Peers::AutomationPeer;   \
+            using FrameworkElementAutomationPeer =                            \
+                xaml::Automation::Peers::FrameworkElementAutomationPeer;      \
+            using IAutomationPeerOverrides =                                  \
+                xaml::Automation::Peers::IAutomationPeerOverrides;            \
+        };                                                                    \
+    };                                                                        \
+    struct Controls {                                                         \
+        using Border = xaml::Controls::Border;                                \
+        using Canvas = xaml::Controls::Canvas;                                \
+        using ColumnDefinition = xaml::Controls::ColumnDefinition;            \
+        using ColumnDefinitionCollection =                                    \
+            xaml::Controls::ColumnDefinitionCollection;                       \
+        using ContentPresenter = xaml::Controls::ContentPresenter;            \
+        using Control = xaml::Controls::Control;                              \
+        using FontIcon = xaml::Controls::FontIcon;                            \
+        using FontIconSource = xaml::Controls::FontIconSource;                \
+        using Grid = xaml::Controls::Grid;                                    \
+        using Image = xaml::Controls::Image;                                  \
+        using ItemsControl = xaml::Controls::ItemsControl;                    \
+        using ListViewBase = xaml::Controls::ListViewBase;                    \
+        using Panel = xaml::Controls::Panel;                                  \
+        using RelativePanel = xaml::Controls::RelativePanel;                  \
+        using RichTextBlock = xaml::Controls::RichTextBlock;                  \
+        using RowDefinition = xaml::Controls::RowDefinition;                  \
+        using RowDefinitionCollection =                                       \
+            xaml::Controls::RowDefinitionCollection;                          \
+        using ScrollBarVisibility = xaml::Controls::ScrollBarVisibility;      \
+        using ScrollMode = xaml::Controls::ScrollMode;                        \
+        using ScrollViewer = xaml::Controls::ScrollViewer;                    \
+        using StackPanel = xaml::Controls::StackPanel;                        \
+        using TextBlock = xaml::Controls::TextBlock;                          \
+        struct Primitives {                                                   \
+            using LayoutInformation =                                         \
+                xaml::Controls::Primitives::LayoutInformation;                \
+        };                                                                    \
+    };                                                                        \
+    struct Data {                                                             \
+        using Binding = xaml::Data::Binding;                                  \
+        using BindingBase = xaml::Data::BindingBase;                          \
+        using BindingExpressionBase = xaml::Data::BindingExpressionBase;      \
+        using RelativeSource = xaml::Data::RelativeSource;                    \
+        using RelativeSourceMode = xaml::Data::RelativeSourceMode;            \
+    };                                                                        \
+    struct Hosting {                                                          \
+        using DesktopWindowXamlSource =                                       \
+            xaml::Hosting::DesktopWindowXamlSource;                           \
+        using ElementCompositionPreview =                                     \
+            xaml::Hosting::ElementCompositionPreview;                         \
+    };                                                                        \
+    struct Input {                                                            \
+        using FocusInputDeviceKind = xaml::Input::FocusInputDeviceKind;       \
+        using FocusManager = xaml::Input::FocusManager;                       \
+        using FocusNavigationDirection =                                      \
+            xaml::Input::FocusNavigationDirection;                            \
+        using GettingFocusEventArgs = xaml::Input::GettingFocusEventArgs;     \
+        using KeyRoutedEventArgs = xaml::Input::KeyRoutedEventArgs;           \
+        using KeyboardNavigationMode = xaml::Input::KeyboardNavigationMode;   \
+    };                                                                        \
+    struct Markup {                                                           \
+        using XamlBindingHelper = xaml::Markup::XamlBindingHelper;            \
+        using XamlReader = xaml::Markup::XamlReader;                          \
+    };                                                                        \
+    struct Media {                                                            \
+        using Brush = xaml::Media::Brush;                                     \
+        using CompositeTransform = xaml::Media::CompositeTransform;           \
+        using GradientBrush = xaml::Media::GradientBrush;                     \
+        using IVisualTreeHelperStatics =                                      \
+            xaml::Media::IVisualTreeHelperStatics;                            \
+        using ImageBrush = xaml::Media::ImageBrush;                           \
+        using LinearGradientBrush = xaml::Media::LinearGradientBrush;         \
+        using LoadedImageSurface = xaml::Media::LoadedImageSurface;           \
+        using MatrixTransform = xaml::Media::MatrixTransform;                 \
+        using RotateTransform = xaml::Media::RotateTransform;                 \
+        using ScaleTransform = xaml::Media::ScaleTransform;                   \
+        using SkewTransform = xaml::Media::SkewTransform;                     \
+        using SolidColorBrush = xaml::Media::SolidColorBrush;                 \
+        using Transform = xaml::Media::Transform;                             \
+        using TransformGroup = xaml::Media::TransformGroup;                   \
+        using TranslateTransform = xaml::Media::TranslateTransform;           \
+        using VisualTreeHelper = xaml::Media::VisualTreeHelper;               \
+        using XamlCompositionBrushBase =                                      \
+            xaml::Media::XamlCompositionBrushBase;                            \
+        template <typename D>                                                 \
+        using XamlCompositionBrushBaseT =                                     \
+            xaml::Media::XamlCompositionBrushBaseT<D>;                        \
+        struct Animation {                                                    \
+            using ClockState = xaml::Media::Animation::ClockState;            \
+            using ObjectAnimationUsingKeyFrames =                             \
+                xaml::Media::Animation::ObjectAnimationUsingKeyFrames;        \
+            using Storyboard = xaml::Media::Animation::Storyboard;            \
+            using Timeline = xaml::Media::Animation::Timeline;                \
+            using TransitionCollection =                                      \
+                xaml::Media::Animation::TransitionCollection;                 \
+        };                                                                    \
+        struct Imaging {                                                      \
+            using BitmapCreateOptions =                                       \
+                xaml::Media::Imaging::BitmapCreateOptions;                    \
+            using BitmapImage = xaml::Media::Imaging::BitmapImage;            \
+            using DecodePixelType = xaml::Media::Imaging::DecodePixelType;    \
+        };                                                                    \
+    };                                                                        \
+    struct Shapes {                                                           \
+        using Shape = xaml::Shapes::Shape;                                    \
+    };                                                                        \
+    struct Composition {                                                      \
+        using CompositionBrush = composition::CompositionBrush;               \
+        using CompositionEffectSourceParameter =                              \
+            composition::CompositionEffectSourceParameter;                    \
+        using CompositionStretch = composition::CompositionStretch;           \
+        using CompositionSurfaceBrush = composition::CompositionSurfaceBrush; \
+        using Compositor = composition::Compositor;                           \
+    };
+
+// System XAML (Windows.UI.Xaml) with the WinUI 2 controls, used by the
+// taskbar.
+struct WinUI2 {
+    WH_XAML_TYPES(wux, winrt::Windows::UI::Composition)
+
+    struct muxc {
+        using ItemsRepeater = mux::Controls::ItemsRepeater;
+        using ItemsRepeaterElementClearingEventArgs =
+            mux::Controls::ItemsRepeaterElementClearingEventArgs;
+        using ItemsRepeaterElementPreparedEventArgs =
+            mux::Controls::ItemsRepeaterElementPreparedEventArgs;
+    };
+
+    using DispatcherQueue = winrt::Windows::System::DispatcherQueue;
+    using DispatcherQueueTimer = winrt::Windows::System::DispatcherQueueTimer;
+
+    // The prefix of the framework's type names, as in
+    // Windows.UI.Xaml.Controls.Grid.
+    static constexpr std::wstring_view kXamlNamespace = L"Windows.UI.Xaml.";
+
+    static constexpr GUID IID_IXamlDiagnosticsTestHooks = {
+        0x735941a2,
+        0x3ee3,
+        0x495a,
+        {0x8d, 0xa9, 0x97, 0x26, 0x27, 0x00, 0x30, 0x75}};
+
+    // {C85D8CC7-5463-40E8-A432-F5916B6427E5}
+    static constexpr CLSID CLSID_WindhawkTAP = {
+        0xc85d8cc7,
+        0x5463,
+        0x40e8,
+        {0xa4, 0x32, 0xf5, 0x91, 0x6b, 0x64, 0x27, 0xe5}};
+
+    static constexpr WCHAR kVisualDiagConnectionPrefix[] =
+        L"VisualDiagConnection";
+
+    static HMODULE GetXamlDiagnosticsModule() {
+        return LoadLibraryEx(L"Windows.UI.Xaml.dll", nullptr,
+                             LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+};
+
+#undef WH_XAML_TYPES
+
+////////////////////////////////////////////////////////////////////////////////
+// clang-format off
+
+#pragma region module_cpp
+
+#include <combaseapi.h>
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdll-attribute-on-redeclaration"
+
+__declspec(dllexport)
+_Use_decl_annotations_ STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv) try
+{
+    if (rclsid == WinUI2::CLSID_WindhawkTAP)
+    {
+        *ppv = nullptr;
+        return winrt::make<SimpleFactory<WindhawkTAP<WinUI2>>>().as(riid, ppv);
+    }
+    else
+    {
+        return CLASS_E_CLASSNOTAVAILABLE;
+    }
+}
+catch (...)
+{
+    HRESULT hr = winrt::to_hresult();
+    Wh_Log(L"Error %08X", hr);
+    return hr;
+}
+
+__declspec(dllexport)
+_Use_decl_annotations_ STDAPI DllCanUnloadNow()
+{
+    if (winrt::get_module_lock())
+    {
+        return S_FALSE;
+    }
+    else
+    {
+        return S_OK;
+    }
+}
+
+#pragma clang diagnostic pop
+
+#pragma endregion  // module_cpp
+
+// clang-format on
+////////////////////////////////////////////////////////////////////////////////
+
+////////////////////////////////////////////////////////////////////////////////
+// clang-format off
+// XamlBlurBrush.h
+template <typename WinUI>
+class XamlBlurBrush : public WinUI::Media::template XamlCompositionBrushBaseT<XamlBlurBrush<WinUI>>
+{
+    using Composition = WinUI::Composition;
+    using Controls = WinUI::Controls;
+    using DispatcherQueue = WinUI::DispatcherQueue;
+    using FrameworkElement = WinUI::FrameworkElement;
+    using Hosting = WinUI::Hosting;
+    using Markup = WinUI::Markup;
+    using Media = WinUI::Media;
+    using UIElement = WinUI::UIElement;
+
+public:
+    XamlBlurBrush(UIElement element,
+                  float blurAmount,
+                  winrt::Windows::UI::Color tint,
+                  std::optional<uint8_t> tintOpacity,
+                  winrt::hstring tintThemeResourceKey,
+                  std::optional<float> tintLuminosityOpacity,
+                  std::optional<float> tintSaturation,
+                  std::optional<float> noiseOpacity,
+                  std::optional<float> noiseDensity,
+                  std::optional<winrt::Windows::UI::Color> fallbackColor,
+                  winrt::hstring fallbackThemeResourceKey);
+    ~XamlBlurBrush();
+
+    void OnConnected();
+    void OnDisconnected();
+
+private:
+    void RefreshThemeTint();
+    void RefreshFallbackColor();
+    bool ShouldUseFallback() const;
+    void RefreshBrush();
+    Composition::CompositionBrush CreateEffectBrush();
+    Composition::CompositionBrush CreateFallbackBrush();
+
+    Composition::Compositor m_compositor;
+    float m_blurAmount;
+    winrt::Windows::UI::Color m_tint;
+    std::optional<uint8_t> m_tintOpacity;
+    winrt::hstring m_tintThemeResourceKey;
+    std::optional<float> m_tintLuminosityOpacity;
+    std::optional<float> m_tintSaturation;
+    std::optional<float> m_noiseOpacity;
+    std::optional<float> m_noiseDensity;
+    std::optional<winrt::Windows::UI::Color> m_fallbackColor;
+    winrt::hstring m_fallbackThemeResourceKey;
+    Media::SolidColorBrush m_proxyBrush{nullptr};
+    Media::SolidColorBrush m_fallbackProxyBrush{nullptr};
+    winrt::weak_ref<FrameworkElement> m_weakProxyElement;
+    winrt::hstring m_proxyKey;
+    winrt::hstring m_fallbackProxyKey;
+    winrt::Windows::UI::ViewManagement::UISettings m_uiSettings{nullptr};
+    winrt::event_token m_advancedEffectsEnabledChangedToken{};
+    winrt::event_token m_energySaverStatusChangedToken{};
+    DispatcherQueue m_dispatcher{nullptr};
+    HKEY m_powerKey{nullptr};
+    HANDLE m_regNotifyEvent{nullptr};
+    HANDLE m_regWaitHandle{nullptr};
+
+    static void CALLBACK OnEnergySaverRegistryChanged(PVOID context,
+                                                      BOOLEAN timerOrWaitFired);
+};
+
 ////////////////////////////////////////////////////////////////////////////////
 // XamlBlurBrush.cpp
-XamlBlurBrush::XamlBlurBrush(UIElement element,
+template <typename WinUI>
+XamlBlurBrush<WinUI>::XamlBlurBrush(UIElement element,
                              float blurAmount,
                              winrt::Windows::UI::Color tint,
                              std::optional<uint8_t> tintOpacity,
@@ -14365,8 +13358,8 @@ XamlBlurBrush::XamlBlurBrush(UIElement element,
                              winrt::hstring fallbackThemeResourceKey) :
     // A temporary element provides the compositor: a hand-off visual on
     // `element` stops a MenuFlyoutPresenter from receiving pointer input.
-    m_compositor(wuxh::ElementCompositionPreview::GetElementVisual(
-                     Controls::Canvas())
+    m_compositor(Hosting::ElementCompositionPreview::GetElementVisual(
+                     typename Controls::Canvas())
                      .Compositor()),
     m_blurAmount(blurAmount),
     m_tint(tint),
@@ -14379,7 +13372,7 @@ XamlBlurBrush::XamlBlurBrush(UIElement element,
     m_fallbackColor(fallbackColor),
     m_fallbackThemeResourceKey(std::move(fallbackThemeResourceKey))
 {
-    auto fe = element.try_as<FrameworkElement>();
+    auto fe = element.template try_as<FrameworkElement>();
 
     auto createProxy = [&](winrt::hstring const& themeResourceKey)
         -> Media::SolidColorBrush
@@ -14397,7 +13390,7 @@ XamlBlurBrush::XamlBlurBrush(UIElement element,
         try
         {
             return Markup::XamlReader::Load(winrt::hstring(xaml))
-                .try_as<Media::SolidColorBrush>();
+                .template try_as<typename Media::SolidColorBrush>();
         }
         catch (winrt::hresult_error const& ex)
         {
@@ -14429,7 +13422,7 @@ XamlBlurBrush::XamlBlurBrush(UIElement element,
         {
             m_proxyBrush.RegisterPropertyChangedCallback(
                 Media::SolidColorBrush::ColorProperty(),
-                [weakThis = get_weak()](auto&&, auto&&)
+                [weakThis = this->get_weak()](auto&&, auto&&)
                 {
                     if (auto self = weakThis.get())
                     {
@@ -14464,7 +13457,7 @@ XamlBlurBrush::XamlBlurBrush(UIElement element,
         {
             m_fallbackProxyBrush.RegisterPropertyChangedCallback(
                 Media::SolidColorBrush::ColorProperty(),
-                [weakThis = get_weak()](auto&&, auto&&)
+                [weakThis = this->get_weak()](auto&&, auto&&)
                 {
                     if (auto self = weakThis.get())
                     {
@@ -14478,7 +13471,7 @@ XamlBlurBrush::XamlBlurBrush(UIElement element,
     if (m_fallbackColor || !m_fallbackThemeResourceKey.empty())
     {
         m_dispatcher =
-            winrt::Windows::System::DispatcherQueue::GetForCurrentThread();
+            DispatcherQueue::GetForCurrentThread();
 
         try
         {
@@ -14486,7 +13479,7 @@ XamlBlurBrush::XamlBlurBrush(UIElement element,
             auto dispatcher = m_dispatcher;
             m_advancedEffectsEnabledChangedToken =
                 m_uiSettings.AdvancedEffectsEnabledChanged(
-                    [weakThis = get_weak(), dispatcher](auto&&, auto&&)
+                    [weakThis = this->get_weak(), dispatcher](auto&&, auto&&)
                     {
                         dispatcher.TryEnqueue([weakThis]
                         {
@@ -14500,7 +13493,7 @@ XamlBlurBrush::XamlBlurBrush(UIElement element,
             m_energySaverStatusChangedToken =
                 winrt::Windows::System::Power::PowerManager::
                     EnergySaverStatusChanged(
-                        [weakThis = get_weak(), dispatcher](auto&&, auto&&)
+                        [weakThis = this->get_weak(), dispatcher](auto&&, auto&&)
                         {
                             dispatcher.TryEnqueue([weakThis]
                             {
@@ -14572,7 +13565,8 @@ XamlBlurBrush::XamlBlurBrush(UIElement element,
     }
 }
 
-void CALLBACK XamlBlurBrush::OnEnergySaverRegistryChanged(PVOID context,
+template <typename WinUI>
+void CALLBACK XamlBlurBrush<WinUI>::OnEnergySaverRegistryChanged(PVOID context,
                                                           BOOLEAN)
 {
     auto* self = static_cast<XamlBlurBrush*>(context);
@@ -14599,7 +13593,8 @@ void CALLBACK XamlBlurBrush::OnEnergySaverRegistryChanged(PVOID context,
     }
 }
 
-XamlBlurBrush::~XamlBlurBrush()
+template <typename WinUI>
+XamlBlurBrush<WinUI>::~XamlBlurBrush()
 {
     // Tear down the registry watch first so no more callbacks can fire while
     // we close the underlying handles.
@@ -14667,24 +13662,27 @@ XamlBlurBrush::~XamlBlurBrush()
     }
 }
 
-void XamlBlurBrush::OnConnected()
+template <typename WinUI>
+void XamlBlurBrush<WinUI>::OnConnected()
 {
-    if (!CompositionBrush())
+    if (!this->CompositionBrush())
     {
         RefreshThemeTint();
         RefreshFallbackColor();
 
-        CompositionBrush(ShouldUseFallback() ? CreateFallbackBrush()
+        this->CompositionBrush(ShouldUseFallback() ? CreateFallbackBrush()
                                              : CreateEffectBrush());
     }
 }
 
-wuc::CompositionBrush XamlBlurBrush::CreateFallbackBrush()
+template <typename WinUI>
+auto XamlBlurBrush<WinUI>::CreateFallbackBrush() -> Composition::CompositionBrush
 {
     return m_compositor.CreateColorBrush(m_fallbackColor.value_or(m_tint));
 }
 
-wuc::CompositionBrush XamlBlurBrush::CreateEffectBrush()
+template <typename WinUI>
+auto XamlBlurBrush<WinUI>::CreateEffectBrush() -> Composition::CompositionBrush
 {
     auto backdropBrush = m_compositor.CreateBackdropBrush();
 
@@ -14695,7 +13693,7 @@ wuc::CompositionBrush XamlBlurBrush::CreateEffectBrush()
 
     // 1. Blur
     auto blurEffect = winrt::make_self<GaussianBlurEffect>();
-    blurEffect->Source = wuc::CompositionEffectSourceParameter(L"backdrop");
+    blurEffect->Source = typename Composition::CompositionEffectSourceParameter(L"backdrop");
     blurEffect->BlurAmount = m_blurAmount;
     blurEffect->Name(L"BlurEffect");
 
@@ -14747,7 +13745,7 @@ wuc::CompositionBrush XamlBlurBrush::CreateEffectBrush()
 
     // 4. Noise overlay (optional) - procedural tiled noise with adjustable
     // density and opacity.
-    wuc::CompositionSurfaceBrush noiseBrush{nullptr};
+    typename Composition::CompositionSurfaceBrush noiseBrush{nullptr};
     if (m_noiseOpacity && *m_noiseOpacity > 0.0f)
     {
         float density = m_noiseDensity.value_or(1.0f);
@@ -14756,12 +13754,12 @@ wuc::CompositionBrush XamlBlurBrush::CreateEffectBrush()
         auto surface =
             Media::LoadedImageSurface::StartLoadFromStream(stream);
         noiseBrush = m_compositor.CreateSurfaceBrush(surface);
-        noiseBrush.Stretch(wuc::CompositionStretch::None);
+        noiseBrush.Stretch(Composition::CompositionStretch::None);
 
         // Tile via border effect (wrap mode).
         auto borderEffect = winrt::make_self<BorderEffect>();
         borderEffect->Source =
-            wuc::CompositionEffectSourceParameter(L"NoiseSource");
+            typename Composition::CompositionEffectSourceParameter(L"NoiseSource");
 
         // Scale all channels by opacity for premultiplied blending.
         float nOp = std::clamp(*m_noiseOpacity, 0.0f, 1.0f);
@@ -14808,16 +13806,18 @@ wuc::CompositionBrush XamlBlurBrush::CreateEffectBrush()
     return brush;
 }
 
-void XamlBlurBrush::OnDisconnected()
+template <typename WinUI>
+void XamlBlurBrush<WinUI>::OnDisconnected()
 {
-    if (const auto brush = CompositionBrush())
+    if (const auto brush = this->CompositionBrush())
     {
         brush.Close();
-        CompositionBrush(nullptr);
+        this->CompositionBrush(nullptr);
     }
 }
 
-void XamlBlurBrush::RefreshThemeTint()
+template <typename WinUI>
+void XamlBlurBrush<WinUI>::RefreshThemeTint()
 {
     if (!m_proxyBrush)
     {
@@ -14831,7 +13831,8 @@ void XamlBlurBrush::RefreshThemeTint()
     }
 }
 
-void XamlBlurBrush::RefreshFallbackColor()
+template <typename WinUI>
+void XamlBlurBrush<WinUI>::RefreshFallbackColor()
 {
     if (!m_fallbackProxyBrush)
     {
@@ -14841,7 +13842,8 @@ void XamlBlurBrush::RefreshFallbackColor()
     m_fallbackColor = m_fallbackProxyBrush.Color();
 }
 
-bool XamlBlurBrush::ShouldUseFallback() const
+template <typename WinUI>
+bool XamlBlurBrush<WinUI>::ShouldUseFallback() const
 {
     if (!m_fallbackColor && m_fallbackThemeResourceKey.empty())
     {
@@ -14899,18 +13901,1265 @@ bool XamlBlurBrush::ShouldUseFallback() const
     return energySaverActive || advancedEffectsOff;
 }
 
-void XamlBlurBrush::RefreshBrush()
+template <typename WinUI>
+void XamlBlurBrush<WinUI>::RefreshBrush()
 {
-    if (const auto brush = CompositionBrush())
+    if (const auto brush = this->CompositionBrush())
     {
         brush.Close();
-        CompositionBrush(nullptr);
+        this->CompositionBrush(nullptr);
         OnConnected();
     }
 }
 
 // clang-format on
 ////////////////////////////////////////////////////////////////////////////////
+
+// The styling engine, for the XAML framework which WinUI describes.
+template <typename WinUI>
+struct Styler {
+    using Application = WinUI::Application;
+    using CornerRadius = WinUI::CornerRadius;
+    using DependencyObject = WinUI::DependencyObject;
+    using DependencyProperty = WinUI::DependencyProperty;
+    using ExceptionRoutedEventArgs = WinUI::ExceptionRoutedEventArgs;
+    using FocusState = WinUI::FocusState;
+    using FrameworkElement = WinUI::FrameworkElement;
+    using FrameworkTemplate = WinUI::FrameworkTemplate;
+    using GridLength = WinUI::GridLength;
+    using GridUnitType = WinUI::GridUnitType;
+    using PropertyMetadata = WinUI::PropertyMetadata;
+    using PropertyPath = WinUI::PropertyPath;
+    using ResourceDictionary = WinUI::ResourceDictionary;
+    using RoutedEventArgs = WinUI::RoutedEventArgs;
+    using Setter = WinUI::Setter;
+    using SetterBase = WinUI::SetterBase;
+    using SizeChangedEventArgs = WinUI::SizeChangedEventArgs;
+    using Style = WinUI::Style;
+    using Thickness = WinUI::Thickness;
+    using UIElement = WinUI::UIElement;
+    using Visibility = WinUI::Visibility;
+    using VisualState = WinUI::VisualState;
+    using VisualStateChangedEventArgs = WinUI::VisualStateChangedEventArgs;
+    using VisualStateGroup = WinUI::VisualStateGroup;
+    using VisualStateManager = WinUI::VisualStateManager;
+    using XamlRoot = WinUI::XamlRoot;
+    using Automation = WinUI::Automation;
+    using Controls = WinUI::Controls;
+    using Data = WinUI::Data;
+    using Hosting = WinUI::Hosting;
+    using Input = WinUI::Input;
+    using Markup = WinUI::Markup;
+    using Media = WinUI::Media;
+    using Shapes = WinUI::Shapes;
+    using muxc = WinUI::muxc;
+    using DispatcherQueue = WinUI::DispatcherQueue;
+    using DispatcherQueueTimer = WinUI::DispatcherQueueTimer;
+    using VisualTreeWatcher = ::VisualTreeWatcher<WinUI>;
+    using XamlBlurBrush = ::XamlBlurBrush<WinUI>;
+
+    static inline std::atomic<bool> g_initialized;
+    static inline thread_local bool g_initializedForThread;
+
+    using PropertyKeyValue =
+        std::pair<DependencyProperty, winrt::Windows::Foundation::IInspectable>;
+
+    using PropertyValuesUnresolved =
+        std::vector<std::pair<std::wstring, std::wstring>>;
+    using PropertyValues = std::vector<PropertyKeyValue>;
+    // Nullopt once resolving has failed, which no element matches.
+    using PropertyValuesMaybeUnresolved =
+        std::variant<PropertyValuesUnresolved, std::optional<PropertyValues>>;
+
+    struct ElementMatcher {
+        enum class Kind {
+            Element,   // Normal element matcher.
+            Wildcard,  // '*': matches zero or more intermediate ancestors.
+            Root,      // ':root': asserts the next element has no parent.
+        };
+        Kind kind = Kind::Element;
+        std::wstring type;
+        std::wstring name;
+        std::optional<std::wstring> visualStateGroupName;
+        int oneBasedIndex = 0;
+        PropertyValuesMaybeUnresolved propertyValues;
+    };
+
+    // A `Property[@VisualState][:]=value` rule that sets a control property.
+    // `value` may contain `{{...}}` placeholders, in which case `isDynamic()`
+    // returns true and the rule is re-resolved on every apply.
+    struct ValueRule {
+        std::wstring propertyName;
+        std::wstring visualState;
+        std::wstring value;
+        bool isXamlValue = false;
+
+        bool isDynamic() const {
+            return value.find(L"{{") != std::wstring::npos;
+        }
+    };
+
+    // A `Property=>VarName` rule that observes a control property and writes
+    // its current value into the named mod-global style variable.
+    struct CaptureRule {
+        std::wstring propertyName;
+        std::wstring varName;
+    };
+
+    // Parsed-but-not-yet-resolved rules for one target. Captures and
+    // value-rules are intentionally split: they live in different fields of
+    // `ResolvedRules` post-resolution, and the parser already validates that
+    // captures cannot carry `:=` or `@VisualState`.
+    struct UnresolvedRules {
+        std::vector<ValueRule> valueRules;
+        std::vector<CaptureRule> captureRules;
+    };
+
+    struct XamlBlurBrushParams {
+        float blurAmount;
+        winrt::Windows::UI::Color tint;
+        std::optional<uint8_t> tintOpacity;
+        std::wstring tintThemeResourceKey;  // Empty if not from ThemeResource
+        std::optional<float> tintLuminosityOpacity;
+        std::optional<float> tintSaturation;
+        std::optional<float> noiseOpacity;
+        std::optional<float> noiseDensity;
+        std::optional<winrt::Windows::UI::Color> fallbackColor;
+        // Empty if not from ThemeResource
+        std::wstring fallbackThemeResourceKey;
+    };
+
+    // Holds the raw rule body for a style whose value depends on `{{...}}`
+    // substitutions. Re-resolved on every apply and on every variable change.
+    // `propertyName` is kept alongside the value because Windows.UI.Xaml's
+    // DependencyProperty does not expose its name, and the re-resolution path
+    // needs to feed the name back to the XAML parser.
+    struct DynamicStyleTemplate {
+        std::wstring propertyName;
+        std::wstring rawValue;
+        bool isXamlValue = false;
+    };
+
+    // Tagged value for one (property, visualState) cell of PropertyOverrides.
+    // Possible states:
+    // - IInspectable        : fully resolved WinRT value (literal or static
+    // XAML).
+    //                         Apply directly via SetValue.
+    // - XamlBlurBrushParams : parsed `<WindhawkBlur .../>` parameters. The
+    // brush
+    //                         instance is constructed at apply time (needs the
+    //                         live UIElement).
+    // - DynamicStyleTemplate: rule body contains `{{...}}` substitutions.
+    //                         Re-resolved on every apply and on every variable
+    //                         change. This arm appears only inside
+    //                         PropertyOverrides cells; it is never stored in
+    //                         ElementPropertyCustomizationState::customValue
+    //                         (see notes there).
+    using PropertyOverrideValue =
+        std::variant<winrt::Windows::Foundation::IInspectable,
+                     XamlBlurBrushParams,
+                     DynamicStyleTemplate>;
+
+    // Property -> visual state -> value.
+    using PropertyOverrides = std::unordered_map<
+        DependencyProperty,
+        std::unordered_map<std::wstring, PropertyOverrideValue>>;
+
+    // Resolved counterpart to CaptureRule: the property name string has been
+    // turned into an actual DependencyProperty by the XAML parser, so the apply
+    // path can call RegisterPropertyChangedCallback / GetValue directly without
+    // re-resolving on every use.
+    struct CaptureSpec {
+        DependencyProperty property{nullptr};
+        std::wstring varName;
+    };
+
+    // Property -> visual state -> setter XAML.
+    using PropertyOverrideSetters =
+        std::unordered_map<DependencyProperty,
+                           std::unordered_map<std::wstring, std::wstring>>;
+
+    struct ResolvedRules {
+        PropertyOverrides propertyOverrides;
+        // Setters of the values in propertyOverrides that are objects, other
+        // than ones from resources. Each element gets its own instance parsed
+        // from them: an element or a geometry can't be shared, and a template
+        // animating a shared object, e.g. a brush's color, would change it for
+        // every element.
+        PropertyOverrideSetters elementInstanceSetters;
+        std::vector<CaptureSpec> captures;
+        // Whether this target consumes style variables. Lets
+        // ApplyCustomizations skip the visual-tree bookkeeping that only
+        // variable users need.
+        bool hasDynamicValues = false;
+    };
+
+    using PropertyOverridesMaybeUnresolved =
+        std::variant<UnresolvedRules, ResolvedRules>;
+
+    // A `{{Var}}` reference resolved for one consuming property. The owner lets
+    // a value change on some other capture of the same name be skipped.
+    struct StyleVariableDependency {
+        std::wstring name;
+        ElementId owner =
+            ElementId::None;  // None when the variable was undefined
+    };
+
+    // Interned node of an element's visual-tree spine. Nodes are shared by
+    // every tracked element under the same ancestor, so the pool holds one node
+    // per distinct ancestor rather than a full path per element. Once a node
+    // exists its `parent` and `depth` are final; an element that is later
+    // reparented keeps the spine it was first seen with, and only the nodes of
+    // a spine interned before its root object was attached (see
+    // GetOrCreateElementTreeNode) are ever replaced.
+    struct ElementTreeNode {
+        // A node can outlive the object it describes -- descendant nodes and
+        // not-yet-cleaned-up ElementCustomizationState entries keep it alive --
+        // so this is what proves a pool hit isn't a recycled address.
+        winrt::weak_ref<DependencyObject> ref;
+        std::shared_ptr<ElementTreeNode> parent;
+        uint32_t depth = 0;
+        // The depth-0 node this spine hangs from, `this` for a root itself. The
+        // parent chain keeps it alive, so a raw pointer is enough.
+        ElementTreeNode* root = nullptr;
+    };
+
+    // Keyed by the object's IUnknown pointer: COM only guarantees a stable
+    // pointer for that interface, and the same element is reached both as a
+    // FrameworkElement and as a VisualTreeHelper::GetParent result.
+    static inline thread_local std::
+        unordered_map<void*, std::weak_ptr<ElementTreeNode>>
+            g_elementTreeNodes;
+
+    // Expired pool entries are reaped once the map grows past this, which is
+    // then set to twice the surviving size, making the sweep amortized O(1).
+    static inline thread_local size_t g_elementTreeNodesReapThreshold = 64;
+
+    static void* ElementIdentityKey(DependencyObject const& object) {
+        return winrt::get_abi(
+            object.template as<winrt::Windows::Foundation::IUnknown>());
+    }
+
+    // A depth-0 node is a placeholder root until proven otherwise: if its
+    // object has since gained a parent, the spine was interned before that
+    // object was attached and stops short of the real root. Asked of any node
+    // on the spine, not just of the root itself, so that a descendant interned
+    // through a placeholder root is repaired too.
+    static bool IsStaleSpine(ElementTreeNode const& node) {
+        auto object = node.root->ref.get();
+        return object && Media::VisualTreeHelper::GetParent(object);
+    }
+
+    // Fetch (or build) the spine node for `object`. Uses
+    // VisualTreeHelper::GetParent rather than Parent(), same reason as in
+    // FindElementPropertyOverrides. Returns nullptr if a node can't be built,
+    // leaving callers with no proximity information rather than a wrong answer.
+    static std::shared_ptr<ElementTreeNode> GetOrCreateElementTreeNode(
+        DependencyObject object) {
+        if (!object) {
+            return nullptr;
+        }
+
+        std::shared_ptr<ElementTreeNode> node;
+
+        // Ancestors still lacking a node, innermost first. The walk stops at
+        // the first ancestor that is already interned, so a new sibling of an
+        // already-seen element costs one GetParent call.
+        std::vector<DependencyObject> missing;
+
+        try {
+            for (auto iter = object; iter;
+                 iter = Media::VisualTreeHelper::GetParent(iter)) {
+                auto key = ElementIdentityKey(iter);
+
+                if (auto it = g_elementTreeNodes.find(key);
+                    it != g_elementTreeNodes.end()) {
+                    auto existing = it->second.lock();
+                    // A weak_ref never resolves to an object other than its
+                    // own, so a live ref proves this address hasn't been
+                    // recycled since.
+                    if (!existing || !existing->ref.get()) {
+                        Wh_Log(
+                            L"Replacing stale tree node for a reused address");
+                        g_elementTreeNodes.erase(it);
+                    } else if (!IsStaleSpine(*existing)) {
+                        node = std::move(existing);
+                        break;
+                    } else {
+                        // Drop the node and keep walking: the ancestors above
+                        // it are stale for the same reason, up to the
+                        // placeholder root, above which the real spine gets
+                        // built. A stale shared_ptr already cached elsewhere
+                        // (see EnsureElementTreeNode) is refreshed the same way
+                        // on its own next use, so no element is stuck
+                        // unrankable.
+                        Wh_Log(
+                            L"Rebuilding tree node interned before attachment");
+                        g_elementTreeNodes.erase(it);
+                    }
+                }
+
+                missing.push_back(iter);
+            }
+
+            for (auto it = missing.rbegin(); it != missing.rend(); ++it) {
+                auto fresh = std::make_shared<ElementTreeNode>();
+                fresh->ref = *it;
+                fresh->depth = node ? node->depth + 1 : 0;
+                fresh->root = node ? node->root : fresh.get();
+                fresh->parent = std::move(node);
+                g_elementTreeNodes[ElementIdentityKey(*it)] = fresh;
+                node = std::move(fresh);
+            }
+        } catch (winrt::hresult_error const& ex) {
+            Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+            return nullptr;
+        }
+
+        return node;
+    }
+
+    static void ReapElementTreeNodesIfNeeded() {
+        if (g_elementTreeNodes.size() < g_elementTreeNodesReapThreshold) {
+            return;
+        }
+
+        std::erase_if(g_elementTreeNodes,
+                      [](const auto& item) { return item.second.expired(); });
+        g_elementTreeNodesReapThreshold =
+            std::max<size_t>(64, g_elementTreeNodes.size() * 2);
+    }
+
+    // Depth of the lowest common ancestor of two spine nodes, or -1 when they
+    // have none (separate visual trees, or a node that couldn't be built). A
+    // node counts as its own ancestor, so an element on the other's parent
+    // chain scores its own depth -- the deepest score that element can reach.
+    static int ElementTreeLcaDepth(ElementTreeNode const* a,
+                                   ElementTreeNode const* b) {
+        if (!a || !b) {
+            return -1;
+        }
+
+        while (a->depth > b->depth) {
+            a = a->parent.get();
+        }
+        while (b->depth > a->depth) {
+            b = b->parent.get();
+        }
+
+        while (a != b) {
+            a = a->parent.get();
+            b = b->parent.get();
+            if (!a || !b) {
+                return -1;
+            }
+        }
+
+        return static_cast<int>(a->depth);
+    }
+
+    struct ElementCustomizationRules {
+        ElementMatcher elementMatcher;
+        std::vector<ElementMatcher> parentElementMatchers;
+        PropertyOverridesMaybeUnresolved propertyOverrides;
+    };
+
+    static inline thread_local std::vector<ElementCustomizationRules>
+        g_elementsCustomizationRules;
+
+    // A property's pre-style value, and how it was set when that was through a
+    // binding, which writing the value back would replace for good.
+    struct OriginalValue {
+        winrt::Windows::Foundation::IInspectable value;
+        Data::BindingBase binding{nullptr};
+        // A TemplateBinding to the templated parent's property of the same
+        // name, which reads back as nothing and can't be set again.
+        bool templateBound = false;
+    };
+
+    struct ElementPropertyCustomizationState {
+        std::optional<OriginalValue> originalValue;
+        // The most recently applied value, re-pushed by the per-DP property-
+        // changed callback when something external (animation, system Setter)
+        // overrides it. Although PropertyOverrideValue's variant declares a
+        // DynamicStyleTemplate arm, customValue here is always either
+        // IInspectable or XamlBlurBrushParams in practice -- dynamic styles get
+        // resolved into one of those before being stored, and the source
+        // template lives separately in `dynamicTemplate` below.
+        std::optional<PropertyOverrideValue> customValue;
+        // The value SetOrClearValue wrote for customValue, or XAML's animation
+        // copy of it, which is what a write by something else is told apart
+        // from.
+        winrt::Windows::Foundation::IInspectable lastAppliedValue{nullptr};
+        int64_t propertyChangedToken = 0;
+        // Source template for dynamic styles whose value contains `{{...}}`
+        // substitutions; re-evaluated whenever a referenced variable changes,
+        // with the resolved result written back into `customValue`. Empty for
+        // static styles.
+        std::optional<DynamicStyleTemplate> dynamicTemplate;
+        // Style variables this property's value depends on, each with the
+        // capture that supplied it. Populated alongside `dynamicTemplate`;
+        // empty for static styles.
+        std::vector<StyleVariableDependency> variableDependencies;
+        // Makes this property re-resolve on any change to any of its variables:
+        // expansion aborts at the first failure, so the names past that point
+        // have no recorded owner and a targeted propagation would never reach
+        // them.
+        bool lastResolveFailed = false;
+    };
+
+    struct CapturePropertyCustomizationState {
+        std::wstring varName;
+        int64_t propertyChangedToken = 0;
+    };
+
+    struct ElementCustomizationStateForVisualStateGroup {
+        std::unordered_map<DependencyProperty,
+                           ElementPropertyCustomizationState>
+            propertyCustomizationStates;
+        winrt::event_token visualStateGroupCurrentStateChangedToken;
+    };
+
+    struct StyleVariableState;
+
+    struct ElementCustomizationState {
+        // Held for as long as the state is, as is each visual state group
+        // below: what is registered on them can only be unregistered through
+        // them.
+        FrameworkElement element{nullptr};
+
+        // The registry of the XamlRoot the element was matched in, which it can
+        // leave before its state is cleaned up.
+        std::shared_ptr<StyleVariableState> styleVariableState;
+
+        // Scores how close each capture of a style variable is to this element.
+        // Only built for elements that capture or consume a variable.
+        std::shared_ptr<ElementTreeNode> treeNode;
+
+        // Capture state lives at the element level: capture rules (`Prop=>Var`)
+        // are intentionally not visual-state-aware (the parser rejects
+        // `@VisualState` on them), and a single element observed by multiple
+        // targets with different VSGs should still only register one
+        // RegisterPropertyChangedCallback per DP and one SizeChanged
+        // subscription.
+        std::unordered_map<DependencyProperty,
+                           CapturePropertyCustomizationState>
+            captureCustomizationStates;
+
+        // ActualWidth/ActualHeight (and other layout-driven DPs) do not fire
+        // RegisterPropertyChangedCallback on UWP, so any element with capture
+        // rules also subscribes to `FrameworkElement.SizeChanged` to pick up
+        // size changes.
+        winrt::event_token captureSizeChangedToken;
+
+        // The group is null for rules without one. The callbacks registered for
+        // a group find its state gone if they outlive it, and keep it alive
+        // while they run, since applying a value can tear it down.
+        std::list<std::pair<
+            VisualStateGroup,
+            std::shared_ptr<ElementCustomizationStateForVisualStateGroup>>>
+            perVisualStateGroup;
+
+        // Set while the styles wait for the element's first measure, see
+        // WaitForMeasureToApplyCustomizations.
+        FrameworkElement::Loading_revoker loadingRevoker;
+        FrameworkElement::Loading_revoker parentLoadingRevoker;
+        std::wstring waitingFallbackClassName;
+    };
+
+    static inline thread_local std::unordered_map<ElementId,
+                                                  ElementCustomizationState>
+        g_elementsCustomizationState;
+
+    // Empties a thread local container and frees its storage, which clear()
+    // keeps. A thread local isn't destroyed when the module is unloaded while
+    // its thread lives on, so what it still holds then is leaked.
+    template <typename T>
+    static void ResetThreadLocal(T& container) {
+        container = T{};
+    }
+
+    // A handle is an address, so a destroyed element can be replaced by one
+    // reporting the same handle, and an entry made for that predecessor must
+    // not name the new one. An entry holds its element until the diagnostics
+    // are made to release it, which never happens while the mod has state which
+    // needs it held, and only a weak reference after that. The weak reference
+    // isn't relied on any sooner: a XAML one stops resolving once the element's
+    // reference count drops to zero, even if the element survives that, as
+    // reported elements were seen to do.
+    struct ElementIdEntry {
+        ElementId id = ElementId::None;
+        wf::IInspectable element{nullptr};
+        winrt::weak_ref<wf::IInspectable> weakElement;
+    };
+
+    static inline thread_local std::unordered_map<InstanceHandle,
+                                                  ElementIdEntry>
+        g_elementIds;
+    static inline thread_local uint64_t g_lastElementId;
+
+    static bool ElementIdEntryNames(ElementIdEntry const& entry,
+                                    wf::IInspectable const& element) {
+        return entry.element ? entry.element == element
+                             : entry.weakElement.get() == element;
+    }
+
+    static ElementId GetOrCreateElementId(InstanceHandle handle,
+                                          wf::IInspectable const& element) {
+        if (!handle || !element) {
+            return ElementId::None;
+        }
+
+        auto& entry = g_elementIds[handle];
+        if (entry.id == ElementId::None ||
+            !ElementIdEntryNames(entry, element)) {
+            // A predecessor the diagnostics released reported no removal.
+            if (entry.id != ElementId::None) {
+                CleanupCustomizations(entry.id);
+            }
+
+            entry.id = static_cast<ElementId>(++g_lastElementId);
+
+            winrt::weak_ref<wf::IInspectable> weakElement;
+            try {
+                weakElement = TryMakeWeak(element);
+            } catch (winrt::hresult_error const& ex) {
+                Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+            }
+
+            entry.weakElement = std::move(weakElement);
+        }
+
+        entry.element = element;
+        return entry.id;
+    }
+
+    // By handle alone, for the element which is being reported as removed: it
+    // is the element the entry was made for, and a stale entry names something
+    // already destroyed, whose state is due for teardown either way.
+    static ElementId FindElementId(InstanceHandle handle) {
+        auto it = g_elementIds.find(handle);
+        return it != g_elementIds.end() ? it->second.id : ElementId::None;
+    }
+
+    static void ForgetElementId(InstanceHandle handle) {
+        g_elementIds.erase(handle);
+    }
+
+    // For an element the diagnostics were just made to release. The entry
+    // stays, weakly, for as long as the element lives on.
+    static void ReleaseElementIdEntry(InstanceHandle handle) {
+        auto it = g_elementIds.find(handle);
+        if (it == g_elementIds.end()) {
+            return;
+        }
+
+        it->second.element = nullptr;
+        if (!it->second.weakElement.get()) {
+            ElementId elementId = it->second.id;
+            g_elementIds.erase(it);
+            CleanupCustomizations(elementId);
+        }
+    }
+
+    // For an element about to get state that holds it. No removal is reported
+    // for an element the diagnostics were made to release, so that state would
+    // hold it for good, and the diagnostics are made to hold it again.
+    static void EnsureElementHeld(wf::IInspectable const& element) {
+        InstanceHandle handle;
+        try {
+            handle = HandleFromInspectable(element);
+        } catch (winrt::hresult_error const& ex) {
+            Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+            return;
+        }
+
+        auto it = g_elementIds.find(handle);
+        if (it == g_elementIds.end() || it->second.element ||
+            !ElementIdEntryNames(it->second, element)) {
+            return;
+        }
+
+        auto visualTreeWatcher = GetVisualTreeWatcher<WinUI>();
+        if (!visualTreeWatcher ||
+            !visualTreeWatcher->TakeDiagnosticsReference(element)) {
+            return;
+        }
+
+        Wh_Log(L"Holding released element %llu",
+               static_cast<uint64_t>(it->second.id));
+        it->second.element = element;
+    }
+
+    // Dead entries are reaped once the map grows past this, which is then set
+    // to twice the surviving size, making the sweep amortized O(1).
+    static inline thread_local size_t g_elementIdsReapThreshold = 64;
+
+    // An element whose diagnostics reference was handed back is destroyed
+    // without a removal being reported for it, so what the mod keys by that
+    // element has to be found rather than told. A released entry whose weak
+    // reference no longer resolves names such an element, and is torn down the
+    // way its removal would have.
+    static void ReapDeadElementIdsIfNeeded() {
+        if (g_elementIds.size() < g_elementIdsReapThreshold) {
+            return;
+        }
+
+        // Collected before anything is torn down: CleanupCustomizations runs
+        // XAML work which can re-enter ApplyCustomizations and rehash the map.
+        std::vector<std::pair<InstanceHandle, ElementId>> dead;
+        for (const auto& [handle, entry] : g_elementIds) {
+            if (!entry.element && !entry.weakElement.get()) {
+                dead.push_back({handle, entry.id});
+            }
+        }
+
+        if (!dead.empty()) {
+            Wh_Log(L"Reaping %zu of %zu element ids", dead.size(),
+                   g_elementIds.size());
+        }
+
+        for (const auto& [handle, elementId] : dead) {
+            CleanupCustomizations(elementId);
+            g_elementIds.erase(handle);
+        }
+
+        g_elementIdsReapThreshold =
+            std::max<size_t>(64, g_elementIds.size() * 2);
+    }
+
+    // The element's spine node. An element can be matched before its subtree is
+    // attached, in which case the eager build in ApplyCustomizations interns a
+    // spine that stops at a placeholder root; re-checked on every use so it's
+    // rebuilt once the subtree is actually in the tree.
+    static ElementTreeNode* EnsureElementTreeNode(
+        ElementCustomizationState& elementCustomizationState) {
+        if (!elementCustomizationState.treeNode ||
+            IsStaleSpine(*elementCustomizationState.treeNode)) {
+            elementCustomizationState.treeNode =
+                GetOrCreateElementTreeNode(elementCustomizationState.element);
+        }
+
+        return elementCustomizationState.treeNode.get();
+    }
+
+    // Mod-global style variable registry. Populated by `Property=>VarName`
+    // capture rules and consumed by `{{VarName}}` substitutions in other
+    // styles. Every capturing element gets its own entry, so a name stays
+    // defined until its last capture goes away, and a consumer reading the name
+    // resolves to whichever capture is closest to it in the visual tree.
+    struct StyleVariableValue {
+        std::wstring stringForm;  // invariant-formatted text representation
+        std::optional<double> numeric;  // only present when source was numeric
+        // True for primitive captures whose `stringForm` is meaningful to
+        // insert verbatim into a XAML attribute (numeric, boolean, string).
+        // False for opaque types -- their stringForm is the captured class
+        // name, kept only for diagnostics; bare-identifier substitution skips
+        // such variables.
+        bool substitutable = false;
+    };
+
+    // One element's capture of a variable. FindElementPropertyOverrides dedupes
+    // captures by name, so (name, elementId) identifies an entry.
+    struct StyleVariableCapture {
+        ElementId elementId;
+        StyleVariableValue value;
+    };
+
+    struct StyleVariableConsumer {
+        ElementId elementId;
+        DependencyProperty property{nullptr};
+        // Each consumer remembers its own fallbackClassName so that propagation
+        // can re-resolve dynamic styles using the consumer's match-site
+        // context, not the (potentially different) capturer's.
+        std::wstring fallbackClassName;
+    };
+
+    // Per-XamlRoot scope for the style variable registry. Multiple taskbars on
+    // one UI thread each have their own XamlRoot; keying by XamlRoot prevents
+    // `Property=>Var` captures on one taskbar from being substituted into
+    // `{{Var}}` on another. An entry is kept for as long as the state of an
+    // element matched in it, and the callbacks registered on such an element
+    // find it gone if they outlive it. std::list keeps a walk over the entries
+    // valid when a re-entrant lookup adds one.
+    struct StyleVariableState
+        : std::enable_shared_from_this<StyleVariableState> {
+        // Weak: the last reference to a XamlRoot can shut down the XAML core,
+        // which mustn't happen from TLS destructors, under the loader lock.
+        winrt::weak_ref<XamlRoot> xamlRoot;
+        std::unordered_map<std::wstring, std::vector<StyleVariableCapture>>
+            variables;
+        std::unordered_map<std::wstring, std::vector<StyleVariableConsumer>>
+            consumers;
+        // How many entries the two maps above hold for each element. They're
+        // keyed by variable name, so without this, asking whether an element
+        // appears in either of them means walking every name.
+        std::unordered_map<ElementId, size_t> elementRefs;
+        // Elements whose captures are out of `variables` while they sit in a
+        // recycled repeater item. See RefreshRecycledItemCaptures.
+        std::unordered_set<ElementId> withdrawnCaptureOwners;
+    };
+
+    static void AddStyleVariableElementRef(StyleVariableState* state,
+                                           ElementId elementId) {
+        state->elementRefs[elementId]++;
+    }
+
+    static void ReleaseStyleVariableElementRefs(StyleVariableState* state,
+                                                ElementId elementId,
+                                                size_t count) {
+        if (!count) {
+            return;
+        }
+
+        auto it = state->elementRefs.find(elementId);
+        if (it == state->elementRefs.end()) {
+            return;
+        }
+
+        if (it->second > count) {
+            it->second -= count;
+        } else {
+            state->elementRefs.erase(it);
+        }
+    }
+
+    static inline thread_local std::list<std::shared_ptr<StyleVariableState>>
+        g_styleVariableState;
+
+    // Non-zero while a frame is holding a StyleVariableState*. Suppresses
+    // reaping, which would otherwise free the entry out from under that frame:
+    // applying or restoring a style runs arbitrary XAML work that can re-enter
+    // and reap.
+    static inline thread_local int g_styleVariableStatePinDepth;
+
+    struct StyleVariableStatePin {
+        StyleVariableStatePin() { g_styleVariableStatePinDepth++; }
+        ~StyleVariableStatePin() { g_styleVariableStatePinDepth--; }
+        StyleVariableStatePin(const StyleVariableStatePin&) = delete;
+        StyleVariableStatePin& operator=(const StyleVariableStatePin&) = delete;
+    };
+
+    // Non-zero while PropagateStyleVariableChange is running, so nested calls
+    // queue instead of recursing. Separate from the pin above: a propagation
+    // started from a pinned but non-propagating frame must run, not queue with
+    // nobody to drain it.
+    static inline thread_local int g_styleVariablePropagationDepth;
+
+    struct PendingStyleVariablePropagation {
+        StyleVariableState* state;
+        std::wstring varName;
+        std::optional<ElementId> changedOwner;
+
+        bool operator==(const PendingStyleVariablePropagation&) const = default;
+    };
+
+    // Propagations queued while another one is running, drained by the
+    // outermost PropagateStyleVariableChange frame. Not kept
+    // per-StyleVariableState: a nested propagation can target a different
+    // XamlRoot than the outer frame's, and that queue still has to be drained.
+    static inline thread_local std::vector<PendingStyleVariablePropagation>
+        g_pendingStyleVariablePropagations;
+
+    // Drops the entries nothing but the list refers to.
+    static void ReapStyleVariableStates() {
+        if (g_styleVariableStatePinDepth == 0) {
+            g_styleVariableState.remove_if(
+                [](std::shared_ptr<StyleVariableState> const& entry) {
+                    return entry.use_count() == 1;
+                });
+        }
+    }
+
+    // Look up (or create) the entry for a XamlRoot.
+    static StyleVariableState* GetStyleVariableState(XamlRoot const& xamlRoot) {
+        if (!xamlRoot) {
+            return nullptr;
+        }
+        for (auto& entry : g_styleVariableState) {
+            if (entry->xamlRoot.get() == xamlRoot) {
+                return entry.get();
+            }
+        }
+        auto& fresh = g_styleVariableState.emplace_back(
+            std::make_shared<StyleVariableState>());
+        fresh->xamlRoot = xamlRoot;
+        return fresh.get();
+    }
+
+    // Convenience for entry points that have a FrameworkElement. Returns
+    // nullptr if the element is detached (no XamlRoot yet).
+    static StyleVariableState* GetStyleVariableState(
+        FrameworkElement const& element) {
+        if (!element) {
+            return nullptr;
+        }
+        XamlRoot xamlRoot{nullptr};
+        try {
+            xamlRoot = element.XamlRoot();
+        } catch (...) {
+            // Defensive: detached elements may throw on XamlRoot().
+        }
+        return GetStyleVariableState(xamlRoot);
+    }
+
+    static inline thread_local bool g_elementPropertyModifying;
+
+    static inline thread_local std::list<
+        std::pair<winrt::weak_ref<DependencyObject>,
+                  winrt::Windows::Foundation::IAsyncOperation<bool>>>
+        g_delayedBackgroundFillSet;
+
+    // An image with a remote source fails to load when the process starts
+    // before the network is up. Such images are tracked so that the load can be
+    // retried once there's internet access, and are cached in a file in the mod
+    // storage folder, which is what's loaded when it's there, so that the image
+    // shows up at once and offline. Only a target which has no image is
+    // retried, and only a source which isn't showing anything is replaced, so
+    // an image that's currently displayed can't be blanked out.
+    struct TrackedImage {
+        // An ImageBrush or an Image element. Both hold an image source which
+        // can fail to load and both report the outcome, but through unrelated
+        // types, so the source is addressed by DependencyProperty and each type
+        // gets its own revoker pair.
+        winrt::weak_ref<DependencyObject> target;
+        DependencyProperty sourceProperty{nullptr};
+        // The remote address: the entry's identity and what's downloaded, even
+        // while the cached file is what's loaded.
+        winrt::Windows::Foundation::Uri uri{nullptr};
+        std::wstring url;
+        // The cached copy of the image, empty when there's no cache folder.
+        std::filesystem::path cachePath;
+
+        // Decode properties of the BitmapImage the style declared, reapplied to
+        // the BitmapImage a retry creates.
+        int32_t decodePixelWidth = 0;
+        int32_t decodePixelHeight = 0;
+        Media::Imaging::DecodePixelType decodePixelType =
+            Media::Imaging::DecodePixelType::Physical;
+        Media::Imaging::BitmapCreateOptions createOptions =
+            Media::Imaging::BitmapCreateOptions::None;
+        bool autoPlay = true;
+
+        Media::ImageBrush::ImageFailed_revoker brushImageFailedRevoker;
+        Media::ImageBrush::ImageOpened_revoker brushImageOpenedRevoker;
+        Controls::Image::ImageFailed_revoker elementImageFailedRevoker;
+        Controls::Image::ImageOpened_revoker elementImageOpenedRevoker;
+
+        // Whether the target has an image. Retries target the ones which don't.
+        bool loaded = false;
+
+        // Whether the target is loading from the cached file rather than from
+        // the remote address, which is what a load failure is judged by.
+        bool usingCache = false;
+
+        // The BitmapImage the last retry assigned to the target, which is the
+        // mod's value just like the one the style declared.
+        winrt::weak_ref<typename Media::Imaging::BitmapImage> retryImage;
+
+        ULONGLONG lastRetryTick = 0;
+        int retryCount = 0;
+    };
+
+    struct TrackedImagesForThread {
+        // Entries are held by shared_ptr so that event handlers can reference
+        // them via a weak_ptr and do nothing once an entry is gone.
+        std::list<std::shared_ptr<TrackedImage>> images;
+        DispatcherQueue dispatcher{nullptr};
+        DispatcherQueueTimer retryTimer{nullptr};
+        DispatcherQueueTimer::Tick_revoker retryTimerTickRevoker;
+        // Tick the scheduled retry round is due at, zero if none is scheduled.
+        ULONGLONG retryDueTick = 0;
+    };
+
+    static inline thread_local TrackedImagesForThread g_trackedImagesForThread;
+
+    // The remote address of each cached file which has been substituted for
+    // one, so that a target given an already substituted source is tracked as
+    // well. Outlives the entries, since the style value it describes is shared
+    // by targets which come and go. Thread local like that value.
+    static inline thread_local std::
+        unordered_map<std::wstring, winrt::Windows::Foundation::Uri>
+            g_imageCacheUriRemotes;
+
+    // A single connectivity transition raises several network status events,
+    // and the state right after the first one isn't final yet.
+    static constexpr DWORD kNetworkChangeDebounceMs = 2000;
+
+    // Minimum delay between the retries of an image, doubling with each attempt
+    // up to about five minutes. Also keeps a retry from being started while the
+    // previous one is still loading.
+    static constexpr ULONGLONG kImageRetryBaseDelayMs = 5000;
+    static constexpr int kImageRetryMaxBackoffShift = 6;
+    static constexpr ULONGLONG kImageRetryMaxDelayMs =
+        kImageRetryBaseDelayMs << kImageRetryMaxBackoffShift;
+
+    // Caps the attempts of an image, bounding the series of retries which a
+    // failure starts. The count starts over once the image has been idle for
+    // the maximum delay, so connectivity which returns much later can still
+    // recover it.
+    static constexpr int kImageRetryMaxCount = 20;
+
+    // Guards the globals below it. The network status handler acquires it, so
+    // it must never be held while adding or removing that handler: the event
+    // source can wait for an invocation which is already in flight, and
+    // registering from a UI thread pumps messages, which can re-enter this code
+    // on the same thread.
+    static inline std::mutex g_imageRetryMutex;
+    static inline bool g_imageRetryActive;
+    // Set once the mod is being unloaded, so that nothing which runs during the
+    // uninitialization tracks an image again.
+    static inline bool g_imageRetryStopping;
+    // The dispatcher of each UI thread which has tracked images, used to run a
+    // retry on the thread that owns the image.
+    static inline std::vector<winrt::weak_ref<DispatcherQueue>>
+        g_imageRetryDispatchers;
+    static inline winrt::event_token g_networkStatusChangedToken;
+    // Set while a thread is registering the handler outside the mutex, so that
+    // a concurrent or re-entrant call doesn't register a second one.
+    static inline bool g_networkStatusChangedRegistering;
+    // Callbacks which are on their way into mod code, counted so that the
+    // module isn't freed out from under them.
+    static inline size_t g_imageRetryPendingCallbacks;
+    static inline std::condition_variable g_imageRetryPendingCallbacksCv;
+
+    // A cached file is fetched again once it's this old, and its write time is
+    // stamped whether or not the fetch gets through, so that the write time
+    // doubles as when the file was last known to be in use.
+    static constexpr ULONGLONG kImageCacheRefreshIntervalMs =
+        7ULL * 24 * 60 * 60 * 1000;
+    // A file which nothing stamps ages until it's swept. Long enough for a
+    // theme which is switched away from and back to keep its images.
+    static constexpr ULONGLONG kImageCacheMaxUnusedMs =
+        30ULL * 24 * 60 * 60 * 1000;
+
+    // Guards the globals below it.
+    static inline std::mutex g_imageDownloadMutex;
+    // The URL of each image to fetch, or an empty string for a cache sweep. The
+    // path a URL is cached at follows from the URL, so it isn't carried along.
+    static inline std::list<std::wstring> g_imageDownloadQueue;
+    // The URL of every queued and in flight job, so that one image isn't
+    // fetched twice at once. A job which failed is dropped: the retries of the
+    // image it's for are what ask again, and they're already paced and capped.
+    static inline std::unordered_set<std::wstring> g_imageDownloadUrls;
+    // The URL of every cached file which failed to load, taking the images it's
+    // for back to the remote address for the rest of the process. Not per
+    // entry, since the file is what was rejected and the entries which share
+    // the URL would otherwise hand it out again. Global for the same reason:
+    // the file is process wide, not thread wide.
+    static inline std::unordered_set<std::wstring> g_imageCacheRejectedUrls;
+    static inline PTP_WORK g_imageDownloadWork;
+    // Whether a callback is draining the queue; a job added meanwhile joins it.
+    static inline bool g_imageDownloadRunning;
+    static inline bool g_imageDownloadStopping;
+
+    enum class ResourceVariableTheme {
+        None,
+        Dark,
+        Light,
+    };
+
+    enum class ResourceVariableType {
+        String,
+        Xaml,
+        ThemeResourceReference,
+    };
+
+    struct ResourceVariableEntry {
+        std::wstring key;
+        std::wstring value;
+        ResourceVariableTheme theme;
+        ResourceVariableType type;
+    };
+
+    static inline thread_local std::vector<ResourceVariableEntry>
+        g_resourceVariables;
+
+    // Track original resource values for restoration (per-thread since
+    // Application::Current().Resources() is per-thread).
+    static inline thread_local std::
+        unordered_map<std::wstring, winrt::Windows::Foundation::IInspectable>
+            g_originalResourceValues;
+
+    // Track our merged theme dictionary for cleanup (per-thread).
+    static inline thread_local ResourceDictionary g_resourceVariablesThemeDict{
+        nullptr};
+    static inline thread_local bool g_resourceVariablesThemeDictMerged;
+
+    // The application resources that the resource variables were merged into
+    // (per-thread).
+    static inline thread_local ResourceDictionary
+        g_resourceVariablesTargetResources{nullptr};
+
+    // For listening to theme color changes (per-thread).
+    static inline thread_local winrt::Windows::UI::ViewManagement::UISettings
+        g_uiSettings{nullptr};
+    static inline thread_local winrt::event_token g_colorValuesChangedToken;
+
+    // Per-XamlRoot state for the click-through taskbar option. Each taskbar
+    // (primary and per secondary monitor) has its own XamlRoot on the shared UI
+    // thread, and is clipped independently via SetWindowRgn. Identity is
+    // tracked via weak_ref so a destroyed XamlRoot's slot cannot be confused
+    // with a new one at the same address. std::list is used so the
+    // ClickThroughTaskbarState* returned by GetClickThroughState stays valid
+    // even if a reentrant XAML call adds or reaps entries while the pointer is
+    // in use.
+    struct ClickThroughTaskbarState {
+        winrt::weak_ref<XamlRoot> xamlRoot;
+        // The XAML island's native window, from IDesktopWindowXamlSourceNative.
+        // Its GA_ROOT ancestor is the top-level taskbar window the region is
+        // applied to.
+        HWND islandHwnd = nullptr;
+        winrt::weak_ref<FrameworkElement> taskbarFrame;
+        winrt::weak_ref<FrameworkElement> systemTrayFrame;
+        FrameworkElement::LayoutUpdated_revoker layoutUpdatedRevoker;
+        // Quantized signature of the last applied region, to skip redundant
+        // work on the frequent LayoutUpdated event.
+        std::vector<long long> lastRegionSignature;
+    };
+
+    static inline thread_local std::list<ClickThroughTaskbarState>
+        g_clickThroughTaskbarState;
+
+    // Bounding box of the window region last applied, per top-level taskbar
+    // window. Tells whether the current region is still ours: Explorer can
+    // clear or replace it with no XAML layout change, e.g. on an auto-hide
+    // toggle, which the signature can't see. Keyed by window, which outlives
+    // the XamlRoot when the island is rebuilt.
+    static inline thread_local std::unordered_map<HWND, RECT>
+        g_clickThroughAppliedRgnBoxes;
+
+    // Look up (or create) the entry for a live XamlRoot. Reaps any entries
+    // whose XamlRoot has been destroyed before searching, so a recycled address
+    // cannot collide with a stale entry.
+    static ClickThroughTaskbarState* GetClickThroughState(
+        XamlRoot const& xamlRoot) {
+        if (!xamlRoot) {
+            return nullptr;
+        }
+        g_clickThroughTaskbarState.remove_if(
+            [](ClickThroughTaskbarState const& entry) {
+                return !entry.xamlRoot.get();
+            });
+        for (auto& entry : g_clickThroughTaskbarState) {
+            if (entry.xamlRoot.get() == xamlRoot) {
+                return &entry;
+            }
+        }
+        auto& fresh = g_clickThroughTaskbarState.emplace_back();
+        fresh.xamlRoot = xamlRoot;
+        return &fresh;
+    }
+
+    // Tracks XAML island roots (DesktopWindowXamlSource) seen for
+    // click-through, so the island's native window can be matched to a
+    // taskbar's XamlRoot. Needed because a freshly created island (e.g. a
+    // secondary taskbar attached after the mod loaded) reports its root before
+    // the content/XamlRoot is ready, so the association has to be resolved
+    // lazily once the frames lay out.
+    struct ClickThroughIslandRoot {
+        winrt::weak_ref<typename Hosting::DesktopWindowXamlSource> source;
+        HWND islandHwnd = nullptr;
+    };
+
+    static inline thread_local std::list<ClickThroughIslandRoot>
+        g_clickThroughIslandRoots;
+
+    // Top-level taskbar windows subclassed for click-through, tracked so each
+    // is subclassed once and released on cleanup. The subclass reapplies the
+    // clip region as soon as the window moves or is shown (e.g. an auto-hidden
+    // taskbar sliding into view), since Explorer resets the region across
+    // auto-hide state changes and the XAML LayoutUpdated event can lag well
+    // behind that.
+    static inline thread_local std::unordered_set<HWND>
+        g_clickThroughSubclassedWindows;
+
+    static inline thread_local bool g_applyingClickThroughRegion = false;
+
+    // Find the island native window whose root content shares the given
+    // XamlRoot. Reaps entries whose source has been destroyed. Returns nullptr
+    // if not found yet (the island's content may not be attached at the time of
+    // the call).
+    static HWND ResolveClickThroughIslandHwnd(XamlRoot const& xamlRoot) {
+        g_clickThroughIslandRoots.remove_if(
+            [](ClickThroughIslandRoot const& entry) {
+                return !entry.source.get();
+            });
+        for (auto& entry : g_clickThroughIslandRoots) {
+            auto source = entry.source.get();
+            if (!source) {
+                continue;
+            }
+            auto content = source.Content();
+            if (!content) {
+                continue;
+            }
+            XamlRoot contentXamlRoot = nullptr;
+            try {
+                contentXamlRoot = content.XamlRoot();
+            } catch (...) {
+            }
+            if (contentXamlRoot && contentXamlRoot == xamlRoot) {
+                return entry.islandHwnd;
+            }
+        }
+        return nullptr;
+    }
+
+    // `bound` is set when the value is read through a binding or a
+    // TemplateBinding, or is an explicit null.
+    static winrt::Windows::Foundation::IInspectable
+    ReadLocalValueWithWorkaround(DependencyObject elementDo,
+                                 DependencyProperty property,
+                                 bool* bound = nullptr) {
+        if (bound) {
+            *bound = false;
+        }
+
+        auto value = elementDo.ReadLocalValue(property);
+        if (!value ||
+            value.template try_as<typename Data::BindingExpressionBase>()) {
+            // A TemplateBinding reads as null, or for some properties such as
+            // CornerRadius as a BindingExpressionBase, and a Binding reads as a
+            // BindingExpression. None of these writes back the bound value,
+            // which is the base value. An explicit null has a null base value.
+            Wh_Log(L"ReadLocalValue returned %s, using GetAnimationBaseValue",
+                   value ? winrt::get_class_name(value).c_str() : L"null");
+            value = elementDo.GetAnimationBaseValue(property);
+            if (bound) {
+                *bound = true;
+            }
+        } else if (value == DependencyProperty::UnsetValue()) {
+            // A Grid's definitions, and transitions which markup lists without
+            // naming the collection type, are in a collection which isn't a
+            // local value, and clearing the property would leave the element
+            // without them.
+            auto effectiveValue = elementDo.GetValue(property);
+            if (effectiveValue.template try_as<
+                    typename Controls::ColumnDefinitionCollection>() ||
+                effectiveValue.template try_as<
+                    typename Controls::RowDefinitionCollection>() ||
+                effectiveValue.template try_as<
+                    typename Media::Animation::TransitionCollection>()) {
+                Wh_Log(L"ReadLocalValue returned unset, using GetValue for %s",
+                       winrt::get_class_name(effectiveValue).c_str());
+                value = std::move(effectiveValue);
+            }
+        }
+
+        Wh_Log(L"Read property value %s",
+               value ? (value == DependencyProperty::UnsetValue()
+                            ? L"(unset)"
+                            : winrt::get_class_name(value).c_str())
+                     : L"(null)");
+
+        return value;
+    }
+
+    // UIElement.Translation isn't a dependency property, which is what a rule's
+    // property is resolved to and keyed by. Translation rules are keyed by a
+    // stand-in attached property instead, which is never set on an element:
+    // SetOrClearValue and ReadOriginalValue use the element's Translation in
+    // its place. A change the app makes to Translation isn't noticed, since it
+    // has no change notification.
+    static constexpr std::wstring_view kTranslationPropertyName =
+        L"Translation";
+
+    // The stand-in's ABI pointer once registered. Its reference is never
+    // released: XAML keeps a registered property for the lifetime of the
+    // process, and a static's destructor would release it on unload, off the UI
+    // thread.
+    static inline std::atomic<void*> g_translationProperty;
+
+    // Registers the stand-in on first use, which a Translation rule makes. Null
+    // if registering failed.
+    static DependencyProperty TranslationProperty() {
+        static void* const abi = []() -> void* {
+            try {
+                void* registered =
+                    winrt::detach_abi(DependencyProperty::RegisterAttached(
+                        L"WindhawkStylerTranslation",
+                        winrt::xaml_typename<
+                            winrt::Windows::Foundation::IInspectable>(),
+                        winrt::xaml_typename<UIElement>(),
+                        PropertyMetadata(nullptr)));
+                g_translationProperty = registered;
+                return registered;
+            } catch (winrt::hresult_error const& ex) {
+                Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+                return nullptr;
+            }
+        }();
+
+        DependencyProperty property{nullptr};
+        winrt::copy_from_abi(property, abi);
+        return property;
+    }
+
+    static bool IsTranslationProperty(DependencyProperty const& property) {
+        return property &&
+               winrt::get_abi(property) == g_translationProperty.load();
+    }
+
+    static OriginalValue ReadOriginalValue(DependencyObject elementDo,
+                                           DependencyProperty property) {
+        if (IsTranslationProperty(property)) {
+            auto element = elementDo.template try_as<UIElement>();
+            return {element ? winrt::box_value(element.Translation())
+                            : DependencyProperty::UnsetValue()};
+        }
+
+        bool bound = false;
+        OriginalValue original{
+            ReadLocalValueWithWorkaround(elementDo, property, &bound)};
+        if (!bound) {
+            return original;
+        }
+
+        auto element = elementDo.template try_as<FrameworkElement>();
+        if (auto expression =
+                element ? element.GetBindingExpression(property) : nullptr) {
+            original.binding = expression.ParentBinding();
+        } else if (element) {
+            // A null is taken to be an explicit one, which a binding mustn't
+            // replace.
+            original.templateBound =
+                original.value != nullptr &&
+                IsTemplateBoundToSameName(element, property, original.value);
+        }
+
+        return original;
+    }
+
+    // The name each property was given in the rules. XAML doesn't expose a
+    // DependencyProperty's name. Keyed by pointer, since a property lives for
+    // as long as XAML does.
+    static inline std::unordered_map<void*, std::wstring> g_propertyNames;
+    static inline SRWLOCK g_propertyNamesLock = SRWLOCK_INIT;
+
+    static void RecordPropertyName(DependencyProperty const& property,
+                                   std::wstring_view name) {
+        // Only names a binding path takes as they are, which an attached
+        // property's isn't.
+        if (name.empty() || name.find_first_of(L".:(") != name.npos) {
+            return;
+        }
+
+        AcquireSRWLockExclusive(&g_propertyNamesLock);
+        g_propertyNames.try_emplace(winrt::get_abi(property), name);
+        ReleaseSRWLockExclusive(&g_propertyNamesLock);
+    }
+
+    static std::wstring GetPropertyName(DependencyProperty const& property) {
+        std::wstring name;
+        AcquireSRWLockShared(&g_propertyNamesLock);
+        if (auto it = g_propertyNames.find(winrt::get_abi(property));
+            it != g_propertyNames.end()) {
+            name = it->second;
+        }
+        ReleaseSRWLockShared(&g_propertyNamesLock);
+        return name;
+    }
 
     // Helper functions for tracking, caching and retrying remote image loads.
 
@@ -15326,7 +15575,7 @@ void XamlBlurBrush::RefreshBrush()
             auto uri = ImageSourceUri(tracked);
             tracked->usingCache = !uri.Equals(tracked->uri);
 
-            Media::Imaging::BitmapImage retryImage;
+            typename Media::Imaging::BitmapImage retryImage;
             // Bypass the XAML image cache: a retry is only needed when what the
             // cache holds for the URI is a failed or missing image.
             retryImage.CreateOptions(
@@ -15365,9 +15614,6 @@ void XamlBlurBrush::RefreshBrush()
         return kImageRetryBaseDelayMs
                << std::clamp(retryCount - 1, 0, kImageRetryMaxBackoffShift);
     }
-
-    static void ScheduleImageLoadRetryOnCurrentThread(ULONGLONG delayMs,
-                                                      bool reschedule);
 
     // Retries every image which is due, and arms the next round for the
     // earliest image which isn't, so that a failed image recovers on its own
@@ -15468,7 +15714,7 @@ void XamlBlurBrush::RefreshBrush()
                 state.retryTimer.IsRepeating(false);
                 state.retryTimerTickRevoker = state.retryTimer.Tick(
                     winrt::auto_revoke,
-                    [](winrt::Windows::System::DispatcherQueueTimer const&,
+                    [](DispatcherQueueTimer const&,
                        winrt::Windows::Foundation::IInspectable const&) {
                         g_trackedImagesForThread.retryDueTick = 0;
                         RetryFailedImageLoadsOnCurrentThread();
@@ -15522,7 +15768,7 @@ void XamlBlurBrush::RefreshBrush()
             return;
         }
 
-        std::vector<winrt::Windows::System::DispatcherQueue> dispatchers;
+        std::vector<DispatcherQueue> dispatchers;
         {
             std::lock_guard<std::mutex> lock(g_imageRetryMutex);
 
@@ -15721,7 +15967,7 @@ void XamlBlurBrush::RefreshBrush()
                 // and isn't loaded again by being reapplied, so it would blank
                 // a retry image which has loaded since, or cut short one which
                 // is still loading. The target keeps its retry image instead.
-                Media::Imaging::BitmapImage retryImage{nullptr};
+                typename Media::Imaging::BitmapImage retryImage{nullptr};
                 if (bitmapImage.PixelWidth() == 0) {
                     retryImage = (*it)->retryImage.get();
                 }
@@ -15862,12 +16108,13 @@ void XamlBlurBrush::RefreshBrush()
                 tracked->lastRetryTick = 0;
             };
 
-        if (auto brush = target.try_as<Media::ImageBrush>()) {
+        if (auto brush = target.template try_as<typename Media::ImageBrush>()) {
             tracked->brushImageFailedRevoker =
                 brush.ImageFailed(winrt::auto_revoke, onImageFailed);
             tracked->brushImageOpenedRevoker =
                 brush.ImageOpened(winrt::auto_revoke, onImageOpened);
-        } else if (auto image = target.try_as<Controls::Image>()) {
+        } else if (auto image =
+                       target.template try_as<typename Controls::Image>()) {
             tracked->elementImageFailedRevoker =
                 image.ImageFailed(winrt::auto_revoke, onImageFailed);
             tracked->elementImageOpenedRevoker =
@@ -15890,8 +16137,7 @@ void XamlBlurBrush::RefreshBrush()
 
             if (!g_trackedImagesForThread.dispatcher) {
                 try {
-                    auto dispatcher = winrt::Windows::System::DispatcherQueue::
-                        GetForCurrentThread();
+                    auto dispatcher = DispatcherQueue::GetForCurrentThread();
                     if (dispatcher) {
                         g_trackedImagesForThread.dispatcher = dispatcher;
                         g_imageRetryDispatchers.push_back(
@@ -15949,7 +16195,8 @@ void XamlBlurBrush::RefreshBrush()
         DependencyObject const& target,
         DependencyProperty const& sourceProperty,
         winrt::Windows::Foundation::IInspectable const& imageSource) {
-        auto bitmapImage = imageSource.try_as<Media::Imaging::BitmapImage>();
+        auto bitmapImage =
+            imageSource.try_as<typename Media::Imaging::BitmapImage>();
         if (!bitmapImage) {
             return nullptr;
         }
@@ -16064,12 +16311,12 @@ void XamlBlurBrush::RefreshBrush()
         DependencyObject holder{nullptr};
         DependencyProperty property{nullptr};
         std::wstring path;
-        if (value.try_as<Media::Brush>()) {
-            holder = Controls::Border();
+        if (value.try_as<typename Media::Brush>()) {
+            holder = typename Controls::Border();
             property = Controls::Border::BackgroundProperty();
             path = L"(Border.Background)";
-        } else if (value.try_as<Media::Transform>()) {
-            holder = Media::SolidColorBrush();
+        } else if (value.try_as<typename Media::Transform>()) {
+            holder = typename Media::SolidColorBrush();
             property = Media::Brush::TransformProperty();
             path = L"(Brush.Transform)";
         } else {
@@ -16088,10 +16335,10 @@ void XamlBlurBrush::RefreshBrush()
         try {
             // Without key frames, beginning the storyboard only resolves the
             // path.
-            Media::Animation::ObjectAnimationUsingKeyFrames animation;
+            typename Media::Animation::ObjectAnimationUsingKeyFrames animation;
             Media::Animation::Storyboard::SetTarget(animation, holder);
             Media::Animation::Storyboard::SetTargetProperty(animation, path);
-            Media::Animation::Storyboard storyboard;
+            typename Media::Animation::Storyboard storyboard;
             storyboard.Children().Append(animation);
             storyboard.Begin();
             storyboard.Stop();
@@ -16138,9 +16385,11 @@ void XamlBlurBrush::RefreshBrush()
             }
 
             auto parentDo = Media::VisualTreeHelper::GetParent(owner);
-            auto parent =
-                parentDo ? parentDo.try_as<FrameworkElement>() : nullptr;
-            if (!parent || parent.try_as<Controls::Control>()) {
+            auto parent = parentDo
+                              ? parentDo.template try_as<FrameworkElement>()
+                              : nullptr;
+            if (!parent ||
+                parent.template try_as<typename Controls::Control>()) {
                 break;
             }
 
@@ -16271,7 +16520,7 @@ void XamlBlurBrush::RefreshBrush()
         // From the last, so that the indexes before it stay.
         for (uint32_t i = setters.Size(); i-- > 0;) {
             auto setterBase = setters.GetAt(i);
-            auto setter = setterBase.try_as<Setter>();
+            auto setter = setterBase.template try_as<Setter>();
             auto target = setter ? setter.Target() : nullptr;
             auto targetPath = target ? target.Path() : nullptr;
             if (!targetPath) {
@@ -16306,12 +16555,13 @@ void XamlBlurBrush::RefreshBrush()
         DependencyObject const& elementDo,
         DependencyProperty const& property,
         winrt::Windows::Foundation::IInspectable const& value) {
-        bool check =
-            value && !value.try_as<Media::SolidColorBrush>() &&
-            (value.try_as<Media::Brush>() || value.try_as<Media::Transform>());
+        bool check = value &&
+                     !value.try_as<typename Media::SolidColorBrush>() &&
+                     (value.try_as<typename Media::Brush>() ||
+                      value.try_as<typename Media::Transform>());
         PutBackWithheldAnimations(elementDo, property, check ? value : nullptr);
 
-        auto element = elementDo.try_as<FrameworkElement>();
+        auto element = elementDo.template try_as<FrameworkElement>();
         auto propertyName = GetPropertyName(property);
         if (!check || !element || propertyName.empty()) {
             return;
@@ -16362,22 +16612,17 @@ void XamlBlurBrush::RefreshBrush()
         }
     }
 
-    static bool IsXamlAnimationCopy(
-        winrt::Windows::Foundation::IInspectable const& value);
-    static bool IsCompositionBrushCopy(
-        winrt::Windows::Foundation::IInspectable const& value);
-
     // Stops the active storyboards of the element's visual states which animate
     // into the property's value, such as the color of its brush, to be begun
     // again once a new value is set. Such an animation keeps animating XAML's
     // copy of the value after the value is replaced, and beginning its
     // storyboard again can then fail. The copy replaces the value, so
     // storyboards are only looked for if the value is one.
-    static std::vector<Media::Animation::Storyboard> StopAnimationsIntoValue(
-        DependencyObject const& elementDo,
-        DependencyProperty const& property) {
-        std::vector<Media::Animation::Storyboard> stopped;
-        auto element = elementDo.try_as<FrameworkElement>();
+    static std::vector<typename Media::Animation::Storyboard>
+    StopAnimationsIntoValue(DependencyObject const& elementDo,
+                            DependencyProperty const& property) {
+        std::vector<typename Media::Animation::Storyboard> stopped;
+        auto element = elementDo.template try_as<FrameworkElement>();
         auto propertyName = GetPropertyName(property);
         if (!element || propertyName.empty()) {
             return stopped;
@@ -16431,7 +16676,7 @@ void XamlBlurBrush::RefreshBrush()
     }
 
     static void BeginStoryboards(
-        std::vector<Media::Animation::Storyboard> const& storyboards) {
+        std::vector<typename Media::Animation::Storyboard> const& storyboards) {
         for (const auto& storyboard : storyboards) {
             try {
                 storyboard.Begin();
@@ -16458,7 +16703,7 @@ void XamlBlurBrush::RefreshBrush()
             value = *inspectable;
         } else if (auto* blurBrushParams =
                        std::get_if<XamlBlurBrushParams>(&overrideValue)) {
-            if (auto uiElement = elementDo.try_as<UIElement>()) {
+            if (auto uiElement = elementDo.template try_as<UIElement>()) {
                 value = winrt::make<XamlBlurBrush>(
                     uiElement, blurBrushParams->blurAmount,
                     blurBrushParams->tint, blurBrushParams->tintOpacity,
@@ -16479,7 +16724,7 @@ void XamlBlurBrush::RefreshBrush()
         }
 
         if (IsTranslationProperty(property)) {
-            if (auto uiElement = elementDo.try_as<UIElement>()) {
+            if (auto uiElement = elementDo.template try_as<UIElement>()) {
                 try {
                     // A clear puts back the default, as there's no local value.
                     auto translation =
@@ -16505,7 +16750,8 @@ void XamlBlurBrush::RefreshBrush()
         // https://github.com/ramensoftware/windows-11-taskbar-styling-guide/issues/4
         if (winrt::get_class_name(elementDo) ==
                 L"Windows.UI.Xaml.Shapes.Rectangle" &&
-            elementDo.as<FrameworkElement>().Name() == L"BackgroundFill" &&
+            elementDo.template as<FrameworkElement>().Name() ==
+                L"BackgroundFill" &&
             property == Shapes::Shape::FillProperty()) {
             auto it = std::find_if(
                 g_delayedBackgroundFillSet.begin(),
@@ -16556,7 +16802,7 @@ void XamlBlurBrush::RefreshBrush()
         // into the previous one makes that animation fail. Storyboards are
         // stopped only on the first apply, since a later one can run while XAML
         // begins a storyboard.
-        std::vector<Media::Animation::Storyboard> stoppedStoryboards;
+        std::vector<typename Media::Animation::Storyboard> stoppedStoryboards;
         if (styleValue) {
             WithholdAnimationsFailingWith(elementDo, property, value);
             if (initialApply) {
@@ -16586,19 +16832,22 @@ void XamlBlurBrush::RefreshBrush()
         // it's the app's own, and during uninitialization tracking it would
         // register handlers which outlive the mod.
         if (styleValue) {
-            if (auto imageBrush = value.try_as<Media::ImageBrush>()) {
+            if (auto imageBrush = value.try_as<typename Media::ImageBrush>()) {
                 TrackIfRemoteImageSource(
                     imageBrush, Media::ImageBrush::ImageSourceProperty(),
                     imageBrush.ImageSource());
             } else if (auto imageBrush =
-                           elementDo.try_as<Media::ImageBrush>()) {
+                           elementDo
+                               .template try_as<typename Media::ImageBrush>()) {
                 if (property == Media::ImageBrush::ImageSourceProperty()) {
                     if (auto retryImage = TrackIfRemoteImageSource(
                             imageBrush, property, value)) {
                         value = retryImage;
                     }
                 }
-            } else if (auto image = elementDo.try_as<Controls::Image>()) {
+            } else if (auto image =
+                           elementDo
+                               .template try_as<typename Controls::Image>()) {
                 if (property == Controls::Image::SourceProperty()) {
                     if (auto retryImage =
                             TrackIfRemoteImageSource(image, property, value)) {
@@ -16639,15 +16888,16 @@ void XamlBlurBrush::RefreshBrush()
             // into a scratch Grid's collection, kept alive through the SetValue
             // call below. A collection being restored is the Grid's own and
             // goes back as is.
-            Controls::Grid definitionsCloneOwner{nullptr};
+            typename Controls::Grid definitionsCloneOwner{nullptr};
             if (styleValue) {
                 if (auto sourceColumns =
-                        value.try_as<Controls::ColumnDefinitionCollection>()) {
-                    definitionsCloneOwner = Controls::Grid{};
+                        value.try_as<
+                            typename Controls::ColumnDefinitionCollection>()) {
+                    definitionsCloneOwner = typename Controls::Grid{};
                     auto clonedColumns =
                         definitionsCloneOwner.ColumnDefinitions();
                     for (auto const& column : sourceColumns) {
-                        Controls::ColumnDefinition clonedColumn;
+                        typename Controls::ColumnDefinition clonedColumn;
                         clonedColumn.Width(column.Width());
                         clonedColumn.MinWidth(column.MinWidth());
                         clonedColumn.MaxWidth(column.MaxWidth());
@@ -16655,12 +16905,12 @@ void XamlBlurBrush::RefreshBrush()
                     }
                     value = clonedColumns;
                 } else if (auto sourceRows =
-                               value.try_as<
-                                   Controls::RowDefinitionCollection>()) {
-                    definitionsCloneOwner = Controls::Grid{};
+                               value.try_as<typename Controls::
+                                                RowDefinitionCollection>()) {
+                    definitionsCloneOwner = typename Controls::Grid{};
                     auto clonedRows = definitionsCloneOwner.RowDefinitions();
                     for (auto const& row : sourceRows) {
-                        Controls::RowDefinition clonedRow;
+                        typename Controls::RowDefinition clonedRow;
                         clonedRow.Height(row.Height());
                         clonedRow.MinHeight(row.MinHeight());
                         clonedRow.MaxHeight(row.MaxHeight());
@@ -17085,11 +17335,11 @@ void XamlBlurBrush::RefreshBrush()
         Wh_Log(L"========================================");
 
         auto resourceDictionary =
-            Markup::XamlReader::Load(xaml).as<ResourceDictionary>();
+            Markup::XamlReader::Load(xaml).template as<ResourceDictionary>();
 
         auto [styleKey, styleInspectable] =
             resourceDictionary.First().Current();
-        return styleInspectable.as<Style>();
+        return styleInspectable.template as<Style>();
     }
 
     static Style GetStyleFromXamlSettersWithFallbackType(
@@ -17143,8 +17393,8 @@ void XamlBlurBrush::RefreshBrush()
         try {
             bool hasObjectValues = false;
             for (size_t i = 0; i < valueRules.size() && !hasObjectValues; i++) {
-                hasObjectValues =
-                    isObject(style.Setters().GetAt(i).as<Setter>().Value());
+                hasObjectValues = isObject(
+                    style.Setters().GetAt(i).template as<Setter>().Value());
             }
 
             if (!hasObjectValues) {
@@ -17155,13 +17405,15 @@ void XamlBlurBrush::RefreshBrush()
                 type, fallbackType, xaml);
 
             for (size_t i = 0; i < valueRules.size(); i++) {
-                const auto setter = style.Setters().GetAt(i).as<Setter>();
+                const auto setter =
+                    style.Setters().GetAt(i).template as<Setter>();
                 const auto value = setter.Value();
                 const auto& visualState = valueRules[i].visualState;
                 auto& setters = result[setter.Property()];
-                if (isObject(value) &&
-                    styleAgain.Setters().GetAt(i).as<Setter>().Value() !=
-                        value) {
+                if (isObject(value) && styleAgain.Setters()
+                                               .GetAt(i)
+                                               .template as<Setter>()
+                                               .Value() != value) {
                     setters[visualState] = valueRuleSetterXamls[i];
                 } else {
                     setters.erase(visualState);
@@ -17281,8 +17533,9 @@ void XamlBlurBrush::RefreshBrush()
                 uint32_t setterIndex = 0;
                 for (size_t i = 0; i < valueRules.size(); i++, setterIndex++) {
                     const auto& rule = valueRules[i];
-                    const auto setter =
-                        style.Setters().GetAt(setterIndex).as<Setter>();
+                    const auto setter = style.Setters()
+                                            .GetAt(setterIndex)
+                                            .template as<Setter>();
                     auto property = setter.Property();
                     RecordPropertyName(property, rule.propertyName);
                     if (rule.isDynamic()) {
@@ -17300,8 +17553,9 @@ void XamlBlurBrush::RefreshBrush()
                 }
 
                 for (const auto& rule : captureRules) {
-                    const auto setter =
-                        style.Setters().GetAt(setterIndex++).as<Setter>();
+                    const auto setter = style.Setters()
+                                            .GetAt(setterIndex++)
+                                            .template as<Setter>();
                     resolved.captures.push_back(
                         {setter.Property(), rule.varName});
                 }
@@ -17382,7 +17636,7 @@ void XamlBlurBrush::RefreshBrush()
         try {
             auto style = GetStyleFromXamlSettersWithFallbackType(
                 type, fallbackType, xaml);
-            const auto setter = style.Setters().GetAt(0).as<Setter>();
+            const auto setter = style.Setters().GetAt(0).template as<Setter>();
             return PropertyOverrideValue{setter.Value()};
         } catch (winrt::hresult_error const& ex) {
             Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
@@ -17422,7 +17676,8 @@ void XamlBlurBrush::RefreshBrush()
                     type, fallbackType, xaml);
 
                 for (size_t i = 0; i < propertyValuesStr.size(); i++) {
-                    const auto setter = style.Setters().GetAt(i).as<Setter>();
+                    const auto setter =
+                        style.Setters().GetAt(i).template as<Setter>();
                     propertyValues->push_back({
                         setter.Property(),
                         setter.Value(),
@@ -17454,7 +17709,7 @@ void XamlBlurBrush::RefreshBrush()
         // first item leads to a null dereference crash. Skip this element.
         if (winrt::get_class_name(element) == L"Taskbar.TaskListButtonPanel") {
             auto parent = Media::VisualTreeHelper::GetParent(element)
-                              .try_as<FrameworkElement>();
+                              .template try_as<FrameworkElement>();
             if (parent && winrt::get_class_name(parent) ==
                               L"Taskbar.SearchBoxLaunchListButton") {
                 return nullptr;
@@ -17465,7 +17720,7 @@ void XamlBlurBrush::RefreshBrush()
         if (winrt::get_class_name(element) ==
             L"SearchUx.SearchUI.SearchButtonRootGrid") {
             auto parent = Media::VisualTreeHelper::GetParent(element)
-                              .try_as<FrameworkElement>();
+                              .template try_as<FrameworkElement>();
             if (parent && winrt::get_class_name(parent) ==
                               L"SearchUx.SearchUI.SearchPillButton") {
                 return nullptr;
@@ -17679,7 +17934,7 @@ void XamlBlurBrush::RefreshBrush()
             }
         }
 
-        auto elementDo = element.as<DependencyObject>();
+        auto elementDo = element.template as<DependencyObject>();
 
         const auto& propertyValues = GetResolvedPropertyValues(
             matcher.type,
@@ -17780,7 +18035,7 @@ void XamlBlurBrush::RefreshBrush()
                     auto cur = iter;
                     while (true) {
                         auto parent = Media::VisualTreeHelper::GetParent(cur)
-                                          .try_as<FrameworkElement>();
+                                          .template try_as<FrameworkElement>();
                         if (!parent) {
                             return false;
                         }
@@ -17795,7 +18050,7 @@ void XamlBlurBrush::RefreshBrush()
                 }
 
                 auto parent = Media::VisualTreeHelper::GetParent(iter)
-                                  .try_as<FrameworkElement>();
+                                  .template try_as<FrameworkElement>();
                 if (!parent) {
                     return false;
                 }
@@ -17859,7 +18114,10 @@ void XamlBlurBrush::RefreshBrush()
                         const auto& [property, visualState] =
                             elementInstanceCells[i];
                         propertyOverridesForVSG[property][visualState] =
-                            style.Setters().GetAt(i).as<Setter>().Value();
+                            style.Setters()
+                                .GetAt(i)
+                                .template as<Setter>()
+                                .Value();
                     }
                 } catch (winrt::hresult_error const& ex) {
                     Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
@@ -18649,7 +18907,7 @@ void XamlBlurBrush::RefreshBrush()
         DependencyProperty property) {
         StyleVariableValue out;
 
-        auto elementDo = element.as<DependencyObject>();
+        auto elementDo = element.template as<DependencyObject>();
         winrt::Windows::Foundation::IInspectable value{nullptr};
         // Get effective value so layout-driven properties like ActualWidth
         // (which never have a local value) still capture.
@@ -18887,7 +19145,7 @@ void XamlBlurBrush::RefreshBrush()
         // The templated parent is taken to be the nearest Control ancestor.
         for (auto parent = Media::VisualTreeHelper::GetParent(element); parent;
              parent = Media::VisualTreeHelper::GetParent(parent)) {
-            if (!parent.try_as<Controls::Control>()) {
+            if (!parent.template try_as<typename Controls::Control>()) {
                 continue;
             }
 
@@ -18928,9 +19186,9 @@ void XamlBlurBrush::RefreshBrush()
     }
 
     static Data::Binding TemplatedParentBinding(std::wstring const& name) {
-        Data::RelativeSource relativeSource;
+        typename Data::RelativeSource relativeSource;
         relativeSource.Mode(Data::RelativeSourceMode::TemplatedParent);
-        Data::Binding binding;
+        typename Data::Binding binding;
         binding.RelativeSource(relativeSource);
         binding.Path(PropertyPath(name));
         return binding;
@@ -18998,7 +19256,7 @@ void XamlBlurBrush::RefreshBrush()
                                      OriginalValue const& originalValue) {
         UntrackImageTarget(elementDo, property);
 
-        auto element = elementDo.try_as<FrameworkElement>();
+        auto element = elementDo.template try_as<FrameworkElement>();
         bool restored = false;
         if (element && originalValue.binding) {
             try {
@@ -19032,29 +19290,29 @@ void XamlBlurBrush::RefreshBrush()
         DependencyObject holder{nullptr};
         DependencyProperty property{nullptr};
         PCWSTR path = nullptr;
-        if (value.try_as<Media::SolidColorBrush>() ||
-            value.try_as<Media::LinearGradientBrush>()) {
-            holder = Controls::Border();
+        if (value.try_as<typename Media::SolidColorBrush>() ||
+            value.try_as<typename Media::LinearGradientBrush>()) {
+            holder = typename Controls::Border();
             property = Controls::Border::BackgroundProperty();
             path = L"(Border.Background).(Brush.Opacity)";
-        } else if (value.try_as<Media::Transform>()) {
+        } else if (value.try_as<typename Media::Transform>()) {
             // A path which doesn't resolve is an error, so it names a property
             // of the transform's own type.
-            holder = Media::SolidColorBrush();
+            holder = typename Media::SolidColorBrush();
             property = Media::Brush::TransformProperty();
-            if (value.try_as<Media::TranslateTransform>()) {
+            if (value.try_as<typename Media::TranslateTransform>()) {
                 path = L"(Brush.Transform).(TranslateTransform.X)";
-            } else if (value.try_as<Media::ScaleTransform>()) {
+            } else if (value.try_as<typename Media::ScaleTransform>()) {
                 path = L"(Brush.Transform).(ScaleTransform.ScaleX)";
-            } else if (value.try_as<Media::RotateTransform>()) {
+            } else if (value.try_as<typename Media::RotateTransform>()) {
                 path = L"(Brush.Transform).(RotateTransform.Angle)";
-            } else if (value.try_as<Media::SkewTransform>()) {
+            } else if (value.try_as<typename Media::SkewTransform>()) {
                 path = L"(Brush.Transform).(SkewTransform.AngleX)";
-            } else if (value.try_as<Media::CompositeTransform>()) {
+            } else if (value.try_as<typename Media::CompositeTransform>()) {
                 path = L"(Brush.Transform).(CompositeTransform.Rotation)";
-            } else if (value.try_as<Media::MatrixTransform>()) {
+            } else if (value.try_as<typename Media::MatrixTransform>()) {
                 path = L"(Brush.Transform).(MatrixTransform.Matrix)";
-            } else if (value.try_as<Media::TransformGroup>()) {
+            } else if (value.try_as<typename Media::TransformGroup>()) {
                 path = L"(Brush.Transform).(TransformGroup.Children)";
             }
         }
@@ -19067,10 +19325,10 @@ void XamlBlurBrush::RefreshBrush()
             holder.SetValue(property, value);
             // Without key frames, beginning the storyboard only resolves the
             // path.
-            Media::Animation::ObjectAnimationUsingKeyFrames animation;
+            typename Media::Animation::ObjectAnimationUsingKeyFrames animation;
             Media::Animation::Storyboard::SetTarget(animation, holder);
             Media::Animation::Storyboard::SetTargetProperty(animation, path);
-            Media::Animation::Storyboard storyboard;
+            typename Media::Animation::Storyboard storyboard;
             storyboard.Children().Append(animation);
             storyboard.Begin();
             storyboard.Stop();
@@ -19097,8 +19355,9 @@ void XamlBlurBrush::RefreshBrush()
     // original's composition brush, so it renders nothing.
     static bool IsCompositionBrushCopy(
         winrt::Windows::Foundation::IInspectable const& value) {
-        return value && std::wstring_view(winrt::get_class_name(value)) ==
-                            winrt::name_of<Media::XamlCompositionBrushBase>();
+        return value &&
+               std::wstring_view(winrt::get_class_name(value)) ==
+                   winrt::name_of<typename Media::XamlCompositionBrushBase>();
     }
 
     // Let XAML's animation copy of the applied value stand in for it. Applying
@@ -19535,7 +19794,7 @@ void XamlBlurBrush::RefreshBrush()
             return;
         }
 
-        auto elementDo = element.as<DependencyObject>();
+        auto elementDo = element.template as<DependencyObject>();
 
         std::weak_ptr<StyleVariableState> weakState = state->weak_from_this();
 
@@ -19603,7 +19862,8 @@ void XamlBlurBrush::RefreshBrush()
                         if (!state) {
                             return;
                         }
-                        auto element = sender.try_as<FrameworkElement>();
+                        auto element =
+                            sender.template try_as<FrameworkElement>();
                         if (!element) {
                             return;
                         }
@@ -19759,7 +20019,7 @@ void XamlBlurBrush::RefreshBrush()
         PropertyOverrides propertyOverrides,
         std::shared_ptr<ElementCustomizationStateForVisualStateGroup>
             elementCustomizationStateForVisualStateGroup) {
-        auto elementDo = element.as<DependencyObject>();
+        auto elementDo = element.template as<DependencyObject>();
 
         VisualState currentVisualState(
             visualStateGroup ? visualStateGroup.CurrentState() : nullptr);
@@ -19830,7 +20090,8 @@ void XamlBlurBrush::RefreshBrush()
                             return;
                         }
 
-                        auto element = sender.try_as<FrameworkElement>();
+                        auto element =
+                            sender.template try_as<FrameworkElement>();
                         if (!element) {
                             return;
                         }
@@ -20070,7 +20331,7 @@ void XamlBlurBrush::RefreshBrush()
         }
 
         return Media::VisualTreeHelper::GetChild(control, 0)
-            .try_as<FrameworkElement>();
+            .template try_as<FrameworkElement>();
     }
 
     // The storyboards of the current states which animate any of `restored`. A
@@ -20079,14 +20340,14 @@ void XamlBlurBrush::RefreshBrush()
     // ancestors, such as its template's root. A restored control's own template
     // is included as a whole, since its elements take the control's values
     // through TemplateBindings.
-    static std::vector<Media::Animation::Storyboard>
+    static std::vector<typename Media::Animation::Storyboard>
     StoryboardsAnimatingElements(std::vector<RestoredElement> const& restored) {
         std::unordered_set<void*> targets;
         for (const auto& [element, propertyNames] : restored) {
             targets.insert(ObjectIdentity(element));
         }
 
-        std::vector<Media::Animation::Storyboard> storyboards;
+        std::vector<typename Media::Animation::Storyboard> storyboards;
         auto addCurrentStoryboards = [&](FrameworkElement const& owner,
                                          bool animatingTargetsOnly) {
             for (const auto& group :
@@ -20122,7 +20383,8 @@ void XamlBlurBrush::RefreshBrush()
         std::unordered_set<void*> visited;
         for (const auto& [element, propertyNames] : restored) {
             try {
-                if (auto control = element.try_as<Controls::Control>()) {
+                if (auto control =
+                        element.template try_as<typename Controls::Control>()) {
                     if (auto root = VisualStatesRoot(control)) {
                         addCurrentStoryboards(root,
                                               /*animatingTargetsOnly=*/false);
@@ -20134,7 +20396,7 @@ void XamlBlurBrush::RefreshBrush()
                 for (DependencyObject node = element;
                      node && visited.insert(ObjectIdentity(node)).second;
                      node = Media::VisualTreeHelper::GetParent(node)) {
-                    if (auto owner = node.try_as<FrameworkElement>()) {
+                    if (auto owner = node.template try_as<FrameworkElement>()) {
                         addCurrentStoryboards(owner,
                                               /*animatingTargetsOnly=*/true);
                     }
@@ -20153,7 +20415,7 @@ void XamlBlurBrush::RefreshBrush()
     static bool StateSetsAnyOf(VisualState const& state,
                                std::unordered_set<std::wstring> const& names) {
         for (const auto& setterBase : state.Setters()) {
-            auto setter = setterBase.try_as<Setter>();
+            auto setter = setterBase.template try_as<Setter>();
             auto target = setter ? setter.Target() : nullptr;
             auto path = target ? target.Path() : nullptr;
             if (!path) {
@@ -20230,8 +20492,8 @@ void XamlBlurBrush::RefreshBrush()
     // its template.
     static void ReapplyVisualStates(
         std::vector<RestoredElement> const& restored) {
-        std::vector<
-            std::pair<Controls::Control, std::unordered_set<std::wstring>>>
+        std::vector<std::pair<typename Controls::Control,
+                              std::unordered_set<std::wstring>>>
             controls;
         std::unordered_map<void*, size_t> controlIndexes;
         auto addControl = [&](Controls::Control const& control,
@@ -20246,14 +20508,16 @@ void XamlBlurBrush::RefreshBrush()
 
         for (const auto& [element, propertyNames] : restored) {
             try {
-                if (auto control = element.try_as<Controls::Control>()) {
+                if (auto control =
+                        element.template try_as<typename Controls::Control>()) {
                     addControl(control, propertyNames);
                 }
 
                 for (auto parent = Media::VisualTreeHelper::GetParent(element);
                      parent;
                      parent = Media::VisualTreeHelper::GetParent(parent)) {
-                    if (auto control = parent.try_as<Controls::Control>()) {
+                    if (auto control = parent.template try_as<
+                                       typename Controls::Control>()) {
                         addControl(control, propertyNames);
                         break;
                     }
@@ -20315,8 +20579,9 @@ void XamlBlurBrush::RefreshBrush()
                     return nullptr;
                 }
 
-                if (!item && parent.try_as<muxc::ItemsRepeater>()) {
-                    item = child.try_as<FrameworkElement>();
+                if (!item &&
+                    parent.template try_as<typename muxc::ItemsRepeater>()) {
+                    item = child.template try_as<FrameworkElement>();
                 }
 
                 if (parent == taskbarFrame) {
@@ -20354,12 +20619,12 @@ void XamlBlurBrush::RefreshBrush()
                     Media::VisualTreeHelper::GetChildrenCount(rootGrid);
                 for (int j = 0; j < rootGridCount; j++) {
                     auto child = Media::VisualTreeHelper::GetChild(rootGrid, j)
-                                     .try_as<FrameworkElement>();
+                                     .template try_as<FrameworkElement>();
                     if (!child) {
                         continue;
                     }
 
-                    if (child.try_as<muxc::ItemsRepeater>()) {
+                    if (child.template try_as<typename muxc::ItemsRepeater>()) {
                         parts.repeater = child;
                         continue;
                     }
@@ -20375,7 +20640,7 @@ void XamlBlurBrush::RefreshBrush()
                     if (Media::VisualTreeHelper::GetChildrenCount(child) > 0) {
                         if (auto content =
                                 Media::VisualTreeHelper::GetChild(child, 0)
-                                    .try_as<FrameworkElement>()) {
+                                    .template try_as<FrameworkElement>()) {
                             parts.backgroundContent = content;
                         }
                     }
@@ -20396,11 +20661,13 @@ void XamlBlurBrush::RefreshBrush()
             return false;
         }
 
-        if (auto solid = brush.try_as<Media::SolidColorBrush>()) {
+        if (auto solid =
+                brush.template try_as<typename Media::SolidColorBrush>()) {
             return solid.Color().A != 0;
         }
 
-        if (auto gradient = brush.try_as<Media::GradientBrush>()) {
+        if (auto gradient =
+                brush.template try_as<typename Media::GradientBrush>()) {
             for (auto const& stop : gradient.GradientStops()) {
                 if (stop.Color().A != 0) {
                     return true;
@@ -20416,40 +20683,46 @@ void XamlBlurBrush::RefreshBrush()
     // paints through its template, and elements that aren't a panel, border,
     // content presenter, control, shape or items repeater count as painting.
     static bool ElementPaintsItself(UIElement const& element) {
-        if (auto shape = element.try_as<Shapes::Shape>()) {
+        if (auto shape = element.template try_as<typename Shapes::Shape>()) {
             return BrushPaints(shape.Fill()) ||
                    (shape.StrokeThickness() > 0 && BrushPaints(shape.Stroke()));
         }
 
-        if (auto panel = element.try_as<Controls::Panel>()) {
-            Media::Brush borderBrush{nullptr};
-            if (auto grid = element.try_as<Controls::Grid>()) {
+        if (auto panel = element.template try_as<typename Controls::Panel>()) {
+            typename Media::Brush borderBrush{nullptr};
+            if (auto grid =
+                    element.template try_as<typename Controls::Grid>()) {
                 borderBrush = grid.BorderBrush();
-            } else if (auto stackPanel =
-                           element.try_as<Controls::StackPanel>()) {
+            } else if (auto stackPanel = element.template try_as<
+                                         typename Controls::StackPanel>()) {
                 borderBrush = stackPanel.BorderBrush();
             } else if (auto relativePanel =
-                           element.try_as<Controls::RelativePanel>()) {
+                           element.template try_as<
+                               typename Controls::RelativePanel>()) {
                 borderBrush = relativePanel.BorderBrush();
             }
             return BrushPaints(panel.Background()) || BrushPaints(borderBrush);
         }
 
-        if (auto border = element.try_as<Controls::Border>()) {
+        if (auto border =
+                element.template try_as<typename Controls::Border>()) {
             return BrushPaints(border.Background()) ||
                    BrushPaints(border.BorderBrush());
         }
 
-        if (auto presenter = element.try_as<Controls::ContentPresenter>()) {
+        if (auto presenter =
+                element
+                    .template try_as<typename Controls::ContentPresenter>()) {
             return BrushPaints(presenter.Background()) ||
                    BrushPaints(presenter.BorderBrush());
         }
 
-        if (auto repeater = element.try_as<muxc::ItemsRepeater>()) {
+        if (auto repeater =
+                element.template try_as<typename muxc::ItemsRepeater>()) {
             return BrushPaints(repeater.Background());
         }
 
-        return !element.try_as<Controls::Control>();
+        return !element.template try_as<typename Controls::Control>();
     }
 
     static bool ElementTreePaints(UIElement const& element) {
@@ -20465,7 +20738,7 @@ void XamlBlurBrush::RefreshBrush()
         int count = Media::VisualTreeHelper::GetChildrenCount(element);
         for (int i = 0; i < count; i++) {
             auto child = Media::VisualTreeHelper::GetChild(element, i)
-                             .try_as<UIElement>();
+                             .template try_as<UIElement>();
             if (child && ElementTreePaints(child)) {
                 return true;
             }
@@ -20478,8 +20751,8 @@ void XamlBlurBrush::RefreshBrush()
     // anything apart from its children.
     static bool AncestorsPaint(UIElement const& element,
                                UIElement const& root) {
-        auto ancestor =
-            Media::VisualTreeHelper::GetParent(element).try_as<UIElement>();
+        auto ancestor = Media::VisualTreeHelper::GetParent(element)
+                            .template try_as<UIElement>();
         while (ancestor) {
             if (ElementPaintsItself(ancestor)) {
                 return true;
@@ -20490,7 +20763,7 @@ void XamlBlurBrush::RefreshBrush()
             }
 
             ancestor = Media::VisualTreeHelper::GetParent(ancestor)
-                           .try_as<UIElement>();
+                           .template try_as<UIElement>();
         }
 
         return false;
@@ -20521,8 +20794,8 @@ void XamlBlurBrush::RefreshBrush()
                 return true;
             }
 
-            auto elementFe = element.try_as<FrameworkElement>();
-            auto parentFe = parent.try_as<FrameworkElement>();
+            auto elementFe = element.template try_as<FrameworkElement>();
+            auto parentFe = parent.template try_as<FrameworkElement>();
             return elementFe && parentFe &&
                    elementFe.FlowDirection() != parentFe.FlowDirection();
         } catch (winrt::hresult_error const& ex) {
@@ -20544,7 +20817,7 @@ void XamlBlurBrush::RefreshBrush()
         try {
             while (element && element != ancestor) {
                 auto parent = Media::VisualTreeHelper::GetParent(element)
-                                  .try_as<UIElement>();
+                                  .template try_as<UIElement>();
                 if (!parent) {
                     break;
                 }
@@ -20698,7 +20971,7 @@ void XamlBlurBrush::RefreshBrush()
                 for (int i = 0; i < count; i++) {
                     auto item =
                         Media::VisualTreeHelper::GetChild(parts.repeater, i)
-                            .try_as<FrameworkElement>();
+                            .template try_as<FrameworkElement>();
                     if (!item || item == systemTrayItem ||
                         item.Visibility() != Visibility::Visible) {
                         continue;
@@ -21036,7 +21309,8 @@ void XamlBlurBrush::RefreshBrush()
             return;
         }
 
-        auto source = inspectable.try_as<wuxh::DesktopWindowXamlSource>();
+        auto source =
+            inspectable.try_as<typename Hosting::DesktopWindowXamlSource>();
         if (!source) {
             return;
         }
@@ -21270,7 +21544,7 @@ void XamlBlurBrush::RefreshBrush()
             int count = Media::VisualTreeHelper::GetChildrenCount(element);
             for (int i = 0; i < count; i++) {
                 if (auto child = Media::VisualTreeHelper::GetChild(element, i)
-                                     .try_as<FrameworkElement>()) {
+                                     .template try_as<FrameworkElement>()) {
                     children.push_back(std::move(child));
                 }
             }
@@ -21332,8 +21606,11 @@ void XamlBlurBrush::RefreshBrush()
             DependencyObject child = element;
             while (child) {
                 auto parent = Media::VisualTreeHelper::GetParent(child);
-                if (auto repeater = parent.try_as<muxc::ItemsRepeater>()) {
-                    if (repeater.GetElementIndex(child.as<UIElement>()) < 0) {
+                if (auto repeater =
+                        parent
+                            .template try_as<typename muxc::ItemsRepeater>()) {
+                    if (repeater.GetElementIndex(
+                            child.template as<UIElement>()) < 0) {
                         return true;
                     }
                 }
@@ -21348,10 +21625,10 @@ void XamlBlurBrush::RefreshBrush()
     }
 
     static inline thread_local bool g_recycledItemCapturesRefreshQueued;
-    static inline thread_local winrt::Windows::System::DispatcherQueueTimer
+    static inline thread_local DispatcherQueueTimer
         g_recycledItemCapturesRefreshTimer{nullptr};
-    static inline thread_local winrt::Windows::System::DispatcherQueueTimer::
-        Tick_revoker g_recycledItemCapturesRefreshTimerTickRevoker;
+    static inline thread_local DispatcherQueueTimer::Tick_revoker
+        g_recycledItemCapturesRefreshTimerTickRevoker;
 
     // The captures of an element in a recycled repeater item are withdrawn, as
     // if the item was removed: the recycle pool keeps the item in the tree, out
@@ -21443,8 +21720,7 @@ void XamlBlurBrush::RefreshBrush()
 
         try {
             if (!g_recycledItemCapturesRefreshTimer) {
-                auto dispatcherQueue = winrt::Windows::System::DispatcherQueue::
-                    GetForCurrentThread();
+                auto dispatcherQueue = DispatcherQueue::GetForCurrentThread();
                 if (!dispatcherQueue) {
                     Wh_Log(L"No dispatcher queue, recycled item captures stay");
                     return;
@@ -21458,7 +21734,7 @@ void XamlBlurBrush::RefreshBrush()
                 g_recycledItemCapturesRefreshTimerTickRevoker =
                     g_recycledItemCapturesRefreshTimer.Tick(
                         winrt::auto_revoke,
-                        [](winrt::Windows::System::DispatcherQueueTimer const&,
+                        [](DispatcherQueueTimer const&,
                            winrt::Windows::Foundation::IInspectable const&) {
                             RefreshRecycledItemCaptures();
                         });
@@ -21492,7 +21768,7 @@ void XamlBlurBrush::RefreshBrush()
     // Treat a cleared element as removed and a prepared one as newly added.
     static void HandleVirtualizingRepeater(ElementId elementId,
                                            FrameworkElement element) {
-        auto repeater = element.try_as<muxc::ItemsRepeater>();
+        auto repeater = element.template try_as<typename muxc::ItemsRepeater>();
         if (!repeater || g_virtualizingRepeaters.contains(elementId)) {
             return;
         }
@@ -21510,7 +21786,8 @@ void XamlBlurBrush::RefreshBrush()
                 // captures even when the item itself has no id.
                 QueueRecycledItemCapturesRefresh();
 
-                auto element = args.Element().try_as<FrameworkElement>();
+                auto element =
+                    args.Element().template try_as<FrameworkElement>();
                 if (!element) {
                     return;
                 }
@@ -21536,7 +21813,8 @@ void XamlBlurBrush::RefreshBrush()
                muxc::ItemsRepeaterElementPreparedEventArgs const& args) {
                 QueueRecycledItemCapturesRefresh();
 
-                auto element = args.Element().try_as<FrameworkElement>();
+                auto element =
+                    args.Element().template try_as<FrameworkElement>();
                 if (!element) {
                     return;
                 }
@@ -21604,8 +21882,9 @@ void XamlBlurBrush::RefreshBrush()
     static void MarkIfInRecyclePool(ElementId elementId,
                                     FrameworkElement element) {
         try {
-            auto repeater = Media::VisualTreeHelper::GetParent(element)
-                                .try_as<muxc::ItemsRepeater>();
+            auto repeater =
+                Media::VisualTreeHelper::GetParent(element)
+                    .template try_as<typename muxc::ItemsRepeater>();
             if (repeater && repeater.GetElementIndex(element) < 0) {
                 g_recycledElements.insert(elementId);
             }
@@ -21614,19 +21893,16 @@ void XamlBlurBrush::RefreshBrush()
         }
     }
 
-    static void MergeResourceVariables();
-    static void EnsureResourceVariablesMerged();
-
     // The elements whose styles wait for their first measure, see
     // WaitForMeasureToApplyCustomizations. A one-shot timer applies the styles
     // of those still waiting from the dispatcher, for an element which isn't
     // measured, such as a collapsed one.
     static inline thread_local std::vector<ElementId>
         g_elementsWaitingForMeasure;
-    static inline thread_local winrt::Windows::System::DispatcherQueueTimer
-        g_waitForMeasureTimer{nullptr};
-    static inline thread_local winrt::Windows::System::DispatcherQueueTimer::
-        Tick_revoker g_waitForMeasureTimerTickRevoker;
+    static inline thread_local DispatcherQueueTimer g_waitForMeasureTimer{
+        nullptr};
+    static inline thread_local DispatcherQueueTimer::Tick_revoker
+        g_waitForMeasureTimerTickRevoker;
 
     static void ApplyCustomizationsAfterWait(ElementId elementId) {
         auto it = g_elementsCustomizationState.find(elementId);
@@ -21682,20 +21958,20 @@ void XamlBlurBrush::RefreshBrush()
         }
 
         auto parent = Media::VisualTreeHelper::GetParent(element)
-                          .try_as<FrameworkElement>();
+                          .template try_as<FrameworkElement>();
         if (!parent) {
             return false;
         }
 
         bool newParent = !IsLaidOut(parent);
-        if (!newParent && !parent.try_as<Controls::Control>()) {
+        if (!newParent &&
+            !parent.template try_as<typename Controls::Control>()) {
             return false;
         }
 
         try {
             if (!g_waitForMeasureTimer) {
-                auto dispatcherQueue = winrt::Windows::System::DispatcherQueue::
-                    GetForCurrentThread();
+                auto dispatcherQueue = DispatcherQueue::GetForCurrentThread();
                 if (!dispatcherQueue) {
                     return false;
                 }
@@ -21704,7 +21980,7 @@ void XamlBlurBrush::RefreshBrush()
                 g_waitForMeasureTimer.IsRepeating(false);
                 g_waitForMeasureTimerTickRevoker = g_waitForMeasureTimer.Tick(
                     winrt::auto_revoke,
-                    [](winrt::Windows::System::DispatcherQueueTimer const&,
+                    [](DispatcherQueueTimer const&,
                        winrt::Windows::Foundation::IInspectable const&) {
                         DrainElementsWaitingForMeasure();
                     });
@@ -21759,7 +22035,7 @@ void XamlBlurBrush::RefreshBrush()
     static void ApplyCustomizations(ElementId elementId,
                                     FrameworkElement element,
                                     PCWSTR fallbackClassName,
-                                    bool waitForMeasure) {
+                                    bool waitForMeasure = true) {
         // The app's resources can be reset during initialization, even after
         // the first element is added, so the resource variables are merged on
         // the first element add and verified on subsequent ones.
@@ -21888,10 +22164,10 @@ void XamlBlurBrush::RefreshBrush()
         g_pendingDiagnosticsRelease;
     static inline thread_local ULONGLONG g_lastDiagnosticsReleaseQueueTick;
     static inline thread_local bool g_diagnosticsReleaseDrainQueued;
-    static inline thread_local winrt::Windows::System::DispatcherQueueTimer
+    static inline thread_local DispatcherQueueTimer
         g_diagnosticsReleaseDrainTimer{nullptr};
-    static inline thread_local winrt::Windows::System::DispatcherQueueTimer::
-        Tick_revoker g_diagnosticsReleaseDrainTimerTickRevoker;
+    static inline thread_local DispatcherQueueTimer::Tick_revoker
+        g_diagnosticsReleaseDrainTimerTickRevoker;
 
     // Long enough to sit out a tree being built.
     static constexpr ULONGLONG kDiagnosticsReleaseDelay = 200;
@@ -21944,7 +22220,7 @@ void XamlBlurBrush::RefreshBrush()
         auto pending = std::move(g_pendingDiagnosticsRelease);
         g_pendingDiagnosticsRelease.clear();
 
-        auto visualTreeWatcher = GetVisualTreeWatcher();
+        auto visualTreeWatcher = GetVisualTreeWatcher<WinUI>();
         if (!visualTreeWatcher) {
             return;
         }
@@ -21984,8 +22260,6 @@ void XamlBlurBrush::RefreshBrush()
         ReapStyleVariableStates();
     }
 
-    static void DrainDiagnosticsReleases();
-
     // Reports arrive from inside XAML's own Enter and Leave walks, and a
     // release there re-enters the diagnostics while the tree is being mutated:
     // dropping the last reference to an element the walk is still visiting
@@ -21999,8 +22273,7 @@ void XamlBlurBrush::RefreshBrush()
     static void ArmDiagnosticsReleaseDrain(ULONGLONG delay) {
         try {
             if (!g_diagnosticsReleaseDrainTimer) {
-                auto dispatcherQueue = winrt::Windows::System::DispatcherQueue::
-                    GetForCurrentThread();
+                auto dispatcherQueue = DispatcherQueue::GetForCurrentThread();
                 if (!dispatcherQueue) {
                     // Releasing from here is the one thing that isn't safe, so
                     // the elements stay held instead.
@@ -22013,7 +22286,7 @@ void XamlBlurBrush::RefreshBrush()
                 g_diagnosticsReleaseDrainTimerTickRevoker =
                     g_diagnosticsReleaseDrainTimer.Tick(
                         winrt::auto_revoke,
-                        [](winrt::Windows::System::DispatcherQueueTimer const&,
+                        [](DispatcherQueueTimer const&,
                            winrt::Windows::Foundation::IInspectable const&) {
                             DrainDiagnosticsReleases();
                         });
@@ -22086,7 +22359,7 @@ void XamlBlurBrush::RefreshBrush()
     // holds it, closes only once the elements with state in it have objects of
     // their own to report their removal.
     static void ReleaseIslandRoot(InstanceHandle handle) {
-        auto visualTreeWatcher = GetVisualTreeWatcher();
+        auto visualTreeWatcher = GetVisualTreeWatcher<WinUI>();
         if (!visualTreeWatcher) {
             return;
         }
@@ -22511,10 +22784,12 @@ void XamlBlurBrush::RefreshBrush()
     static std::wstring AdjustTypeName(std::wstring_view type) {
         if (type.find_first_of(L".:") == type.npos) {
             if (type == L"Rectangle") {
-                return L"Windows.UI.Xaml.Shapes.Rectangle";
+                return std::wstring{WinUI::kXamlNamespace} +
+                       L"Shapes.Rectangle";
             }
 
-            return L"Windows.UI.Xaml.Controls." + std::wstring{type};
+            return std::wstring{WinUI::kXamlNamespace} + L"Controls." +
+                   std::wstring{type};
         }
 
         static const std::vector<
@@ -22806,7 +23081,7 @@ void XamlBlurBrush::RefreshBrush()
         xaml += L"        </Setter>\n";
 
         auto style = GetStyleFromXamlSetters(L"FrameworkElement", xaml);
-        return style.Setters().GetAt(0).as<Setter>().Value();
+        return style.Setters().GetAt(0).template as<Setter>().Value();
     }
 
     static bool ProcessResourceVariable(ResourceDictionary resources,
@@ -22883,7 +23158,8 @@ void XamlBlurBrush::RefreshBrush()
                 }
 
                 value = Markup::XamlBindingHelper::ConvertValue(
-                    Interop::TypeName{resourceClassName},
+                    winrt::Windows::UI::Xaml::Interop::TypeName{
+                        resourceClassName},
                     winrt::box_value(entry.value));
                 break;
             }
@@ -22917,10 +23193,10 @@ void XamlBlurBrush::RefreshBrush()
 
         auto darkDict = g_resourceVariablesThemeDict.ThemeDictionaries()
                             .TryLookup(winrt::box_value(L"Dark"))
-                            .try_as<ResourceDictionary>();
+                            .template try_as<ResourceDictionary>();
         auto lightDict = g_resourceVariablesThemeDict.ThemeDictionaries()
                              .TryLookup(winrt::box_value(L"Light"))
-                             .try_as<ResourceDictionary>();
+                             .template try_as<ResourceDictionary>();
 
         for (const auto& entry : g_resourceVariables) {
             if (entry.type != ResourceVariableType::ThemeResourceReference) {
@@ -23029,8 +23305,7 @@ void XamlBlurBrush::RefreshBrush()
         // Register for color changes to refresh theme resource references.
         if (hasThemeResourceReferences && !g_colorValuesChangedToken) {
             g_uiSettings = winrt::Windows::UI::ViewManagement::UISettings();
-            auto dispatcherQueue =
-                winrt::Windows::System::DispatcherQueue::GetForCurrentThread();
+            auto dispatcherQueue = DispatcherQueue::GetForCurrentThread();
             g_colorValuesChangedToken = g_uiSettings.ColorValuesChanged(
                 [dispatcherQueue](auto&&, auto&&) {
                     dispatcherQueue.TryEnqueue(RefreshThemeResourceEntries);
@@ -23243,10 +23518,10 @@ void XamlBlurBrush::RefreshBrush()
         ResourceDictionary themeDict) {
         auto darkDict = themeDict.ThemeDictionaries()
                             .TryLookup(winrt::box_value(L"Dark"))
-                            .try_as<ResourceDictionary>();
+                            .template try_as<ResourceDictionary>();
         auto lightDict = themeDict.ThemeDictionaries()
                              .TryLookup(winrt::box_value(L"Light"))
-                             .try_as<ResourceDictionary>();
+                             .template try_as<ResourceDictionary>();
 
         std::vector<winrt::hstring> keys;
         std::unordered_set<std::wstring> seenKeys;
@@ -23294,10 +23569,10 @@ void XamlBlurBrush::RefreshBrush()
 
         auto keptDarkDict = keptDict.ThemeDictionaries()
                                 .Lookup(winrt::box_value(L"Dark"))
-                                .as<ResourceDictionary>();
+                                .template as<ResourceDictionary>();
         auto keptLightDict = keptDict.ThemeDictionaries()
                                  .Lookup(winrt::box_value(L"Light"))
-                                 .as<ResourceDictionary>();
+                                 .template as<ResourceDictionary>();
 
         for (const auto& key : keys) {
             auto boxedKey = winrt::box_value(key);
@@ -23494,7 +23769,7 @@ void XamlBlurBrush::RefreshBrush()
     }
 
     static winrt::com_ptr<VisualTreeWatcher> UninitializeSettingsAndTap() {
-        auto watcher = ExchangeVisualTreeWatcher(nullptr);
+        auto watcher = ExchangeVisualTreeWatcher<WinUI>(nullptr);
         if (watcher) {
             watcher->UnadviseVisualTreeChange();
         }
@@ -23503,63 +23778,6 @@ void XamlBlurBrush::RefreshBrush()
 
         return watcher;
     }
-
-// Bounds the wait for a thread which doesn't get to its messages, giving up the
-// guarantee for that thread rather than hanging the caller.
-constexpr UINT kUnadvisedVisualTreeWatcherWaitTimeout = 5000;
-
-// Any window of the thread. EnumThreadWindows doesn't report message-only
-// windows, so those are looked through when it finds none.
-HWND FindThreadWindow(DWORD threadId) {
-    HWND hWnd = nullptr;
-    EnumThreadWindows(
-        threadId,
-        [](HWND hWnd, LPARAM lParam) -> BOOL {
-            *reinterpret_cast<HWND*>(lParam) = hWnd;
-            return FALSE;
-        },
-        reinterpret_cast<LPARAM>(&hWnd));
-    if (hWnd) {
-        return hWnd;
-    }
-
-    while ((hWnd = FindWindowEx(HWND_MESSAGE, hWnd, nullptr, nullptr))) {
-        if (GetWindowThreadProcessId(hWnd, nullptr) == threadId) {
-            return hWnd;
-        }
-    }
-
-    return nullptr;
-}
-
-// XAML calls the watcher without holding a reference, so a thread it was called
-// on can still be inside a call after the unadvise. A thread which processes a
-// message sent after the unadvise is past any such call.
-//
-// The watcher can hold the last reference to the diagnostics, whose destruction
-// stops XAML from reporting mutations to any diagnostics created before it, so
-// this has to come before the TAP is injected again.
-void ReleaseUnadvisedVisualTreeWatcher(
-    winrt::com_ptr<VisualTreeWatcher> watcher) {
-    if (!watcher) {
-        return;
-    }
-
-    for (DWORD threadId : watcher->GetCallbackThreadIds()) {
-        HWND hWnd = FindThreadWindow(threadId);
-
-        // The id may have been reused by a thread of another process.
-        DWORD processId = 0;
-        if (!hWnd || !GetWindowThreadProcessId(hWnd, &processId) ||
-            processId != GetCurrentProcessId()) {
-            Wh_Log(L"No window to wait on for thread %u", threadId);
-            continue;
-        }
-
-        SendMessageTimeout(hWnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG,
-                           kUnadvisedVisualTreeWatcherWaitTimeout, nullptr);
-    }
-}
 
     using VisualTreeHelper_GetChildrenCount_t = HRESULT(
         STDMETHODCALLTYPE*)(void* pThis, void* reference, INT32* result);
@@ -23599,7 +23817,8 @@ void ReleaseUnadvisedVisualTreeWatcher(
 
         try {
             auto statics = winrt::get_activation_factory<
-                Media::VisualTreeHelper, Media::IVisualTreeHelperStatics>();
+                typename Media::VisualTreeHelper,
+                typename Media::IVisualTreeHelperStatics>();
             // After IInspectable: FindElementsInHostCoordinates (2),
             // FindAllElementsInHostCoordinates (2), GetChild, GetChildrenCount.
             auto vtable = *static_cast<void***>(winrt::get_abi(statics));
@@ -23634,11 +23853,70 @@ void ReleaseUnadvisedVisualTreeWatcher(
             return;
         }
 
-        HRESULT hr = InjectWindhawkTAP();
+        HRESULT hr = InjectWindhawkTAP<WinUI>();
         if (FAILED(hr)) {
             Wh_Log(L"Error %08X", hr);
         }
     }
+};
+
+// Bounds the wait for a thread which doesn't get to its messages, giving up the
+// guarantee for that thread rather than hanging the caller.
+constexpr UINT kUnadvisedVisualTreeWatcherWaitTimeout = 5000;
+
+// Any window of the thread. EnumThreadWindows doesn't report message-only
+// windows, so those are looked through when it finds none.
+HWND FindThreadWindow(DWORD threadId) {
+    HWND hWnd = nullptr;
+    EnumThreadWindows(
+        threadId,
+        [](HWND hWnd, LPARAM lParam) -> BOOL {
+            *reinterpret_cast<HWND*>(lParam) = hWnd;
+            return FALSE;
+        },
+        reinterpret_cast<LPARAM>(&hWnd));
+    if (hWnd) {
+        return hWnd;
+    }
+
+    while ((hWnd = FindWindowEx(HWND_MESSAGE, hWnd, nullptr, nullptr))) {
+        if (GetWindowThreadProcessId(hWnd, nullptr) == threadId) {
+            return hWnd;
+        }
+    }
+
+    return nullptr;
+}
+
+// XAML calls the watcher without holding a reference, so a thread it was called
+// on can still be inside a call after the unadvise. A thread which processes a
+// message sent after the unadvise is past any such call.
+//
+// The watcher can hold the last reference to the diagnostics, whose destruction
+// stops XAML from reporting mutations to any diagnostics created before it, so
+// this has to come before the TAP is injected again.
+template <typename WinUI>
+void ReleaseUnadvisedVisualTreeWatcher(
+    winrt::com_ptr<VisualTreeWatcher<WinUI>> watcher) {
+    if (!watcher) {
+        return;
+    }
+
+    for (DWORD threadId : watcher->GetCallbackThreadIds()) {
+        HWND hWnd = FindThreadWindow(threadId);
+
+        // The id may have been reused by a thread of another process.
+        DWORD processId = 0;
+        if (!hWnd || !GetWindowThreadProcessId(hWnd, &processId) ||
+            processId != GetCurrentProcessId()) {
+            Wh_Log(L"No window to wait on for thread %u", threadId);
+            continue;
+        }
+
+        SendMessageTimeout(hWnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG,
+                           kUnadvisedVisualTreeWatcherWaitTimeout, nullptr);
+    }
+}
 
 using RunFromWindowThreadProc_t = void(WINAPI*)(PVOID parameter);
 
@@ -23701,8 +23979,9 @@ void OnWindowCreated(HWND hWnd,
     // Only on an initialized thread, since teardown only visits those and a
     // subclass left behind would outlive the mod. A taskbar created before its
     // thread is initialized is picked up by the sweep there.
-    if (g_initializedForThread && IsTaskbarTopLevelWindow(hWnd)) {
-        EnsureTaskbarSurfaceSubclass(hWnd);
+    if (Styler<WinUI2>::g_initializedForThread &&
+        Styler<WinUI2>::IsTaskbarTopLevelWindow(hWnd)) {
+        Styler<WinUI2>::EnsureTaskbarSurfaceSubclass(hWnd);
     }
 
     WCHAR className[64];
@@ -23712,8 +23991,8 @@ void OnWindowCreated(HWND hWnd,
         GetClassName(hWndParent, className, ARRAYSIZE(className)) &&
         _wcsicmp(className, L"Shell_TrayWnd") == 0) {
         Wh_Log(L"Initializing - Created DesktopWindowContentBridge window");
-        InitializeForCurrentThread();
-        InitializeSettingsAndTap();
+        Styler<WinUI2>::InitializeForCurrentThread();
+        Styler<WinUI2>::InitializeSettingsAndTap();
         return;
     }
 
@@ -23722,8 +24001,8 @@ void OnWindowCreated(HWND hWnd,
          _wcsicmp(lpClassName, L"Shell_InputSwitchTopLevelWindow") == 0)) {
         Wh_Log(L"Initializing - Created XAML host window: %08X via %S",
                (DWORD)(ULONG_PTR)hWnd, funcName);
-        InitializeForCurrentThread();
-        InitializeSettingsAndTap();
+        Styler<WinUI2>::InitializeForCurrentThread();
+        Styler<WinUI2>::InitializeSettingsAndTap();
         return;
     }
 }
@@ -24221,6 +24500,102 @@ void LoadSettings() {
     Wh_FreeStringSetting(xamlDiagnosticsHandling);
 }
 
+template <typename WinUI>
+void InitializeStyler() {
+    bool initialize = false;
+
+    HWND hTaskbarUiWnd = GetTaskbarUiWnd();
+    if (hTaskbarUiWnd) {
+        Wh_Log(L"Initializing - Found DesktopWindowContentBridge window");
+        RunFromWindowThread(
+            hTaskbarUiWnd,
+            [](PVOID) { Styler<WinUI>::InitializeForCurrentThread(); },
+            nullptr);
+        initialize = true;
+    }
+
+    for (auto hXamlHostWnd : GetXamlHostWnds()) {
+        Wh_Log(L"Initializing for %08X", (DWORD)(ULONG_PTR)hXamlHostWnd);
+        RunFromWindowThread(
+            hXamlHostWnd,
+            [](PVOID) { Styler<WinUI>::InitializeForCurrentThread(); },
+            nullptr);
+        initialize = true;
+    }
+
+    if (initialize) {
+        Styler<WinUI>::InitializeSettingsAndTap();
+    }
+}
+
+template <typename WinUI>
+void UninitializeStyler() {
+    Styler<WinUI>::StopImageDownloads();
+
+    // Before the UI threads are uninitialized, so that a retry can't be
+    // scheduled on a thread which is being uninitialized.
+    Styler<WinUI>::StopImageLoadRetries();
+
+    auto unadvisedWatcher = Styler<WinUI>::UninitializeSettingsAndTap();
+
+    HWND hTaskbarUiWnd = GetTaskbarUiWnd();
+    if (hTaskbarUiWnd) {
+        Wh_Log(L"Uninitializing - Found DesktopWindowContentBridge window");
+        RunFromWindowThread(
+            hTaskbarUiWnd,
+            [](PVOID) { Styler<WinUI>::UninitializeForCurrentThread(); },
+            nullptr);
+    }
+
+    for (auto hXamlHostWnd : GetXamlHostWnds()) {
+        Wh_Log(L"Uninitializing for %08X", (DWORD)(ULONG_PTR)hXamlHostWnd);
+        RunFromWindowThread(
+            hXamlHostWnd,
+            [](PVOID) { Styler<WinUI>::UninitializeForCurrentThread(); },
+            nullptr);
+    }
+
+    ReleaseUnadvisedVisualTreeWatcher(std::move(unadvisedWatcher));
+}
+
+template <typename WinUI>
+void ReinitializeStyler() {
+    auto unadvisedWatcher = Styler<WinUI>::UninitializeSettingsAndTap();
+
+    bool initialize = false;
+
+    HWND hTaskbarUiWnd = GetTaskbarUiWnd();
+    if (hTaskbarUiWnd) {
+        Wh_Log(L"Reinitializing - Found DesktopWindowContentBridge window");
+        RunFromWindowThread(
+            hTaskbarUiWnd,
+            [](PVOID) {
+                Styler<WinUI>::UninitializeForCurrentThread();
+                Styler<WinUI>::InitializeForCurrentThread();
+            },
+            nullptr);
+        initialize = true;
+    }
+
+    for (auto hXamlHostWnd : GetXamlHostWnds()) {
+        Wh_Log(L"Reinitializing for %08X", (DWORD)(ULONG_PTR)hXamlHostWnd);
+        RunFromWindowThread(
+            hXamlHostWnd,
+            [](PVOID) {
+                Styler<WinUI>::UninitializeForCurrentThread();
+                Styler<WinUI>::InitializeForCurrentThread();
+            },
+            nullptr);
+        initialize = true;
+    }
+
+    ReleaseUnadvisedVisualTreeWatcher(std::move(unadvisedWatcher));
+
+    if (initialize) {
+        Styler<WinUI>::InitializeSettingsAndTap();
+    }
+}
+
 BOOL Wh_ModInit() {
     Wh_Log(L">");
 
@@ -24278,27 +24653,7 @@ BOOL Wh_ModInit() {
 void Wh_ModAfterInit() {
     Wh_Log(L">");
 
-    bool initialize = false;
-
-    HWND hTaskbarUiWnd = GetTaskbarUiWnd();
-    if (hTaskbarUiWnd) {
-        Wh_Log(L"Initializing - Found DesktopWindowContentBridge window");
-        RunFromWindowThread(
-            hTaskbarUiWnd, [](PVOID) { InitializeForCurrentThread(); },
-            nullptr);
-        initialize = true;
-    }
-
-    for (auto hXamlHostWnd : GetXamlHostWnds()) {
-        Wh_Log(L"Initializing for %08X", (DWORD)(ULONG_PTR)hXamlHostWnd);
-        RunFromWindowThread(
-            hXamlHostWnd, [](PVOID) { InitializeForCurrentThread(); }, nullptr);
-        initialize = true;
-    }
-
-    if (initialize) {
-        InitializeSettingsAndTap();
-    }
+    InitializeStyler<WinUI2>();
 }
 
 void Wh_ModUninit() {
@@ -24317,69 +24672,13 @@ void Wh_ModUninit() {
 
     StopStatsTimer();
 
-    StopImageDownloads();
-
-    // Before the UI threads are uninitialized, so that a retry can't be
-    // scheduled on a thread which is being uninitialized.
-    StopImageLoadRetries();
-
-    auto unadvisedWatcher = UninitializeSettingsAndTap();
-
-    HWND hTaskbarUiWnd = GetTaskbarUiWnd();
-    if (hTaskbarUiWnd) {
-        Wh_Log(L"Uninitializing - Found DesktopWindowContentBridge window");
-        RunFromWindowThread(
-            hTaskbarUiWnd, [](PVOID) { UninitializeForCurrentThread(); },
-            nullptr);
-    }
-
-    for (auto hXamlHostWnd : GetXamlHostWnds()) {
-        Wh_Log(L"Uninitializing for %08X", (DWORD)(ULONG_PTR)hXamlHostWnd);
-        RunFromWindowThread(
-            hXamlHostWnd, [](PVOID) { UninitializeForCurrentThread(); },
-            nullptr);
-    }
-
-    ReleaseUnadvisedVisualTreeWatcher(std::move(unadvisedWatcher));
+    UninitializeStyler<WinUI2>();
 }
 
 void Wh_ModSettingsChanged() {
     Wh_Log(L">");
 
-    auto unadvisedWatcher = UninitializeSettingsAndTap();
-
     LoadSettings();
 
-    bool initialize = false;
-
-    HWND hTaskbarUiWnd = GetTaskbarUiWnd();
-    if (hTaskbarUiWnd) {
-        Wh_Log(L"Reinitializing - Found DesktopWindowContentBridge window");
-        RunFromWindowThread(
-            hTaskbarUiWnd,
-            [](PVOID) {
-                UninitializeForCurrentThread();
-                InitializeForCurrentThread();
-            },
-            nullptr);
-        initialize = true;
-    }
-
-    for (auto hXamlHostWnd : GetXamlHostWnds()) {
-        Wh_Log(L"Reinitializing for %08X", (DWORD)(ULONG_PTR)hXamlHostWnd);
-        RunFromWindowThread(
-            hXamlHostWnd,
-            [](PVOID) {
-                UninitializeForCurrentThread();
-                InitializeForCurrentThread();
-            },
-            nullptr);
-        initialize = true;
-    }
-
-    ReleaseUnadvisedVisualTreeWatcher(std::move(unadvisedWatcher));
-
-    if (initialize) {
-        InitializeSettingsAndTap();
-    }
+    ReinitializeStyler<WinUI2>();
 }
