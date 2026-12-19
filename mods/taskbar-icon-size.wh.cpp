@@ -80,6 +80,16 @@ Also check out the **Taskbar tray icon spacing and grid** mod.
 
     Used in newer Windows 11 builds with support for small taskbar icons (around
     July 2025)
+- ShrinkToFit: false
+  $name: Shrink taskbar buttons gradually
+  $description: >-
+    When the taskbar is full, shrink the taskbar buttons and icons only as much
+    as needed to fit, instead of switching to the small size. The buttons are
+    shrunk down to the small taskbar button width, and the icons are shrunk
+    proportionally.
+
+    Used in newer Windows 11 builds with support for small taskbar icons, if
+    Windows is set to show smaller taskbar buttons when the taskbar is full
 */
 // ==/WindhawkModSettings==
 
@@ -92,6 +102,7 @@ Also check out the **Taskbar tray icon spacing and grid** mod.
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <functional>
@@ -111,6 +122,7 @@ struct {
     int taskbarButtonWidth;
     int iconSizeSmall;
     int taskbarButtonWidthSmall;
+    bool shrinkToFit;
 } g_settings;
 
 std::atomic<bool> g_systemTrayModuleHooked;
@@ -130,6 +142,48 @@ bool g_inSystemTrayController_UpdateFrameSize;
 bool g_taskbarButtonWidthCustomized;
 
 double* double_48_value_Original;
+
+// Shrink to fit: the taskbar layout asks to switch to the small posture when
+// the buttons don't fit. Instead, the taskbar stays in the medium posture, and
+// its icon height, which is handed over to all of its buttons, is reduced. Each
+// button calculates its width from the icon height it was given, so taskbars on
+// different monitors can have different sizes.
+struct ShrinkToFitState {
+    // The width of the taskbar buttons relative to the width in the settings.
+    double ratio = 1;
+    double rasterizationScale = 0;
+    // The part of the used extent which doesn't depend on the button width.
+    std::optional<double> constantExtent;
+    // The result of the last adjustment. The same extents give the same result,
+    // so there's no need to try again, which would never let the layout settle.
+    float settledUsedExtent = 0;
+    float settledAvailableExtent = 0;
+};
+
+// The key is TaskbarConfiguration, each taskbar has its own. Only used in the
+// taskbar UI thread.
+std::unordered_map<void*, ShrinkToFitState> g_shrinkToFitStates;
+
+double GetMinButtonWidth() {
+    return std::clamp(g_settings.taskbarButtonWidthSmall, 1,
+                      std::max(g_settings.taskbarButtonWidth, 1));
+}
+
+double GetShrinkToFitRatio(void* taskbarConfiguration) {
+    auto it = g_shrinkToFitStates.find(taskbarConfiguration);
+    return it != g_shrinkToFitStates.end() ? it->second.ratio : 1;
+}
+
+double GetButtonWidthForIconHeight(double iconHeight) {
+    double buttonWidth = g_settings.taskbarButtonWidth;
+    if (!g_settings.shrinkToFit || !(iconHeight > 0) ||
+        g_settings.iconSize < 1 || buttonWidth < 1) {
+        return buttonWidth;
+    }
+
+    return std::clamp(buttonWidth * iconHeight / g_settings.iconSize,
+                      GetMinButtonWidth(), buttonWidth);
+}
 
 typedef enum MONITOR_DPI_TYPE {
     MDT_EFFECTIVE_DPI = 0,
@@ -818,6 +872,11 @@ TaskbarConfiguration_GetIconHeightInViewPixels_double_Hook(double baseHeight) {
 // which extent was picked.
 thread_local bool g_inTaskbarFrame_GetMetrics;
 thread_local std::optional<double> g_TaskbarFrame_GetMetrics_iconHeight;
+thread_local double g_TaskbarFrame_GetMetrics_shrinkToFitRatio;
+
+// Icons are loaded in the full size and scaled down by the buttons, so that
+// they aren't loaded again each time the buttons are shrunk.
+thread_local bool g_iconConfigurationSourceSize;
 
 using TaskbarConfiguration_GetIconHeightInViewPixels_method_t =
     double(WINAPI*)(void* pThis);
@@ -840,11 +899,21 @@ TaskbarConfiguration_GetIconHeightInViewPixels_method_Hook(void* pThis) {
 
     if (g_inTaskbarFrame_GetMetrics) {
         g_TaskbarFrame_GetMetrics_iconHeight = iconSize;
+        g_TaskbarFrame_GetMetrics_shrinkToFitRatio = GetShrinkToFitRatio(pThis);
         return iconSize;
     }
 
     if (!g_unloading) {
-        return iconSize <= 16 ? g_settings.iconSizeSmall : g_settings.iconSize;
+        if (iconSize <= 16) {
+            return g_settings.iconSizeSmall;
+        }
+
+        if (g_iconConfigurationSourceSize) {
+            g_iconConfigurationSourceSize = false;
+            return g_settings.iconSize;
+        }
+
+        return g_settings.iconSize * GetShrinkToFitRatio(pThis);
     }
 
     return iconSize;
@@ -1625,6 +1694,9 @@ int WINAPI SystemTrayFrame_MeasureOverride_Hook(
     return ret;
 }
 
+// The rasterization scale of the taskbar frame which is being measured.
+thread_local double g_measuredFrameRasterizationScale;
+
 using TaskbarFrame_MeasureOverride_t =
     int(WINAPI*)(void* pThis,
                  winrt::Windows::Foundation::Size size,
@@ -1649,7 +1721,15 @@ int WINAPI TaskbarFrame_MeasureOverride_Hook(
         UpdateTaskbarFrameContentGridHeight(taskbarFrameElement);
     }
 
+    if (taskbarFrameElement) {
+        if (auto xamlRoot = taskbarFrameElement.XamlRoot()) {
+            g_measuredFrameRasterizationScale = xamlRoot.RasterizationScale();
+        }
+    }
+
     int ret = TaskbarFrame_MeasureOverride_Original(pThis, size, resultSize);
+
+    g_measuredFrameRasterizationScale = 0;
 
     g_pendingMeasureOverride = false;
 
@@ -1708,8 +1788,16 @@ void* WINAPI TaskbarFrame_GetMetrics_Hook(void* pThis, void* metrics) {
         // the small button width is a value the overflow flyout accepts, so it
         // fits both.
         newValue = g_unloading ? 32 : g_settings.taskbarButtonWidthSmall;
+    } else if (g_unloading) {
+        newValue = 44;
     } else {
-        newValue = g_unloading ? 44 : g_settings.taskbarButtonWidth;
+        // Widths in between aren't accepted by the overflow flyout. It's only
+        // shown with buttons which are shrunk to the small width.
+        newValue = g_TaskbarFrame_GetMetrics_shrinkToFitRatio *
+                               g_settings.taskbarButtonWidth <
+                           GetMinButtonWidth() + 0.01
+                       ? g_settings.taskbarButtonWidthSmall
+                       : g_settings.taskbarButtonWidth;
     }
 
     // The button extent is the second member of TaskbarFrameMetrics.
@@ -1722,6 +1810,382 @@ void* WINAPI TaskbarFrame_GetMetrics_Hook(void* pThis, void* metrics) {
     }
 
     return ret;
+}
+
+using TaskbarConfiguration_UpdateIconConfiguration_t =
+    void(WINAPI*)(void* pThis);
+TaskbarConfiguration_UpdateIconConfiguration_t
+    TaskbarConfiguration_UpdateIconConfiguration_Original;
+void WINAPI TaskbarConfiguration_UpdateIconConfiguration_Hook(void* pThis) {
+    Wh_Log(L">");
+
+    // The icon height is queried first for the icon loader, and then for the
+    // buttons.
+    g_iconConfigurationSourceSize = true;
+
+    TaskbarConfiguration_UpdateIconConfiguration_Original(pThis);
+
+    g_iconConfigurationSourceSize = false;
+}
+
+// The layout whose icon size is being changed, and the new ratio if it's a
+// shrink to fit change.
+thread_local void* g_iconSizeChangeLayout;
+thread_local std::optional<double> g_iconSizeChangeRatio;
+
+// The offset of TaskbarConfiguration in TaskbarCollapsibleLayoutBase.
+size_t g_layoutConfigurationOffset;
+
+using TaskbarConfiguration_SetDynamicIconSize_t = bool(WINAPI*)(void* pThis,
+                                                                double size);
+TaskbarConfiguration_SetDynamicIconSize_t
+    TaskbarConfiguration_SetDynamicIconSize_Original;
+bool WINAPI TaskbarConfiguration_SetDynamicIconSize_Hook(void* pThis,
+                                                         double size) {
+    Wh_Log(L"> size=%f", size);
+
+    if (g_iconSizeChangeLayout && !g_layoutConfigurationOffset) {
+        // The layout calls this function with its member, so the search always
+        // ends within the object.
+        size_t offset = sizeof(void*);
+        while (*(void**)((BYTE*)g_iconSizeChangeLayout + offset) != pThis) {
+            offset += sizeof(void*);
+        }
+
+        Wh_Log(L"layoutConfigurationOffset=0x%X", offset);
+        g_layoutConfigurationOffset = offset;
+    }
+
+    if (g_iconSizeChangeRatio) {
+        g_shrinkToFitStates[pThis].ratio = *g_iconSizeChangeRatio;
+        TaskbarConfiguration_UpdateIconConfiguration_Hook(pThis);
+
+        // Makes the layout measure the buttons again.
+        return true;
+    }
+
+    return TaskbarConfiguration_SetDynamicIconSize_Original(pThis, size);
+}
+
+using TaskbarCollapsibleLayout_ChangeIconSize_t =
+    float(WINAPI*)(void* pThis, void* context, float usedExtent);
+TaskbarCollapsibleLayout_ChangeIconSize_t
+    TaskbarCollapsibleLayout_TryShrinkIcons_Original;
+TaskbarCollapsibleLayout_ChangeIconSize_t
+    TaskbarCollapsibleLayout_TryExpandIcons_Original;
+
+// The available extent of the CollapseTaskbarItems call which is in progress.
+thread_local std::optional<float> g_collapseAvailableExtent;
+
+bool IsShrinkToFitEnabled() {
+    if (!g_settings.shrinkToFit || g_unloading || !g_hasDynamicIconScaling ||
+        g_settings.taskbarButtonWidth < 1 ||
+        !TaskbarConfiguration_UpdateIconConfiguration_Original ||
+        !TaskbarConfiguration_SetDynamicIconSize_Original ||
+        !TaskbarCollapsibleLayout_TryShrinkIcons_Original ||
+        !TaskbarCollapsibleLayout_TryExpandIcons_Original) {
+        return false;
+    }
+
+    // Show smaller taskbar buttons: 0 - always, 1 - never, otherwise when the
+    // taskbar is full.
+    DWORD preference = 2;
+    DWORD size = sizeof(preference);
+    RegGetValue(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+        L"IconSizePreference", RRF_RT_REG_DWORD, nullptr, &preference, &size);
+    return preference != 0 && preference != 1;
+}
+
+ShrinkToFitState* GetShrinkToFitState(void* layout) {
+    return g_layoutConfigurationOffset
+               ? &g_shrinkToFitStates[*(void**)((BYTE*)layout +
+                                                g_layoutConfigurationOffset)]
+               : nullptr;
+}
+
+// Applies the button width and returns the new used extent.
+float SetShrinkToFitButtonWidth(void* layout,
+                                void* context,
+                                float usedExtent,
+                                double buttonWidth) {
+    g_iconSizeChangeLayout = layout;
+    g_iconSizeChangeRatio = buttonWidth / g_settings.taskbarButtonWidth;
+
+    usedExtent = TaskbarCollapsibleLayout_TryShrinkIcons_Original(
+        layout, context, usedExtent);
+
+    g_iconSizeChangeRatio.reset();
+    g_iconSizeChangeLayout = nullptr;
+
+    return usedExtent;
+}
+
+// Returns the largest button width, in whole physical pixels, with which the
+// items that take usedExtent with the current button width fit.
+double CalculateButtonWidthToFit(double usedExtent,
+                                 double availableExtent,
+                                 double buttonWidth,
+                                 std::optional<double> constantExtent,
+                                 double minButtonWidth,
+                                 double maxButtonWidth,
+                                 double rasterizationScale) {
+    // How much the used extent changes with the button width. If the constant
+    // extent isn't known, the value is too large, so the width changes less
+    // than needed, which is enough to find out the constant extent.
+    double buttonCount =
+        (usedExtent - constantExtent.value_or(0)) / buttonWidth;
+    if (buttonCount < 0.5) {
+        return maxButtonWidth;
+    }
+
+    double newButtonWidth =
+        buttonWidth + (availableExtent - usedExtent) / buttonCount;
+    newButtonWidth = std::floor(newButtonWidth * rasterizationScale + 0.01) /
+                     rasterizationScale;
+    return std::clamp(newButtonWidth, minButtonWidth, maxButtonWidth);
+}
+
+// Returns the new used extent.
+float ShrinkToFit(void* layout,
+                  void* context,
+                  float usedExtent,
+                  float availableExtent) {
+    if (!g_layoutConfigurationOffset) {
+        // Keeps the size, finds the offset.
+        usedExtent = SetShrinkToFitButtonWidth(layout, context, usedExtent,
+                                               g_settings.taskbarButtonWidth);
+    }
+
+    ShrinkToFitState* state = GetShrinkToFitState(layout);
+    if (!state || (usedExtent == state->settledUsedExtent &&
+                   availableExtent == state->settledAvailableExtent)) {
+        return usedExtent;
+    }
+
+    if (g_measuredFrameRasterizationScale) {
+        state->rasterizationScale = g_measuredFrameRasterizationScale;
+    } else if (!state->rasterizationScale) {
+        state->rasterizationScale = GetDpiForSystem() / 96.0;
+    }
+
+    double maxButtonWidth = g_settings.taskbarButtonWidth;
+
+    for (int i = 0; i < 4; i++) {
+        double buttonWidth = state->ratio * g_settings.taskbarButtonWidth;
+        double newButtonWidth = CalculateButtonWidthToFit(
+            usedExtent, availableExtent, buttonWidth, state->constantExtent,
+            GetMinButtonWidth(), maxButtonWidth, state->rasterizationScale);
+        Wh_Log(L"used=%f, available=%f, constant=%f, button width: %f->%f",
+               usedExtent, availableExtent, state->constantExtent.value_or(-1),
+               buttonWidth, newButtonWidth);
+        if (std::abs(newButtonWidth - buttonWidth) < 0.01) {
+            break;
+        }
+
+        if (usedExtent > availableExtent) {
+            // Doesn't fit, don't try it again.
+            maxButtonWidth =
+                std::max(buttonWidth - 1 / state->rasterizationScale,
+                         GetMinButtonWidth());
+            newButtonWidth = std::min(newButtonWidth, maxButtonWidth);
+        }
+
+        float newUsedExtent = SetShrinkToFitButtonWidth(
+            layout, context, usedExtent, newButtonWidth);
+
+        double buttonCount =
+            (newUsedExtent - usedExtent) / (newButtonWidth - buttonWidth);
+        if (std::abs(buttonCount - std::round(buttonCount)) < 0.05) {
+            buttonCount = std::round(buttonCount);
+        }
+
+        if (buttonCount > 0) {
+            state->constantExtent =
+                newUsedExtent - buttonCount * newButtonWidth;
+        }
+
+        usedExtent = newUsedExtent;
+    }
+
+    state->settledUsedExtent = usedExtent;
+    state->settledAvailableExtent = availableExtent;
+
+    return usedExtent;
+}
+
+float WINAPI TaskbarCollapsibleLayout_TryShrinkIcons_Hook(void* pThis,
+                                                          void* context,
+                                                          float usedExtent) {
+    Wh_Log(L"> usedExtent=%f", usedExtent);
+
+    if (!IsShrinkToFitEnabled()) {
+        return TaskbarCollapsibleLayout_TryShrinkIcons_Original(pThis, context,
+                                                                usedExtent);
+    }
+
+    if (g_collapseAvailableExtent) {
+        return ShrinkToFit(pThis, context, usedExtent,
+                           *g_collapseAvailableExtent);
+    }
+
+    // Some items are in the overflow menu, use the minimal width.
+    ShrinkToFitState* state = GetShrinkToFitState(pThis);
+    double buttonWidth =
+        (state ? state->ratio : 1) * g_settings.taskbarButtonWidth;
+    if (buttonWidth > GetMinButtonWidth() + 0.01) {
+        usedExtent = SetShrinkToFitButtonWidth(pThis, context, usedExtent,
+                                               GetMinButtonWidth());
+    }
+
+    return usedExtent;
+}
+
+using TaskbarCollapsibleLayout_CollapseTaskbarItems_t =
+    float(WINAPI*)(void* pThis,
+                   void* context,
+                   float usedExtent,
+                   float availableExtent);
+TaskbarCollapsibleLayout_CollapseTaskbarItems_t
+    TaskbarCollapsibleLayout_CollapseTaskbarItems_Original;
+float WINAPI
+TaskbarCollapsibleLayout_CollapseTaskbarItems_Hook(void* pThis,
+                                                   void* context,
+                                                   float usedExtent,
+                                                   float availableExtent) {
+    Wh_Log(L"> usedExtent=%f, availableExtent=%f", usedExtent, availableExtent);
+
+    ShrinkToFitState* state = GetShrinkToFitState(pThis);
+    bool shrunk = state && state->ratio < 1;
+
+    if (IsShrinkToFitEnabled()) {
+        if (g_smallIconSize) {
+            // The small posture was set before shrink to fit was enabled.
+            usedExtent = TaskbarCollapsibleLayout_TryExpandIcons_Original(
+                pThis, context, usedExtent);
+        }
+
+        if (shrunk && usedExtent <= availableExtent) {
+            usedExtent =
+                ShrinkToFit(pThis, context, usedExtent, availableExtent);
+        }
+    } else if (shrunk && !g_unloading) {
+        usedExtent = SetShrinkToFitButtonWidth(pThis, context, usedExtent,
+                                               g_settings.taskbarButtonWidth);
+    }
+
+    g_collapseAvailableExtent = availableExtent;
+
+    float ret = TaskbarCollapsibleLayout_CollapseTaskbarItems_Original(
+        pThis, context, usedExtent, availableExtent);
+
+    g_collapseAvailableExtent.reset();
+
+    // If there are no labels to hide, the original function only shrinks icons
+    // of the stock size.
+    if (ret > availableExtent && IsShrinkToFitEnabled()) {
+        ret = ShrinkToFit(pThis, context, ret, availableExtent);
+    }
+
+    return ret;
+}
+
+// The buttons are shrunk to the small width, but the icon height isn't the
+// stock small one which the taskbar checks for.
+bool IsShrunkToSmallWidth(double iconHeight) {
+    return !g_unloading && g_settings.shrinkToFit && !g_smallIconSize &&
+           iconHeight < g_settings.iconSize &&
+           GetButtonWidthForIconHeight(iconHeight) < GetMinButtonWidth() + 0.01;
+}
+
+// The functions below are used to estimate the extent of items which are in the
+// overflow menu. Without the correct width, less items are shown than there's
+// space for.
+using TaskListGroupViewModel_ExpandedSingleButtonMinWidth_t =
+    float(WINAPI*)(double iconHeight);
+TaskListGroupViewModel_ExpandedSingleButtonMinWidth_t
+    TaskListGroupViewModel_ExpandedSingleButtonMinWidth_Original;
+
+// Only the icon part of buttons with labels is shrunk, down to the stock width
+// with small icons.
+float GetLabeledButtonMinWidth(double iconHeight) {
+    float width = TaskListGroupViewModel_ExpandedSingleButtonMinWidth_Original(
+        iconHeight);
+    if (g_unloading || !g_settings.shrinkToFit || g_smallIconSize) {
+        return width;
+    }
+
+    float shrunkWidth = width - (g_settings.taskbarButtonWidth -
+                                 GetButtonWidthForIconHeight(iconHeight));
+    return std::max(
+        shrunkWidth,
+        TaskListGroupViewModel_ExpandedSingleButtonMinWidth_Original(16));
+}
+
+float WINAPI
+TaskListGroupViewModel_ExpandedSingleButtonMinWidth_Hook(double iconHeight) {
+    Wh_Log(L"> iconHeight=%f", iconHeight);
+
+    return GetLabeledButtonMinWidth(iconHeight);
+}
+
+// The button width of the taskbar whose overflow is being updated.
+thread_local std::optional<float> g_updateOverflowButtonWidth;
+
+using TaskListGroupViewModel_SingleButtonNoLabelMinWidth_t =
+    float(WINAPI*)(int userInteractionMode);
+TaskListGroupViewModel_SingleButtonNoLabelMinWidth_t
+    TaskListGroupViewModel_SingleButtonNoLabelMinWidth_Original;
+float WINAPI TaskListGroupViewModel_SingleButtonNoLabelMinWidth_Hook(
+    int userInteractionMode) {
+    Wh_Log(L">");
+
+    if (g_updateOverflowButtonWidth) {
+        return *g_updateOverflowButtonWidth;
+    }
+
+    return TaskListGroupViewModel_SingleButtonNoLabelMinWidth_Original(
+        userInteractionMode);
+}
+
+// Returns std::pair<float, bool> via a hidden pointer argument.
+using TaskbarCollapsibleLayout_UpdateOverflow_t = void*(
+    WINAPI*)(void* pThis, void* result, void* context, float availableExtent);
+TaskbarCollapsibleLayout_UpdateOverflow_t
+    TaskbarCollapsibleLayout_UpdateOverflow_Original;
+void* WINAPI
+TaskbarCollapsibleLayout_UpdateOverflow_Hook(void* pThis,
+                                             void* result,
+                                             void* context,
+                                             float availableExtent) {
+    Wh_Log(L"> availableExtent=%f", availableExtent);
+
+    ShrinkToFitState* state = GetShrinkToFitState(pThis);
+    if (state && state->ratio < 1 && !g_unloading) {
+        g_updateOverflowButtonWidth =
+            state->ratio * g_settings.taskbarButtonWidth;
+    }
+
+    void* ret = TaskbarCollapsibleLayout_UpdateOverflow_Original(
+        pThis, result, context, availableExtent);
+
+    g_updateOverflowButtonWidth.reset();
+
+    return ret;
+}
+
+using OverflowToggleButton_IconHeight_t = void(WINAPI*)(void* pThis,
+                                                        double height);
+OverflowToggleButton_IconHeight_t OverflowToggleButton_IconHeight_Original;
+void WINAPI OverflowToggleButton_IconHeight_Hook(void* pThis, double height) {
+    Wh_Log(L"> height=%f", height);
+
+    if (IsShrunkToSmallWidth(height)) {
+        height = 16;
+    }
+
+    OverflowToggleButton_IconHeight_Original(pThis, height);
 }
 
 using TaskListButton_UpdateButtonPadding_t = void(WINAPI*)(void* pThis);
@@ -2050,7 +2514,8 @@ void WINAPI TaskListButton_UpdateVisualStates_Hook(void* pThis) {
     Wh_Log(L">");
 
     if (TaskListButton_UpdateIconColumnDefinition_Original &&
-        (g_applyingSettings || g_taskbarButtonWidthCustomized)) {
+        (g_applyingSettings || g_taskbarButtonWidthCustomized ||
+         g_settings.shrinkToFit)) {
         LONG mediumTaskbarButtonExtentOffset =
             GetMediumTaskbarButtonExtentOffset();
         if (mediumTaskbarButtonExtentOffset) {
@@ -2060,8 +2525,13 @@ void WINAPI TaskListButton_UpdateVisualStates_Hook(void* pThis) {
                 (double*)((BYTE*)pThis + mediumTaskbarButtonExtentOffset);
             if (*mediumTaskbarButtonExtent >= 1 &&
                 *mediumTaskbarButtonExtent < 10000) {
+                size_t iconHeightOffset = GetIconHeightOffset();
                 double newValue =
-                    g_unloading ? 44 : g_settings.taskbarButtonWidth;
+                    g_unloading ? 44
+                    : iconHeightOffset
+                        ? GetButtonWidthForIconHeight(
+                              *(double*)((BYTE*)pThis + iconHeightOffset))
+                        : g_settings.taskbarButtonWidth;
                 if (newValue != *mediumTaskbarButtonExtent) {
                     Wh_Log(
                         L"Updating MediumTaskbarButtonExtent for "
@@ -2070,6 +2540,21 @@ void WINAPI TaskListButton_UpdateVisualStates_Hook(void* pThis) {
                     *mediumTaskbarButtonExtent = newValue;
                     updateButtonPadding = true;
                 }
+            }
+
+            // The minimal width of a button with a label.
+            double* mediumLabeledButtonMinWidth =
+                TaskListGroupViewModel_ExpandedSingleButtonMinWidth_Original
+                    ? mediumTaskbarButtonExtent + 2
+                    : nullptr;
+            if (mediumLabeledButtonMinWidth &&
+                *mediumLabeledButtonMinWidth >= 1 &&
+                *mediumLabeledButtonMinWidth < 10000) {
+                size_t iconHeightOffset = GetIconHeightOffset();
+                *mediumLabeledButtonMinWidth = GetLabeledButtonMinWidth(
+                    iconHeightOffset && !g_smallIconSize
+                        ? *(double*)((BYTE*)pThis + iconHeightOffset)
+                        : 24);
             }
 
             double* smallTaskbarButtonExtent =
@@ -2231,14 +2716,15 @@ void SetExperienceToggleButtonIconHeight(void* pThis, double height) {
 
 // The widget content is laid out for the stock icon size, so its margins are
 // scaled to the customized one.
-void UpdateAugmentedEntryPointContent(FrameworkElement panelElement) {
+void UpdateAugmentedEntryPointContent(FrameworkElement panelElement,
+                                      double iconHeight) {
     FrameworkElement augmentedEntryPointContentGrid =
         FindChildByName(panelElement, L"AugmentedEntryPointContentGrid");
     if (!augmentedEntryPointContentGrid) {
         return;
     }
 
-    double marginValue = static_cast<double>(40 - g_settings.iconSize) / 2;
+    double marginValue = (40 - iconHeight) / 2;
     if (marginValue < 0) {
         marginValue = 0;
     }
@@ -2386,13 +2872,19 @@ void WINAPI ExperienceToggleButton_UpdateButtonPadding_Hook(void* pThis) {
         return;
     }
 
+    double buttonWidthSetting =
+        ExperienceToggleButton_IconHeight_get_Original
+            ? GetButtonWidthForIconHeight(
+                  ExperienceToggleButton_IconHeight_get_Original(pThis))
+            : g_settings.taskbarButtonWidth;
+
     // The button sizes itself from the extents it stored when its template was
     // applied. The template isn't applied again, so the extents are set to the
     // settings here, or to the defaults when unloading.
     if (LONG offset = GetExperienceToggleButtonMediumExtentOffset()) {
         double* mediumExtent = (double*)((BYTE*)pThis + offset);
         if (*mediumExtent >= 1 && *mediumExtent < 10000) {
-            *mediumExtent = g_unloading ? 44 : g_settings.taskbarButtonWidth;
+            *mediumExtent = g_unloading ? 44 : buttonWidthSetting;
         }
 
         double* smallExtent =
@@ -2447,7 +2939,9 @@ void WINAPI ExperienceToggleButton_UpdateButtonPadding_Hook(void* pThis) {
     // AugmentedEntryPointButton::UpdateButtonPadding has no exit of its own,
     // it tail calls this one, so the widgets button arrives here as well.
     if (className == L"Taskbar.AugmentedEntryPointButton") {
-        UpdateAugmentedEntryPointContent(panelElement);
+        UpdateAugmentedEntryPointContent(
+            panelElement, g_settings.iconSize * buttonWidthSetting /
+                              std::max(g_settings.taskbarButtonWidth, 1));
         return;
     }
 
@@ -2485,7 +2979,7 @@ void WINAPI ExperienceToggleButton_UpdateButtonPadding_Hook(void* pThis) {
     double overrideWidth =
         g_unloading ? defaultWidth
                     : (g_smallIconSize ? g_settings.taskbarButtonWidthSmall
-                                       : g_settings.taskbarButtonWidth);
+                                       : buttonWidthSetting);
 
     double newWidth = overrideWidth + buttonPadding.Left + buttonPadding.Right +
                       defaultWidthExtra;
@@ -2496,14 +2990,19 @@ void WINAPI ExperienceToggleButton_UpdateButtonPadding_Hook(void* pThis) {
     }
 }
 
+FrameworkElement GetSearchButtonElement(void* pThis) {
+    FrameworkElement buttonElement = nullptr;
+    ((IUnknown**)pThis)[1]->QueryInterface(winrt::guid_of<FrameworkElement>(),
+                                           winrt::put_abi(buttonElement));
+    return buttonElement;
+}
+
 // The search box sizes the icon next to its text with the same property, so
 // only the icon-only button gets the customized icon size. The template, which
 // the button width code tells the modes apart by, isn't applied when the
 // taskbar first hands the icon height over, so the class name is used here.
 bool IsSearchIconButton(void* pThis) {
-    FrameworkElement buttonElement = nullptr;
-    ((IUnknown**)pThis)[1]->QueryInterface(winrt::guid_of<FrameworkElement>(),
-                                           winrt::put_abi(buttonElement));
+    auto buttonElement = GetSearchButtonElement(pThis);
     if (!buttonElement) {
         return false;
     }
@@ -2529,12 +3028,40 @@ void SetSearchButtonIconHeight(void* pThis, double height) {
     g_inSearchButtonBase_IconHeight = false;
 }
 
+// The icon heights of search buttons which are shrunk to fit. The key is the
+// identity of the button element.
+std::unordered_map<void*, double> g_searchButtonShrunkIconHeights;
+
+void* GetElementIdentity(FrameworkElement element) {
+    return winrt::get_abi(element.as<winrt::Windows::Foundation::IUnknown>());
+}
+
+double GetSearchButtonIconHeight(FrameworkElement buttonElement) {
+    if (g_smallIconSize) {
+        return g_settings.iconSizeSmall;
+    }
+
+    auto it =
+        g_searchButtonShrunkIconHeights.find(GetElementIdentity(buttonElement));
+    return it != g_searchButtonShrunkIconHeights.end() ? it->second
+                                                       : g_settings.iconSize;
+}
+
 void WINAPI SearchButtonBase_IconHeight_Hook(void* pThis, double height) {
     Wh_Log(L"> height=%f", height);
 
     if (!g_unloading && IsSearchIconButton(pThis)) {
-        double iconSize =
-            g_smallIconSize ? g_settings.iconSizeSmall : g_settings.iconSize;
+        auto buttonElement = GetSearchButtonElement(pThis);
+
+        void* identity = GetElementIdentity(buttonElement);
+        if (g_settings.shrinkToFit && !g_smallIconSize &&
+            height < g_settings.iconSize) {
+            g_searchButtonShrunkIconHeights[identity] = height;
+        } else {
+            g_searchButtonShrunkIconHeights.erase(identity);
+        }
+
+        double iconSize = GetSearchButtonIconHeight(buttonElement);
         if (height != iconSize) {
             Wh_Log(L"Setting height: %f->%f", height, iconSize);
             height = iconSize;
@@ -2560,19 +3087,33 @@ Controls::Grid GetSearchButtonRootPanel(FrameworkElement buttonElement) {
     return panelElement;
 }
 
-void SetSearchButtonRootPanelWidth(Controls::Grid panelElement) {
-    double buttonWidth = panelElement.Width();
-    if (!(buttonWidth > 0)) {
-        return;
-    }
-
+void SetSearchButtonRootPanelWidth(FrameworkElement buttonElement,
+                                   Controls::Grid panelElement) {
     auto buttonPadding = panelElement.Padding();
 
     double defaultWidth = g_smallIconSize ? 32 : 44;
     double overrideWidth =
-        g_unloading ? defaultWidth
-                    : (g_smallIconSize ? g_settings.taskbarButtonWidthSmall
-                                       : g_settings.taskbarButtonWidth);
+        g_unloading
+            ? defaultWidth
+            : (g_smallIconSize ? g_settings.taskbarButtonWidthSmall
+                               : GetButtonWidthForIconHeight(
+                                     GetSearchButtonIconHeight(buttonElement)));
+
+    // On a vertical taskbar, the button extent is the height of the panel.
+    double buttonHeight = panelElement.Height();
+    if (g_settings.shrinkToFit && !g_unloading && buttonHeight > 0) {
+        double newHeight =
+            overrideWidth + buttonPadding.Top + buttonPadding.Bottom - 4;
+        if (newHeight != buttonHeight) {
+            Wh_Log(L"Updating button height: %f->%f", buttonHeight, newHeight);
+            panelElement.Height(newHeight);
+        }
+    }
+
+    double buttonWidth = panelElement.Width();
+    if (!(buttonWidth > 0)) {
+        return;
+    }
 
     double newWidth =
         overrideWidth + buttonPadding.Left + buttonPadding.Right - 4;
@@ -2603,7 +3144,7 @@ int WINAPI SearchButtonBase_MeasureOverride_Hook(
                          winrt::put_abi(buttonElement));
     if (buttonElement) {
         if (auto panelElement = GetSearchButtonRootPanel(buttonElement)) {
-            SetSearchButtonRootPanelWidth(panelElement);
+            SetSearchButtonRootPanelWidth(buttonElement, panelElement);
         }
     }
 
@@ -2634,7 +3175,7 @@ void WINAPI SearchButtonBase_UpdateButtonPadding_Hook(void* pThis) {
         // Every write of the property goes through the hook above, so the
         // customized icon size is the height the button has.
         double iconHeight =
-            g_smallIconSize ? g_settings.iconSizeSmall : g_settings.iconSize;
+            GetSearchButtonIconHeight(GetSearchButtonElement(pThis));
         if (iconHeight != postureIconHeight) {
             Wh_Log(L"Setting iconHeight: %f->%f", iconHeight,
                    postureIconHeight);
@@ -2653,9 +3194,7 @@ void WINAPI SearchButtonBase_UpdateButtonPadding_Hook(void* pThis) {
         return;
     }
 
-    FrameworkElement toggleButtonElement = nullptr;
-    ((IUnknown**)pThis)[1]->QueryInterface(winrt::guid_of<FrameworkElement>(),
-                                           winrt::put_abi(toggleButtonElement));
+    auto toggleButtonElement = GetSearchButtonElement(pThis);
     if (!toggleButtonElement) {
         return;
     }
@@ -2665,7 +3204,7 @@ void WINAPI SearchButtonBase_UpdateButtonPadding_Hook(void* pThis) {
         return;
     }
 
-    SetSearchButtonRootPanelWidth(panelElement);
+    SetSearchButtonRootPanelWidth(toggleButtonElement, panelElement);
 }
 
 // The hooked setters are folded with the ones of other element types, and other
@@ -2781,6 +3320,7 @@ void LoadSettings() {
     g_settings.iconSizeSmall = Wh_GetIntSetting(L"IconSizeSmall");
     g_settings.taskbarButtonWidthSmall =
         Wh_GetIntSetting(L"TaskbarButtonWidthSmall");
+    g_settings.shrinkToFit = Wh_GetIntSetting(L"ShrinkToFit");
 }
 
 HWND FindCurrentProcessTaskbarWnd() {
@@ -3153,6 +3693,60 @@ bool HookTaskbarViewDllSymbols(HMODULE module,
                 true,  // Missing in older Windows 11 versions.
             },
             {
+                {LR"(private: void __cdecl winrt::Taskbar::implementation::TaskbarConfiguration::UpdateIconConfiguration(void))"},
+                &TaskbarConfiguration_UpdateIconConfiguration_Original,
+                TaskbarConfiguration_UpdateIconConfiguration_Hook,
+                true,  // Missing in older Windows 11 versions.
+            },
+            {
+                {LR"(public: bool __cdecl winrt::Taskbar::implementation::TaskbarConfiguration::SetDynamicIconSize(double))"},
+                &TaskbarConfiguration_SetDynamicIconSize_Original,
+                TaskbarConfiguration_SetDynamicIconSize_Hook,
+                true,  // Missing in older Windows 11 versions.
+            },
+            {
+                {LR"(protected: float __cdecl winrt::Taskbar::implementation::TaskbarCollapsibleLayoutBase<struct winrt::Taskbar::implementation::TaskbarCollapsibleLayoutXamlTraits>::TryShrinkIcons(struct winrt::Taskbar::implementation::TaskbarCollapsibleLayoutBase<struct winrt::Taskbar::implementation::TaskbarCollapsibleLayoutXamlTraits>::LayoutContext &,float))"},
+                &TaskbarCollapsibleLayout_TryShrinkIcons_Original,
+                TaskbarCollapsibleLayout_TryShrinkIcons_Hook,
+                true,  // Missing in older Windows 11 versions.
+            },
+            {
+                {LR"(protected: float __cdecl winrt::Taskbar::implementation::TaskbarCollapsibleLayoutBase<struct winrt::Taskbar::implementation::TaskbarCollapsibleLayoutXamlTraits>::TryExpandIcons(struct winrt::Taskbar::implementation::TaskbarCollapsibleLayoutBase<struct winrt::Taskbar::implementation::TaskbarCollapsibleLayoutXamlTraits>::LayoutContext &,float))"},
+                &TaskbarCollapsibleLayout_TryExpandIcons_Original,
+                nullptr,
+                true,  // Missing in older Windows 11 versions.
+            },
+            {
+                {LR"(protected: float __cdecl winrt::Taskbar::implementation::TaskbarCollapsibleLayoutBase<struct winrt::Taskbar::implementation::TaskbarCollapsibleLayoutXamlTraits>::CollapseTaskbarItems(struct winrt::Taskbar::implementation::TaskbarCollapsibleLayoutBase<struct winrt::Taskbar::implementation::TaskbarCollapsibleLayoutXamlTraits>::LayoutContext &,float,float))"},
+                &TaskbarCollapsibleLayout_CollapseTaskbarItems_Original,
+                TaskbarCollapsibleLayout_CollapseTaskbarItems_Hook,
+                true,  // Missing in older Windows 11 versions.
+            },
+            {
+                {LR"(public: static float __cdecl winrt::Taskbar::implementation::TaskListGroupViewModel::ExpandedSingleButtonMinWidth(double))"},
+                &TaskListGroupViewModel_ExpandedSingleButtonMinWidth_Original,
+                TaskListGroupViewModel_ExpandedSingleButtonMinWidth_Hook,
+                true,  // Missing in older Windows 11 versions.
+            },
+            {
+                {LR"(public: static float __cdecl winrt::Taskbar::implementation::TaskListGroupViewModel::SingleButtonNoLabelMinWidth(enum winrt::Windows::UI::ViewManagement::UserInteractionMode))"},
+                &TaskListGroupViewModel_SingleButtonNoLabelMinWidth_Original,
+                TaskListGroupViewModel_SingleButtonNoLabelMinWidth_Hook,
+                true,  // Missing in older Windows 11 versions.
+            },
+            {
+                {LR"(protected: struct std::pair<float,bool> __cdecl winrt::Taskbar::implementation::TaskbarCollapsibleLayoutBase<struct winrt::Taskbar::implementation::TaskbarCollapsibleLayoutXamlTraits>::UpdateOverflow(struct winrt::Taskbar::implementation::TaskbarCollapsibleLayoutBase<struct winrt::Taskbar::implementation::TaskbarCollapsibleLayoutXamlTraits>::LayoutContext &,float))"},
+                &TaskbarCollapsibleLayout_UpdateOverflow_Original,
+                TaskbarCollapsibleLayout_UpdateOverflow_Hook,
+                true,  // Missing in older Windows 11 versions.
+            },
+            {
+                {LR"(public: void __cdecl winrt::Taskbar::implementation::OverflowToggleButton::IconHeight(double))"},
+                &OverflowToggleButton_IconHeight_Original,
+                OverflowToggleButton_IconHeight_Hook,
+                true,  // Missing in older Windows 11 versions.
+            },
+            {
                 {LR"(private: void __cdecl winrt::Taskbar::implementation::TaskListButton::UpdateButtonPadding(void))"},
                 &TaskListButton_UpdateButtonPadding_Original,
                 TaskListButton_UpdateButtonPadding_Hook,
@@ -3238,7 +3832,7 @@ bool HookTaskbarViewDllSymbols(HMODULE module,
                 ProgressBar_SetDouble_Hook,
                 true,  // From Taskbar.View.dll 2609.10000.100.6000.
             },
-    };
+        };
 
     // On older Taskbar.View.dll versions (before the SystemTray types moved out
     // into SystemTray.dll), these SystemTray symbols live in Taskbar.View.dll
