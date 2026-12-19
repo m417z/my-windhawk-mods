@@ -10,6 +10,7 @@
 // @include         StartMenuExperienceHost.exe
 // @include         SearchHost.exe
 // @include         SearchApp.exe
+// @include         ShellHost.exe
 // @architecture    x86-64
 // @compilerOptions -lcomctl32 -lole32 -loleaut32 -lruntimeobject -lshlwapi -lversion
 // ==/WindhawkMod==
@@ -390,6 +391,19 @@ Background:=<AcrylicBrush TintColor="$mainColor" TintOpacity="0.3" />
 
 Some themes use style constants to allow easy customization. Refer to the theme
 page for details on which constants are available.
+
+### The new Windows Search experience
+
+The [new Windows Search
+experience](https://blogs.windows.com/windows-insider/2026/10/07/from-searching-to-doing-building-a-faster-more-streamlined-windows-search/),
+rolling out to Windows Insiders, is a WinUI 3 window hosted by `ShellHost.exe`,
+and control styles apply to it as well. It's shown for searches started from the
+taskbar, such as with Win+S or the taskbar search box. Its controls are in the
+`Microsoft.UI.Xaml` namespace, so in its case a class name without a namespace,
+such as `Grid`, refers to `Microsoft.UI.Xaml.Controls.Grid`. For example, the
+target `RunUX.PaletteComposer#PaletteComposerInstance` is the search panel, and
+`TextBlock#ItemTitle` are the titles of the results. The search WebView styles
+below don't apply to it.
 
 ### Search WebView styles
 
@@ -11116,6 +11130,19 @@ using namespace std::string_view_literals;
 #include <windows.graphics.effects.h>
 #include <winstring.h>
 
+#include <winrt/Microsoft.UI.Composition.h>
+#include <winrt/Microsoft.UI.Dispatching.h>
+#include <winrt/Microsoft.UI.Xaml.Automation.Peers.h>
+#include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
+#include <winrt/Microsoft.UI.Xaml.Controls.h>
+#include <winrt/Microsoft.UI.Xaml.Data.h>
+#include <winrt/Microsoft.UI.Xaml.Hosting.h>
+#include <winrt/Microsoft.UI.Xaml.Input.h>
+#include <winrt/Microsoft.UI.Xaml.Markup.h>
+#include <winrt/Microsoft.UI.Xaml.Media.Animation.h>
+#include <winrt/Microsoft.UI.Xaml.Media.Imaging.h>
+#include <winrt/Microsoft.UI.Xaml.Media.h>
+#include <winrt/Microsoft.UI.Xaml.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Graphics.Effects.h>
@@ -11140,15 +11167,15 @@ using namespace std::string_view_literals;
 #include <winrt/Windows.UI.Xaml.Media.h>
 #include <winrt/Windows.UI.Xaml.h>
 
-#define WH_WINRT_WINUI2
-#include <winrt/Microsoft.UI.Xaml.Controls.h>
-
 namespace wge = winrt::Windows::Graphics::Effects;
 namespace awge = ABI::Windows::Graphics::Effects;
 
 enum class Target {
     StartMenu,
     SearchHost,
+    // The new search experience, which ShellHost.exe hosts as its
+    // SystemComposerControl component.
+    SystemComposer,
 };
 
 Target g_target;
@@ -12264,6 +12291,293 @@ void ColorMatrixEffect::Name(winrt::hstring name)
 // clang-format on
 ////////////////////////////////////////////////////////////////////////////////
 
+// WinUI 2's ItemsRepeater. Its C++/WinRT projection has the same names as the
+// WinUI 3 one and can't be included along with it, so the members which the
+// engine uses are declared here, with the same interface as the projection.
+namespace winui2 {
+
+struct IItemsSourceView : ::IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_Count(int32_t* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetAt(int32_t index, void** value) = 0;
+};
+
+// Only the members up to the last one used.
+struct IItemsRepeater : ::IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_ItemsSource(void** value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_ItemsSource(void* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_ItemsSourceView(void** value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_ItemTemplate(void** value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_ItemTemplate(void* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_Layout(void** value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_Layout(void* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE
+    get_HorizontalCacheLength(double* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE
+    put_HorizontalCacheLength(double value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE
+    get_VerticalCacheLength(double* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_VerticalCacheLength(double value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_Background(void** value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_Background(void* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetElementIndex(void* element,
+                                                      int32_t* result) = 0;
+    virtual HRESULT STDMETHODCALLTYPE TryGetElement(int32_t index,
+                                                    void** result) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetOrCreateElement(int32_t index,
+                                                         void** result) = 0;
+    virtual HRESULT STDMETHODCALLTYPE
+    add_ElementPrepared(void* handler, winrt::event_token* token) = 0;
+    virtual HRESULT STDMETHODCALLTYPE
+    remove_ElementPrepared(winrt::event_token token) = 0;
+    virtual HRESULT STDMETHODCALLTYPE
+    add_ElementClearing(void* handler, winrt::event_token* token) = 0;
+    virtual HRESULT STDMETHODCALLTYPE
+    remove_ElementClearing(winrt::event_token token) = 0;
+};
+
+struct IItemsRepeaterElementPreparedEventArgs : ::IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_Element(void** value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_Index(int32_t* value) = 0;
+};
+
+struct IItemsRepeaterElementClearingEventArgs : ::IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_Element(void** value) = 0;
+};
+
+// TypedEventHandler<ItemsRepeater, ItemsRepeaterElementPreparedEventArgs>.
+struct IItemsRepeaterElementPreparedHandler : ::IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE Invoke(void* sender, void* args) = 0;
+};
+
+// TypedEventHandler<ItemsRepeater, ItemsRepeaterElementClearingEventArgs>.
+struct IItemsRepeaterElementClearingHandler : ::IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE Invoke(void* sender, void* args) = 0;
+};
+
+struct ItemsSourceView;
+struct ItemsRepeater;
+struct ItemsRepeaterElementPreparedEventArgs;
+struct ItemsRepeaterElementClearingEventArgs;
+
+}  // namespace winui2
+
+template <>
+inline constexpr winrt::guid
+    winrt::impl::guid_v<winui2::IItemsRepeaterElementPreparedHandler>{
+        0xBFF1D7B9,
+        0xE056,
+        0x5155,
+        {0xA2, 0x1C, 0x6A, 0x50, 0xA1, 0x18, 0xF6, 0x9C}};
+template <>
+inline constexpr winrt::guid
+    winrt::impl::guid_v<winui2::IItemsRepeaterElementClearingHandler>{
+        0x06D60977,
+        0x87C1,
+        0x52E0,
+        {0xA5, 0x15, 0x9C, 0x33, 0xAF, 0x42, 0x14, 0x79}};
+template <>
+inline constexpr winrt::guid winrt::impl::guid_v<winui2::ItemsSourceView>{
+    0xF7F802DE,
+    0xE79C,
+    0x5C5F,
+    {0xAB, 0xF8, 0xCC, 0xBD, 0x48, 0x6B, 0x89, 0xD6}};
+template <>
+inline constexpr winrt::guid winrt::impl::guid_v<winui2::ItemsRepeater>{
+    0x0BD894F2,
+    0xEDFC,
+    0x5DDF,
+    {0xA1, 0x66, 0x2D, 0xB1, 0x4B, 0xBF, 0xDF, 0x35}};
+template <>
+inline constexpr winrt::guid
+    winrt::impl::guid_v<winui2::ItemsRepeaterElementPreparedEventArgs>{
+        0xA56D3912,
+        0xEE00,
+        0x560E,
+        {0x8D, 0x3E, 0x0E, 0xDF, 0xD8, 0xD5, 0x66, 0x91}};
+template <>
+inline constexpr winrt::guid
+    winrt::impl::guid_v<winui2::ItemsRepeaterElementClearingEventArgs>{
+        0x1E30B4C7,
+        0xF1BC,
+        0x5A6F,
+        {0x8A, 0x5B, 0x8C, 0x54, 0xAD, 0xAC, 0x5F, 0x80}};
+
+namespace winui2 {
+
+// A projected object whose ABI is the interface I, as C++/WinRT projects an
+// interface.
+template <typename I>
+struct ProjectedInterface : wf::IInspectable {
+    ProjectedInterface(std::nullptr_t = nullptr) noexcept {}
+    ProjectedInterface(void* ptr, winrt::take_ownership_from_abi_t) noexcept
+        : wf::IInspectable(ptr, winrt::take_ownership_from_abi) {}
+
+    I* abi() const { return static_cast<I*>(winrt::get_abi(*this)); }
+};
+
+struct ItemsSourceView : ProjectedInterface<IItemsSourceView> {
+    using ProjectedInterface::ProjectedInterface;
+
+    int32_t Count() const {
+        int32_t count;
+        winrt::check_hresult(abi()->get_Count(&count));
+        return count;
+    }
+
+    wf::IInspectable GetAt(int32_t index) const {
+        wf::IInspectable item;
+        winrt::check_hresult(abi()->GetAt(index, winrt::put_abi(item)));
+        return item;
+    }
+};
+
+struct ItemsRepeaterElementPreparedEventArgs
+    : ProjectedInterface<IItemsRepeaterElementPreparedEventArgs> {
+    using ProjectedInterface::ProjectedInterface;
+
+    wux::UIElement Element() const {
+        wux::UIElement element{nullptr};
+        winrt::check_hresult(abi()->get_Element(winrt::put_abi(element)));
+        return element;
+    }
+
+    int32_t Index() const {
+        int32_t index;
+        winrt::check_hresult(abi()->get_Index(&index));
+        return index;
+    }
+};
+
+struct ItemsRepeaterElementClearingEventArgs
+    : ProjectedInterface<IItemsRepeaterElementClearingEventArgs> {
+    using ProjectedInterface::ProjectedInterface;
+
+    wux::UIElement Element() const {
+        wux::UIElement element{nullptr};
+        winrt::check_hresult(abi()->get_Element(winrt::put_abi(element)));
+        return element;
+    }
+};
+
+template <typename Interface, typename Args, typename Handler>
+struct ItemsRepeaterEventHandler
+    : winrt::implements<ItemsRepeaterEventHandler<Interface, Args, Handler>,
+                        Interface> {
+    explicit ItemsRepeaterEventHandler(Handler handler)
+        : m_handler(std::move(handler)) {}
+
+    HRESULT STDMETHODCALLTYPE Invoke(void* sender, void* args) override;
+
+   private:
+    Handler m_handler;
+};
+
+// Removes the handler when destroyed, like an auto_revoke revoker.
+template <HRESULT (STDMETHODCALLTYPE IItemsRepeater::*remove)(
+    winrt::event_token)>
+class ItemsRepeaterEventRevoker {
+   public:
+    ItemsRepeaterEventRevoker() noexcept = default;
+    ItemsRepeaterEventRevoker(winrt::weak_ref<wf::IInspectable> repeater,
+                              winrt::event_token token) noexcept
+        : m_repeater(std::move(repeater)), m_token(token) {}
+
+    ItemsRepeaterEventRevoker(ItemsRepeaterEventRevoker&& other) noexcept
+        : m_repeater(std::exchange(other.m_repeater, nullptr)),
+          m_token(other.m_token) {}
+
+    ItemsRepeaterEventRevoker& operator=(
+        ItemsRepeaterEventRevoker&& other) noexcept {
+        if (this != &other) {
+            revoke();
+            m_repeater = std::exchange(other.m_repeater, nullptr);
+            m_token = other.m_token;
+        }
+        return *this;
+    }
+
+    ~ItemsRepeaterEventRevoker() { revoke(); }
+
+    void revoke() noexcept;
+
+   private:
+    winrt::weak_ref<wf::IInspectable> m_repeater;
+    winrt::event_token m_token{};
+};
+
+struct ItemsRepeater : ProjectedInterface<IItemsRepeater> {
+    using ProjectedInterface::ProjectedInterface;
+
+    using ElementPrepared_revoker =
+        ItemsRepeaterEventRevoker<&IItemsRepeater::remove_ElementPrepared>;
+    using ElementClearing_revoker =
+        ItemsRepeaterEventRevoker<&IItemsRepeater::remove_ElementClearing>;
+
+    winui2::ItemsSourceView ItemsSourceView() const {
+        winui2::ItemsSourceView view;
+        winrt::check_hresult(abi()->get_ItemsSourceView(winrt::put_abi(view)));
+        return view;
+    }
+
+    int32_t GetElementIndex(wux::UIElement const& element) const {
+        int32_t index;
+        winrt::check_hresult(
+            abi()->GetElementIndex(winrt::get_abi(element), &index));
+        return index;
+    }
+
+    template <typename Handler>
+    ElementPrepared_revoker ElementPrepared(winrt::auto_revoke_t,
+                                            Handler handler) const {
+        auto handlerObject = winrt::make<ItemsRepeaterEventHandler<
+            IItemsRepeaterElementPreparedHandler,
+            ItemsRepeaterElementPreparedEventArgs, Handler>>(
+            std::move(handler));
+        winrt::event_token token;
+        winrt::check_hresult(
+            abi()->add_ElementPrepared(winrt::get_abi(handlerObject), &token));
+        return {TryMakeWeak(*this), token};
+    }
+
+    template <typename Handler>
+    ElementClearing_revoker ElementClearing(winrt::auto_revoke_t,
+                                            Handler handler) const {
+        auto handlerObject = winrt::make<ItemsRepeaterEventHandler<
+            IItemsRepeaterElementClearingHandler,
+            ItemsRepeaterElementClearingEventArgs, Handler>>(
+            std::move(handler));
+        winrt::event_token token;
+        winrt::check_hresult(
+            abi()->add_ElementClearing(winrt::get_abi(handlerObject), &token));
+        return {TryMakeWeak(*this), token};
+    }
+};
+
+template <typename Interface, typename Args, typename Handler>
+HRESULT STDMETHODCALLTYPE
+ItemsRepeaterEventHandler<Interface, Args, Handler>::Invoke(void* sender,
+                                                            void* args) try {
+    ItemsRepeater senderObject;
+    winrt::copy_from_abi(senderObject, sender);
+    Args argsObject;
+    winrt::copy_from_abi(argsObject, args);
+    m_handler(senderObject, argsObject);
+    return S_OK;
+} catch (...) {
+    return winrt::to_hresult();
+}
+
+template <
+    HRESULT (STDMETHODCALLTYPE IItemsRepeater::*remove)(winrt::event_token)>
+void ItemsRepeaterEventRevoker<remove>::revoke() noexcept {
+    if (auto repeater =
+            std::exchange(m_repeater, nullptr).get().try_as<ItemsRepeater>()) {
+        (repeater.abi()->*remove)(m_token);
+    }
+}
+
+}  // namespace winui2
+
 // The XAML types which the engine uses, from the XAML namespace of one
 // framework, and its composition namespace. The nested structs stand for the
 // nested namespaces, which a template can't take as a parameter.
@@ -12405,11 +12719,11 @@ struct WinUI2 {
     WH_XAML_TYPES(wux, winrt::Windows::UI::Composition)
 
     struct muxc {
-        using ItemsRepeater = mux::Controls::ItemsRepeater;
+        using ItemsRepeater = winui2::ItemsRepeater;
         using ItemsRepeaterElementClearingEventArgs =
-            mux::Controls::ItemsRepeaterElementClearingEventArgs;
+            winui2::ItemsRepeaterElementClearingEventArgs;
         using ItemsRepeaterElementPreparedEventArgs =
-            mux::Controls::ItemsRepeaterElementPreparedEventArgs;
+            winui2::ItemsRepeaterElementPreparedEventArgs;
     };
 
     using DispatcherQueue = winrt::Windows::System::DispatcherQueue;
@@ -12441,6 +12755,45 @@ struct WinUI2 {
     }
 };
 
+// WinUI 3 (Microsoft.UI.Xaml), used by the new search experience.
+struct WinUI3 {
+    WH_XAML_TYPES(mux, winrt::Microsoft::UI::Composition)
+
+    struct muxc {
+        using ItemsRepeater = mux::Controls::ItemsRepeater;
+        using ItemsRepeaterElementClearingEventArgs =
+            mux::Controls::ItemsRepeaterElementClearingEventArgs;
+        using ItemsRepeaterElementPreparedEventArgs =
+            mux::Controls::ItemsRepeaterElementPreparedEventArgs;
+    };
+
+    using DispatcherQueue = winrt::Microsoft::UI::Dispatching::DispatcherQueue;
+    using DispatcherQueueTimer =
+        winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer;
+
+    static constexpr std::wstring_view kXamlNamespace = L"Microsoft.UI.Xaml.";
+
+    static constexpr GUID IID_IXamlDiagnosticsTestHooks = {
+        0x7776037b,
+        0xcbbe,
+        0x4de1,
+        {0xad, 0x6f, 0x0d, 0xbf, 0x1d, 0x58, 0x17, 0xb4}};
+
+    // {45F2D952-F038-489D-90E8-A4498B06F422}
+    static constexpr CLSID CLSID_WindhawkTAP = {
+        0x45f2d952,
+        0xf038,
+        0x489d,
+        {0x90, 0xe8, 0xa4, 0x49, 0x8b, 0x06, 0xf4, 0x22}};
+
+    static constexpr WCHAR kVisualDiagConnectionPrefix[] =
+        L"WinUIVisualDiagConnection";
+
+    static HMODULE GetXamlDiagnosticsModule() {
+        return GetModuleHandle(L"Microsoft.Internal.FrameworkUdk.dll");
+    }
+};
+
 #undef WH_XAML_TYPES
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -12460,6 +12813,11 @@ _Use_decl_annotations_ STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LP
     {
         *ppv = nullptr;
         return winrt::make<SimpleFactory<WindhawkTAP<WinUI2>>>().as(riid, ppv);
+    }
+    else if (rclsid == WinUI3::CLSID_WindhawkTAP)
+    {
+        *ppv = nullptr;
+        return winrt::make<SimpleFactory<WindhawkTAP<WinUI3>>>().as(riid, ppv);
     }
     else
     {
@@ -21725,13 +22083,15 @@ struct ICoreWebView2NavigationCompletedEventArgs : ::IInspectable {
             EnsureResourceVariablesMerged();
         }
 
-        HandleSeparatePinnedScroll(element);
+        if constexpr (std::is_same_v<WinUI, WinUI2>) {
+            HandleSeparatePinnedScroll(element);
 
-        if (!g_webContentCss.empty() || !g_webContentJs.empty()) {
-            try {
-                ApplyCustomizationsIfWebView(elementId, element);
-            } catch (winrt::hresult_error const& ex) {
-                Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+            if (!g_webContentCss.empty() || !g_webContentJs.empty()) {
+                try {
+                    ApplyCustomizationsIfWebView(elementId, element);
+                } catch (winrt::hresult_error const& ex) {
+                    Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+                }
             }
         }
 
@@ -22066,16 +22426,18 @@ struct ICoreWebView2NavigationCompletedEventArgs : ::IInspectable {
             }
         }
 
-        if (auto it = g_webViewsCustomizationState->find(elementId);
-            it != g_webViewsCustomizationState->end()) {
-            const auto& webViewCustomizationState = it->second;
-            try {
-                ClearWebViewCustomizations(webViewCustomizationState);
-            } catch (winrt::hresult_error const& ex) {
-                Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
-            }
+        if constexpr (std::is_same_v<WinUI, WinUI2>) {
+            if (auto it = g_webViewsCustomizationState->find(elementId);
+                it != g_webViewsCustomizationState->end()) {
+                const auto& webViewCustomizationState = it->second;
+                try {
+                    ClearWebViewCustomizations(webViewCustomizationState);
+                } catch (winrt::hresult_error const& ex) {
+                    Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+                }
 
-            g_webViewsCustomizationState->erase(it);
+                g_webViewsCustomizationState->erase(it);
+            }
         }
     }
 
@@ -23282,12 +23644,14 @@ struct ICoreWebView2NavigationCompletedEventArgs : ::IInspectable {
 
         g_noiseStream = nullptr;
 
-        for (const auto& [elementId, webViewCustomizationState] :
-             *g_webViewsCustomizationState) {
-            try {
-                ClearWebViewCustomizations(webViewCustomizationState);
-            } catch (winrt::hresult_error const& ex) {
-                Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+        if constexpr (std::is_same_v<WinUI, WinUI2>) {
+            for (const auto& [elementId, webViewCustomizationState] :
+                 *g_webViewsCustomizationState) {
+                try {
+                    ClearWebViewCustomizations(webViewCustomizationState);
+                } catch (winrt::hresult_error const& ex) {
+                    Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+                }
             }
         }
 
@@ -23496,6 +23860,9 @@ bool RunFromWindowThreadViaPostMessage(HWND hWnd,
     return true;
 }
 
+// The new search's window, created by its XAML thread.
+constexpr WCHAR kSystemComposerWindowClass[] = L"ShellUXFrameWindowClass";
+
 void OnWindowCreated(HWND hWnd, LPCWSTR lpClassName, PCSTR funcName) {
     BOOL bTextualClassName = ((ULONG_PTR)lpClassName & ~(ULONG_PTR)0xffff) != 0;
 
@@ -23518,6 +23885,20 @@ void OnWindowCreated(HWND hWnd, LPCWSTR lpClassName, PCSTR funcName) {
                 RunFromWindowThreadViaPostMessage(
                     hWnd,
                     [](PVOID) { Styler<WinUI2>::InitializeSettingsAndTap(); },
+                    nullptr);
+            }
+            break;
+
+        case Target::SystemComposer:
+            if (bTextualClassName &&
+                _wcsicmp(lpClassName, kSystemComposerWindowClass) == 0) {
+                Wh_Log(L"Initializing - Created composer window: %08X via %S",
+                       (DWORD)(ULONG_PTR)hWnd, funcName);
+                // The window is created before WinUI 3 is loaded, which
+                // happens before the thread gets to its messages.
+                RunFromWindowThreadViaPostMessage(
+                    hWnd,
+                    [](PVOID) { Styler<WinUI3>::InitializeSettingsAndTap(); },
                     nullptr);
             }
             break;
@@ -23664,13 +24045,19 @@ LSTATUS WINAPI RegQueryValueExW_Hook(HKEY hKey,
     return ERROR_SUCCESS;
 }
 
-HWND GetCoreWnd() {
+// The window of the target's XAML thread.
+HWND GetTargetWnd() {
     struct ENUM_WINDOWS_PARAM {
+        PCWSTR className;
         HWND* hWnd;
     };
 
     HWND hWnd = nullptr;
-    ENUM_WINDOWS_PARAM param = {&hWnd};
+    ENUM_WINDOWS_PARAM param = {
+        g_target == Target::SystemComposer ? kSystemComposerWindowClass
+                                           : L"Windows.UI.Core.CoreWindow",
+        &hWnd,
+    };
     EnumWindows(
         [](HWND hWnd, LPARAM lParam) -> BOOL {
             ENUM_WINDOWS_PARAM& param = *(ENUM_WINDOWS_PARAM*)lParam;
@@ -23686,7 +24073,7 @@ HWND GetCoreWnd() {
                 return TRUE;
             }
 
-            if (_wcsicmp(szClassName, L"Windows.UI.Core.CoreWindow") == 0) {
+            if (_wcsicmp(szClassName, param.className) == 0) {
                 *param.hWnd = hWnd;
                 return FALSE;
             }
@@ -23999,14 +24386,22 @@ DisableNewStartMenuLayout GetDisableNewStartMenuLayout(
     return disableNewStartMenuLayout;
 }
 
+// Whether the layout differs from the Windows default in this process, which
+// then has its OS feature flags overridden and has to restart for a change to
+// take effect. SystemComposer has no Start menu.
+bool DoesLayoutOverrideApply(DisableNewStartMenuLayout layout) {
+    return g_target != Target::SystemComposer &&
+           !DoesLayoutOverrideMatchWindowsDefault(layout);
+}
+
 template <typename WinUI>
 void InitializeStyler() {
-    HWND hCoreWnd = GetCoreWnd();
-    if (hCoreWnd) {
-        Wh_Log(L"Initializing - Found core window");
+    HWND hTargetWnd = GetTargetWnd();
+    if (hTargetWnd) {
+        Wh_Log(L"Initializing - Found target window");
         RunFromWindowThread(
-            hCoreWnd, [](PVOID) { Styler<WinUI>::InitializeSettingsAndTap(); },
-            nullptr);
+            hTargetWnd,
+            [](PVOID) { Styler<WinUI>::InitializeSettingsAndTap(); }, nullptr);
     }
 }
 
@@ -24020,21 +24415,23 @@ void UninitializeStyler() {
 
     std::optional<winrt::com_ptr<VisualTreeWatcher<WinUI>>> unadvisedWatcher;
 
-    HWND hCoreWnd = GetCoreWnd();
-    if (hCoreWnd) {
-        Wh_Log(L"Uninitializing - Found core window");
+    HWND hTargetWnd = GetTargetWnd();
+    if (hTargetWnd) {
+        Wh_Log(L"Uninitializing - Found target window");
         RunFromWindowThread(
-            hCoreWnd,
+            hTargetWnd,
             [](PVOID p) {
                 *(std::optional<winrt::com_ptr<VisualTreeWatcher<WinUI>>>*)p =
                     Styler<WinUI>::UnadviseVisualTreeWatcher();
-                Styler<WinUI>::RevertAllSeparatePinnedScroll();
+                if constexpr (std::is_same_v<WinUI, WinUI2>) {
+                    Styler<WinUI>::RevertAllSeparatePinnedScroll();
+                }
                 Styler<WinUI>::UninitializeSettingsAndTap();
             },
             &unadvisedWatcher);
     }
 
-    // In case the core window thread didn't run the above.
+    // In case the target window thread didn't run the above.
     if (!unadvisedWatcher) {
         unadvisedWatcher = Styler<WinUI>::UnadviseVisualTreeWatcher();
     }
@@ -24046,11 +24443,11 @@ template <typename WinUI>
 void ReinitializeStyler(bool revertSeparatePinnedScroll) {
     std::optional<winrt::com_ptr<VisualTreeWatcher<WinUI>>> unadvisedWatcher;
 
-    HWND hCoreWnd = GetCoreWnd();
-    if (hCoreWnd) {
-        Wh_Log(L"Reinitializing - Found core window");
+    HWND hTargetWnd = GetTargetWnd();
+    if (hTargetWnd) {
+        Wh_Log(L"Reinitializing - Found target window");
         RunFromWindowThread(
-            hCoreWnd,
+            hTargetWnd,
             [](PVOID p) {
                 *(std::optional<winrt::com_ptr<VisualTreeWatcher<WinUI>>>*)p =
                     Styler<WinUI>::UnadviseVisualTreeWatcher();
@@ -24058,19 +24455,21 @@ void ReinitializeStyler(bool revertSeparatePinnedScroll) {
             &unadvisedWatcher);
     }
 
-    // In case the core window thread didn't run the above.
+    // In case the target window thread didn't run the above.
     if (!unadvisedWatcher) {
         unadvisedWatcher = Styler<WinUI>::UnadviseVisualTreeWatcher();
     }
 
     ReleaseUnadvisedVisualTreeWatcher(std::move(*unadvisedWatcher));
 
-    if (hCoreWnd) {
+    if (hTargetWnd) {
         RunFromWindowThread(
-            hCoreWnd,
+            hTargetWnd,
             [](PVOID p) {
-                if (*(bool*)p) {
-                    Styler<WinUI>::RevertAllSeparatePinnedScroll();
+                if constexpr (std::is_same_v<WinUI, WinUI2>) {
+                    if (*(bool*)p) {
+                        Styler<WinUI>::RevertAllSeparatePinnedScroll();
+                    }
                 }
                 Styler<WinUI>::UninitializeSettingsAndTap();
                 Styler<WinUI>::InitializeSettingsAndTap();
@@ -24098,6 +24497,14 @@ BOOL Wh_ModInit() {
                 if (_wcsicmp(moduleFileName, L"SearchHost.exe") == 0 ||
                     _wcsicmp(moduleFileName, L"SearchApp.exe") == 0) {
                     g_target = Target::SearchHost;
+                } else if (_wcsicmp(moduleFileName, L"ShellHost.exe") == 0) {
+                    // Other ShellHost.exe processes host other components.
+                    if (!StrStrI(GetCommandLine(), L"SystemComposerControl")) {
+                        Wh_Log(L"Not the SystemComposer process");
+                        return FALSE;
+                    }
+
+                    g_target = Target::SystemComposer;
                 }
             } else {
                 Wh_Log(L"GetModuleFileName returned an unsupported path");
@@ -24113,7 +24520,7 @@ BOOL Wh_ModInit() {
     g_disableNewStartMenuLayout =
         GetDisableNewStartMenuLayout(g_windowsDefaultIsNewLayout);
 
-    if (!DoesLayoutOverrideMatchWindowsDefault(g_disableNewStartMenuLayout)) {
+    if (DoesLayoutOverrideApply(g_disableNewStartMenuLayout)) {
 #ifdef _WIN64
         const size_t OFFSET_SAME_TEB_FLAGS = 0x17EE;
 #else
@@ -24179,7 +24586,7 @@ BOOL Wh_ModInit() {
                        (void*)RegQueryValueExW_Hook,
                        (void**)&RegQueryValueExW_Original);
 
-    if (!DoesLayoutOverrideMatchWindowsDefault(g_disableNewStartMenuLayout)) {
+    if (DoesLayoutOverrideApply(g_disableNewStartMenuLayout)) {
         HMODULE hNtDll = GetModuleHandle(L"ntdll.dll");
         RtlQueryFeatureConfiguration_t pRtlQueryFeatureConfiguration =
             (RtlQueryFeatureConfiguration_t)GetProcAddress(
@@ -24203,13 +24610,17 @@ BOOL Wh_ModInit() {
 void Wh_ModAfterInit() {
     Wh_Log(L">");
 
-    InitializeStyler<WinUI2>();
+    if (g_target == Target::SystemComposer) {
+        InitializeStyler<WinUI3>();
+    } else {
+        InitializeStyler<WinUI2>();
+    }
 }
 
 void Wh_ModUninit() {
     Wh_Log(L">");
 
-    if (!DoesLayoutOverrideMatchWindowsDefault(g_disableNewStartMenuLayout)) {
+    if (DoesLayoutOverrideApply(g_disableNewStartMenuLayout)) {
         // Exit to have the new setting take effect. The process will be
         // relaunched automatically.
         ExitProcess(0);
@@ -24219,7 +24630,11 @@ void Wh_ModUninit() {
         StopStatsTimer();
     }
 
-    UninitializeStyler<WinUI2>();
+    if (g_target == Target::SystemComposer) {
+        UninitializeStyler<WinUI3>();
+    } else {
+        UninitializeStyler<WinUI2>();
+    }
 }
 
 void Wh_ModSettingsChanged() {
@@ -24229,9 +24644,8 @@ void Wh_ModSettingsChanged() {
     auto newLayout = GetDisableNewStartMenuLayout(g_windowsDefaultIsNewLayout);
 
     if (oldLayout != newLayout) {
-        bool oldIsNoOp = DoesLayoutOverrideMatchWindowsDefault(oldLayout);
-        bool newIsNoOp = DoesLayoutOverrideMatchWindowsDefault(newLayout);
-        if (!oldIsNoOp || !newIsNoOp) {
+        if (DoesLayoutOverrideApply(oldLayout) ||
+            DoesLayoutOverrideApply(newLayout)) {
             // Exit to have the new setting take effect. The process will be
             // relaunched automatically.
             ExitProcess(0);
@@ -24239,6 +24653,11 @@ void Wh_ModSettingsChanged() {
 
         // No restart - apply the new setting in-process.
         g_disableNewStartMenuLayout = newLayout;
+    }
+
+    if (g_target == Target::SystemComposer) {
+        ReinitializeStyler<WinUI3>(false);
+        return;
     }
 
     // The tree-mutation side of newLayoutSideBySide needs to be undone when
