@@ -5137,12 +5137,58 @@ struct Styler {
                winrt::get_abi(property) == g_translationProperty.load();
     }
 
+    // A SystemBackdrop rule of an element which doesn't have the property, such
+    // as a ToolTip, applies to the popup which the element is the child of,
+    // since the popup of a tooltip or a flyout isn't in the visual tree. Such
+    // rules are keyed by a stand-in attached property, which is never set on an
+    // element: SetOrClearValue and ReadOriginalValue use the popup's
+    // SystemBackdrop in its place.
+    static inline std::atomic<void*> g_popupSystemBackdropProperty;
+
+    // Registers the stand-in on first use, as TranslationProperty does.
+    static DependencyProperty PopupSystemBackdropProperty() {
+        static void* const abi = []() -> void* {
+            try {
+                void* registered =
+                    winrt::detach_abi(DependencyProperty::RegisterAttached(
+                        L"WindhawkStylerPopupSystemBackdrop",
+                        winrt::xaml_typename<
+                            winrt::Windows::Foundation::IInspectable>(),
+                        winrt::xaml_typename<UIElement>(),
+                        PropertyMetadata(nullptr)));
+                g_popupSystemBackdropProperty = registered;
+                return registered;
+            } catch (winrt::hresult_error const& ex) {
+                Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+                return nullptr;
+            }
+        }();
+
+        DependencyProperty property{nullptr};
+        winrt::copy_from_abi(property, abi);
+        return property;
+    }
+
+    static bool IsPopupSystemBackdropProperty(
+        DependencyProperty const& property) {
+        return property &&
+               winrt::get_abi(property) == g_popupSystemBackdropProperty.load();
+    }
+
     static OriginalValue ReadOriginalValue(DependencyObject elementDo,
                                            DependencyProperty property) {
         if (IsTranslationProperty(property)) {
             auto element = elementDo.template try_as<UIElement>();
             return {element ? winrt::box_value(element.Translation())
                             : DependencyProperty::UnsetValue()};
+        }
+
+        if (IsPopupSystemBackdropProperty(property)) {
+            if (auto popup = GetParentPopup(elementDo)) {
+                return {popup.ReadLocalValue(
+                    Controls::Primitives::Popup::SystemBackdropProperty())};
+            }
+            return {DependencyProperty::UnsetValue()};
         }
 
         bool bound = false;
@@ -5384,9 +5430,9 @@ struct Styler {
     // A flyout gives its popup the SystemBackdrop of its presenter when it
     // opens, and the popup keeps it after the presenter's style is restored. A
     // backdrop of the mod which a popup has when the module is freed would be
-    // called into, so those popups are recorded, and their backdrops are
-    // cleared on teardown. The flyout gives the popup a backdrop again when it
-    // opens.
+    // called into, so the popups of elements given a backdrop are recorded, and
+    // their backdrops are cleared on teardown. The flyout gives the popup a
+    // backdrop again when it opens.
     static inline thread_local std::vector<
         winrt::weak_ref<typename Controls::Primitives::Popup>>
         g_systemBackdropPopups;
@@ -5416,6 +5462,97 @@ struct Styler {
                 }
             }
         }
+    }
+
+    // Popup.Open adds the popup's child to the tree, which applies the child's
+    // styles, and only then connects the popup's backdrop, so a backdrop set on
+    // the popup from a style of the child would be connected twice, which fails
+    // fast. Closing has a similar order. So the backdrop is set once XAML is
+    // done with the popup, from a one-shot timer, which the thread teardown can
+    // stop, rather than from a dispatcher item, see ArmDiagnosticsReleaseDrain.
+    struct PendingPopupSystemBackdrop {
+        winrt::weak_ref<typename Controls::Primitives::Popup> popup;
+        winrt::Windows::Foundation::IInspectable value;
+    };
+
+    static inline thread_local std::vector<PendingPopupSystemBackdrop>
+        g_pendingPopupSystemBackdrops;
+    static inline thread_local DispatcherQueueTimer
+        g_popupSystemBackdropTimer{nullptr};
+    static inline thread_local DispatcherQueueTimer::Tick_revoker
+        g_popupSystemBackdropTimerTickRevoker;
+
+    static void SetPopupSystemBackdrop(
+        Controls::Primitives::Popup const& popup,
+        winrt::Windows::Foundation::IInspectable const& value) {
+        try {
+            auto property =
+                Controls::Primitives::Popup::SystemBackdropProperty();
+            if (value == DependencyProperty::UnsetValue()) {
+                popup.ClearValue(property);
+            } else {
+                popup.SetValue(property, value);
+            }
+        } catch (winrt::hresult_error const& ex) {
+            Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+        }
+    }
+
+    static void FlushPopupSystemBackdrops() {
+        auto pending = std::exchange(g_pendingPopupSystemBackdrops, {});
+        for (const auto& item : pending) {
+            if (auto popup = item.popup.get()) {
+                SetPopupSystemBackdrop(popup, item.value);
+            }
+        }
+    }
+
+    static void QueuePopupSystemBackdrop(
+        Controls::Primitives::Popup const& popup,
+        winrt::Windows::Foundation::IInspectable const& value) {
+        try {
+            if (!g_popupSystemBackdropTimer) {
+                auto dispatcherQueue = DispatcherQueue::GetForCurrentThread();
+                if (!dispatcherQueue) {
+                    Wh_Log(L"No dispatcher queue for the SystemBackdrop");
+                    return;
+                }
+
+                g_popupSystemBackdropTimer = dispatcherQueue.CreateTimer();
+                g_popupSystemBackdropTimer.IsRepeating(false);
+                g_popupSystemBackdropTimerTickRevoker =
+                    g_popupSystemBackdropTimer.Tick(
+                        winrt::auto_revoke,
+                        [](DispatcherQueueTimer const&,
+                           winrt::Windows::Foundation::IInspectable const&) {
+                            FlushPopupSystemBackdrops();
+                        });
+            }
+
+            g_pendingPopupSystemBackdrops.push_back(
+                {winrt::make_weak(popup), value});
+            g_popupSystemBackdropTimer.Interval({});
+            g_popupSystemBackdropTimer.Start();
+        } catch (winrt::hresult_error const& ex) {
+            Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+        }
+    }
+
+    // On teardown, once the restored values have queued their backdrops, which
+    // are set right away, as nothing is opening or closing a popup then.
+    static void StopPopupSystemBackdrops() {
+        FlushPopupSystemBackdrops();
+
+        if (g_popupSystemBackdropTimer) {
+            try {
+                g_popupSystemBackdropTimer.Stop();
+            } catch (winrt::hresult_error const& ex) {
+                Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+            }
+        }
+
+        g_popupSystemBackdropTimerTickRevoker.revoke();
+        g_popupSystemBackdropTimer = nullptr;
     }
 
     // Helper functions for tracking, caching and retrying remote image loads.
@@ -7006,6 +7143,15 @@ struct Styler {
             return value;
         }
 
+        if (IsPopupSystemBackdropProperty(property)) {
+            if (auto popup = GetParentPopup(elementDo)) {
+                QueuePopupSystemBackdrop(popup, value);
+            } else {
+                Wh_Log(L"No popup for the SystemBackdrop");
+            }
+            return value;
+        }
+
         // Before the value is set, since setting it while a storyboard animates
         // into the previous one makes that animation fail. Storyboards are
         // stopped only on the first apply, since a later one can run while XAML
@@ -7613,7 +7759,9 @@ struct Styler {
     // CommandBarFlyoutCommandBar or MenuFlyoutPresenter fails with E_FAIL, and
     // the setter of a `WindhawkBlur`, empty, `{x:Null}` or dynamic value is
     // null, so for such a rule, the property is looked up directly. `{x:Null}`
-    // removes the backdrop. Returns false for any other rule.
+    // removes the backdrop. A rule of an element which doesn't have the
+    // property applies to its popup, see PopupSystemBackdropProperty. Returns
+    // false for any other rule.
     static bool ResolveSystemBackdropRule(std::wstring_view type,
                                           const ValueRule& rule,
                                           ResolvedRules* resolved) {
@@ -7632,30 +7780,40 @@ struct Styler {
                 SystemBackdropProperty();
         } else if (className == L"MenuFlyoutPresenter") {
             property = Controls::MenuFlyoutPresenter::SystemBackdropProperty();
-        } else {
+        } else if (className != L"Popup") {
+            property = PopupSystemBackdropProperty();
+        }
+
+        if (!property) {
             return false;
         }
 
-        PropertyOverrideValue value;
+        std::optional<PropertyOverrideValue> value;
         if (rule.isDynamic()) {
             value = DynamicStyleTemplate{rule.propertyName, rule.value,
                                          rule.isXamlValue};
         } else if (!rule.isXamlValue) {
-            if (TrimStringView(rule.value) != L"{x:Null}") {
-                return false;
+            if (TrimStringView(rule.value) == L"{x:Null}") {
+                value = winrt::Windows::Foundation::IInspectable{nullptr};
             }
-            value = winrt::Windows::Foundation::IInspectable{nullptr};
         } else if (rule.value.empty()) {
             value = DependencyProperty::UnsetValue();
         } else if (auto blur = ParseNonXamlPropertyOverrideValue(rule.value)) {
             value = std::move(*blur);
-        } else {
+        }
+
+        if (!value) {
+            // A setter of the stand-in would fail every style of the target.
+            if (IsPopupSystemBackdropProperty(property)) {
+                Wh_Log(L"Unsupported SystemBackdrop value for a popup's child");
+                return true;
+            }
             return false;
         }
 
         RecordPropertyName(property, rule.propertyName);
         resolved->propertyOverrides[property][rule.visualState] =
-            std::move(value);
+            std::move(*value);
         resolved->hasDynamicValues |= rule.isDynamic();
         return true;
     }
@@ -12717,6 +12875,7 @@ struct Styler {
 
         ReapplyVisualStates(restoredElements);
 
+        StopPopupSystemBackdrops();
         ClearSystemBackdropPopups();
 
         // Before g_elementTreeNodes, since the states hold the last strong refs
