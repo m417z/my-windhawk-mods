@@ -12659,6 +12659,7 @@ void ItemsRepeaterEventRevoker<remove>::revoke() noexcept {
                 xaml::Controls::Primitives::CommandBarFlyoutCommandBar;       \
             using LayoutInformation =                                         \
                 xaml::Controls::Primitives::LayoutInformation;                \
+            using Popup = xaml::Controls::Primitives::Popup;                  \
         };                                                                    \
     };                                                                        \
     struct Data {                                                             \
@@ -15087,6 +15088,58 @@ struct Styler {
         std::vector<ControllerEntry> m_controllers;
     };
 
+    // The popup which an element is the child of, such as a flyout's presenter.
+    static Controls::Primitives::Popup GetParentPopup(
+        DependencyObject const& elementDo) {
+        if (auto element = elementDo.template try_as<FrameworkElement>()) {
+            if (auto parent = element.Parent()) {
+                return parent
+                    .template try_as<typename Controls::Primitives::Popup>();
+            }
+        }
+        return nullptr;
+    }
+
+    // A flyout gives its popup the SystemBackdrop of its presenter when it
+    // opens, and the popup keeps it after the presenter's style is restored. A
+    // backdrop of the mod which a popup has when the module is freed would be
+    // called into, so those popups are recorded, and their backdrops are
+    // cleared on teardown. The flyout gives the popup a backdrop again when it
+    // opens.
+    static inline thread_local std::vector<
+        winrt::weak_ref<typename Controls::Primitives::Popup>>
+        g_systemBackdropPopups;
+
+    static void RecordSystemBackdropPopup(DependencyObject const& elementDo) {
+        auto popup = GetParentPopup(elementDo);
+        if (!popup) {
+            return;
+        }
+
+        std::erase_if(g_systemBackdropPopups, [&](const auto& weakPopup) {
+            auto recorded = weakPopup.get();
+            return !recorded || recorded == popup;
+        });
+        g_systemBackdropPopups.push_back(winrt::make_weak(popup));
+    }
+
+    static void ClearSystemBackdropPopups() {
+        auto popups = std::exchange(g_systemBackdropPopups, {});
+        for (const auto& weakPopup : popups) {
+            if (auto popup = weakPopup.get()) {
+                if constexpr (std::is_same_v<WinUI, WinUI3>) {
+                    try {
+                        popup.ClearValue(Controls::Primitives::Popup::
+                                             SystemBackdropProperty());
+                    } catch (winrt::hresult_error const& ex) {
+                        Wh_Log(L"Error %08X: %s", ex.code(),
+                               ex.message().c_str());
+                    }
+                }
+            }
+        }
+    }
+
     // Helper functions for tracking, caching and retrying remote image loads.
 
     // Reports true if the query itself fails, as a retry which turns out to be
@@ -16634,6 +16687,7 @@ struct Styler {
                     value = winrt::make<XamlBlurBackdrop>(
                         elementDo.template try_as<FrameworkElement>(),
                         *blurBrushParams);
+                    RecordSystemBackdropPopup(elementDo);
                 }
             } else if (auto uiElement =
                            elementDo.template try_as<UIElement>()) {
@@ -24210,6 +24264,8 @@ struct ICoreWebView2NavigationCompletedEventArgs : ::IInspectable {
         ResetThreadLocal(g_withheldAnimations);
 
         ReapplyVisualStates(restoredElements);
+
+        ClearSystemBackdropPopups();
 
         // Before g_elementTreeNodes, since the states hold the last strong refs
         // to the spine nodes.
