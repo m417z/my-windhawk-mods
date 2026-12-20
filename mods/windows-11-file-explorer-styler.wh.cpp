@@ -7559,14 +7559,14 @@ struct Styler {
     }
 
     // Reading a null value of a SystemBackdrop setter for
-    // CommandBarFlyoutCommandBar or MenuFlyoutPresenter fails with E_FAIL. A
-    // `WindhawkBlur` or empty value, which a dynamic value has to expand to,
-    // gets a null setter, so for such a rule, the property is looked up
-    // directly. Returns false for any other rule.
+    // CommandBarFlyoutCommandBar or MenuFlyoutPresenter fails with E_FAIL, and
+    // the setter of a `WindhawkBlur`, empty, `{x:Null}` or dynamic value is
+    // null, so for such a rule, the property is looked up directly. `{x:Null}`
+    // removes the backdrop. Returns false for any other rule.
     static bool ResolveSystemBackdropRule(std::wstring_view type,
                                           const ValueRule& rule,
                                           ResolvedRules* resolved) {
-        if (rule.propertyName != L"SystemBackdrop" || !rule.isXamlValue) {
+        if (rule.propertyName != L"SystemBackdrop") {
             return false;
         }
 
@@ -7589,6 +7589,11 @@ struct Styler {
         if (rule.isDynamic()) {
             value = DynamicStyleTemplate{rule.propertyName, rule.value,
                                          rule.isXamlValue};
+        } else if (!rule.isXamlValue) {
+            if (TrimStringView(rule.value) != L"{x:Null}") {
+                return false;
+            }
+            value = winrt::Windows::Foundation::IInspectable{nullptr};
         } else if (rule.value.empty()) {
             value = DependencyProperty::UnsetValue();
         } else if (auto blur = ParseNonXamlPropertyOverrideValue(rule.value)) {
@@ -7777,6 +7782,14 @@ struct Styler {
                 Wh_Log(L"Error: %S", ex.what());
                 return std::nullopt;
             }
+        }
+
+        // A setter can't give a null SystemBackdrop, see
+        // ResolveSystemBackdropRule.
+        if (propertyName == L"SystemBackdrop" && !isXamlValue &&
+            TrimStringView(expandedValue) == L"{x:Null}") {
+            return PropertyOverrideValue{
+                winrt::Windows::Foundation::IInspectable{nullptr}};
         }
 
         if (isXamlValue) {
