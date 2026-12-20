@@ -7558,11 +7558,11 @@ struct Styler {
         return result;
     }
 
-    // Loading a style with a SystemBackdrop setter for
-    // CommandBarFlyoutCommandBar or MenuFlyoutPresenter fails with E_FAIL, so a
-    // `WindhawkBlur` or empty value for that property, which a dynamic value
-    // has to expand to, is resolved with the property looked up directly.
-    // Returns false for any other rule.
+    // Reading a null value of a SystemBackdrop setter for
+    // CommandBarFlyoutCommandBar or MenuFlyoutPresenter fails with E_FAIL. A
+    // `WindhawkBlur` or empty value, which a dynamic value has to expand to,
+    // gets a null setter, so for such a rule, the property is looked up
+    // directly. Returns false for any other rule.
     static bool ResolveSystemBackdropRule(std::wstring_view type,
                                           const ValueRule& rule,
                                           ResolvedRules* resolved) {
