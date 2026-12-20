@@ -11142,6 +11142,7 @@ using namespace std::string_view_literals;
 #include <windows.graphics.effects.h>
 #include <winstring.h>
 
+#include <winrt/Microsoft.UI.Composition.SystemBackdrops.h>
 #include <winrt/Microsoft.UI.Composition.h>
 #include <winrt/Microsoft.UI.Dispatching.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.Peers.h>
@@ -12619,6 +12620,7 @@ void ItemsRepeaterEventRevoker<remove>::revoke() noexcept {
     using VisualStateChangedEventArgs = xaml::VisualStateChangedEventArgs;    \
     using VisualStateGroup = xaml::VisualStateGroup;                          \
     using VisualStateManager = xaml::VisualStateManager;                      \
+    using XamlRoot = xaml::XamlRoot;                                          \
     struct Automation {                                                       \
         struct Peers {                                                        \
             using AutomationPeer = xaml::Automation::Peers::AutomationPeer;   \
@@ -12642,6 +12644,7 @@ void ItemsRepeaterEventRevoker<remove>::revoke() noexcept {
         using Image = xaml::Controls::Image;                                  \
         using ItemsControl = xaml::Controls::ItemsControl;                    \
         using ListViewBase = xaml::Controls::ListViewBase;                    \
+        using MenuFlyoutPresenter = xaml::Controls::MenuFlyoutPresenter;      \
         using Panel = xaml::Controls::Panel;                                  \
         using RichTextBlock = xaml::Controls::RichTextBlock;                  \
         using RowDefinition = xaml::Controls::RowDefinition;                  \
@@ -12652,6 +12655,8 @@ void ItemsRepeaterEventRevoker<remove>::revoke() noexcept {
         using ScrollViewer = xaml::Controls::ScrollViewer;                    \
         using TextBlock = xaml::Controls::TextBlock;                          \
         struct Primitives {                                                   \
+            using CommandBarFlyoutCommandBar =                                \
+                xaml::Controls::Primitives::CommandBarFlyoutCommandBar;       \
             using LayoutInformation =                                         \
                 xaml::Controls::Primitives::LayoutInformation;                \
         };                                                                    \
@@ -12723,6 +12728,8 @@ void ItemsRepeaterEventRevoker<remove>::revoke() noexcept {
         using CompositionStretch = composition::CompositionStretch;           \
         using CompositionSurfaceBrush = composition::CompositionSurfaceBrush; \
         using Compositor = composition::Compositor;                           \
+        using ICompositionSupportsSystemBackdrop =                            \
+            composition::ICompositionSupportsSystemBackdrop;                  \
         using RectangleClip = composition::RectangleClip;                     \
         using Visual = composition::Visual;                                   \
     };
@@ -13818,12 +13825,14 @@ struct Styler {
     using VisualStateChangedEventArgs = WinUI::VisualStateChangedEventArgs;
     using VisualStateGroup = WinUI::VisualStateGroup;
     using VisualStateManager = WinUI::VisualStateManager;
+    using XamlRoot = WinUI::XamlRoot;
     using Automation = WinUI::Automation;
     using Controls = WinUI::Controls;
     using Data = WinUI::Data;
     using Input = WinUI::Input;
     using Markup = WinUI::Markup;
     using Media = WinUI::Media;
+    using Composition = WinUI::Composition;
     using muxc = WinUI::muxc;
     using DispatcherQueue = WinUI::DispatcherQueue;
     using DispatcherQueueTimer = WinUI::DispatcherQueueTimer;
@@ -13918,9 +13927,10 @@ struct Styler {
     // XAML).
     //                         Apply directly via SetValue.
     // - XamlBlurBrushParams : parsed `<WindhawkBlur .../>` parameters. The
-    // brush
-    //                         instance is constructed at apply time (needs the
-    //                         live UIElement).
+    // brush,
+    //                         or the backdrop for a SystemBackdrop property, is
+    //                         constructed at apply time (needs the live
+    //                         element).
     // - DynamicStyleTemplate: rule body contains `{{...}}` substitutions.
     //                         Re-resolved on every apply and on every variable
     //                         change. This arm appears only inside
@@ -14901,6 +14911,181 @@ struct Styler {
         ReleaseSRWLockShared(&g_propertyNamesLock);
         return name;
     }
+
+    // `WindhawkBlur` set as a SystemBackdrop, drawn as the system acrylic, which
+    // DWM draws under the content of the window or popup, with what's behind
+    // the window. In a popup with its own window, such as a context menu, the
+    // blur brush has nothing behind it to sample, and with a host backdrop,
+    // it's drawn over the element's content. The acrylic tint keeps the
+    // backdrop's luminance, so TintLuminosityOpacity defaults to the tint
+    // opacity, making a tint darken or lighten as it does with the brush. Only
+    // WinUI 3 has system backdrops.
+    class XamlBlurBackdrop
+        : public winrt::Microsoft::UI::Xaml::Media::SystemBackdropT<
+              XamlBlurBackdrop> {
+       public:
+        XamlBlurBackdrop(FrameworkElement element, XamlBlurBrushParams params)
+            : m_params(std::move(params)) {
+            if (m_params.hostBackdrop || m_params.blurAmount ||
+                m_params.tintSaturation || m_params.noiseOpacity ||
+                m_params.noiseDensity) {
+                Wh_Log(
+                    L"BackgroundSource, BlurAmount, TintSaturation and noise "
+                    L"don't apply to a system backdrop");
+            }
+
+            if (!element) {
+                return;
+            }
+
+            if (!m_params.tintThemeResourceKey.empty()) {
+                m_tintProxyBrush = AddThemeResourceProxy(
+                    element, m_params.tintThemeResourceKey);
+            }
+
+            if (!m_params.fallbackThemeResourceKey.empty()) {
+                m_fallbackProxyBrush = AddThemeResourceProxy(
+                    element, m_params.fallbackThemeResourceKey);
+            }
+        }
+
+        ~XamlBlurBackdrop() {
+            for (const auto& entry : m_controllers) {
+                CloseController(entry);
+            }
+
+            if (auto element = m_weakProxyElement.get()) {
+                try {
+                    for (const auto& key : m_proxyKeys) {
+                        element.Resources().Remove(winrt::box_value(key));
+                    }
+                } catch (winrt::hresult_error const& ex) {
+                    Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+                }
+            }
+        }
+
+        void OnTargetConnected(
+            Composition::ICompositionSupportsSystemBackdrop const& target,
+            XamlRoot const& xamlRoot) {
+            this->SystemBackdropT::OnTargetConnected(target, xamlRoot);
+
+            try {
+                DesktopAcrylicController controller;
+                controller.AddSystemBackdropTarget(target);
+                controller.SetSystemBackdropConfiguration(
+                    this->GetDefaultSystemBackdropConfiguration(target,
+                                                                xamlRoot));
+                ApplyColors(controller);
+                m_controllers.push_back({target, controller});
+            } catch (winrt::hresult_error const& ex) {
+                Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+            }
+        }
+
+        void OnTargetDisconnected(
+            Composition::ICompositionSupportsSystemBackdrop const& target) {
+            this->SystemBackdropT::OnTargetDisconnected(target);
+
+            auto it = std::find_if(m_controllers.begin(), m_controllers.end(),
+                                   [&](const ControllerEntry& entry) {
+                                       return entry.target == target;
+                                   });
+            if (it != m_controllers.end()) {
+                CloseController(*it);
+                m_controllers.erase(it);
+            }
+        }
+
+       private:
+        using DesktopAcrylicController = winrt::Microsoft::UI::Composition::
+            SystemBackdrops::DesktopAcrylicController;
+
+        struct ControllerEntry {
+            Composition::ICompositionSupportsSystemBackdrop target;
+            DesktopAcrylicController controller;
+        };
+
+        // The proxy brush follows the element's theme while it's in the
+        // element's resources.
+        Media::SolidColorBrush AddThemeResourceProxy(
+            FrameworkElement const& element,
+            std::wstring_view themeResourceKey) {
+            std::wstring xaml =
+                L"<SolidColorBrush"
+                L" xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/"
+                L"presentation\""
+                L" Color=\"{ThemeResource ";
+            xaml += themeResourceKey;
+            xaml += L"}\"/>";
+
+            static std::atomic<uint64_t> s_proxyCounter{0};
+
+            try {
+                auto proxyBrush =
+                    Markup::XamlReader::Load(xaml)
+                        .template as<typename Media::SolidColorBrush>();
+                winrt::hstring key{L"__WhBlurBackdropProxy_" +
+                                   std::to_wstring(++s_proxyCounter)};
+                element.Resources().Insert(winrt::box_value(key), proxyBrush);
+                m_weakProxyElement = winrt::make_weak(element);
+                m_proxyKeys.push_back(key);
+
+                proxyBrush.RegisterPropertyChangedCallback(
+                    Media::SolidColorBrush::ColorProperty(),
+                    [weakThis = this->get_weak()](auto&&, auto&&) {
+                        if (auto self = weakThis.get()) {
+                            for (const auto& entry : self->m_controllers) {
+                                self->ApplyColors(entry.controller);
+                            }
+                        }
+                    });
+
+                return proxyBrush;
+            } catch (winrt::hresult_error const& ex) {
+                Wh_Log(L"Failed to create proxy brush: %08X", ex.code());
+                return nullptr;
+            }
+        }
+
+        void ApplyColors(DesktopAcrylicController const& controller) {
+            auto tint =
+                m_tintProxyBrush ? m_tintProxyBrush.Color() : m_params.tint;
+            if (m_params.tintOpacity) {
+                tint.A = *m_params.tintOpacity;
+            }
+
+            float tintOpacity = tint.A / 255.0f;
+            tint.A = 255;
+            controller.TintColor(tint);
+            controller.TintOpacity(tintOpacity);
+            controller.LuminosityOpacity(
+                std::clamp(m_params.tintLuminosityOpacity.value_or(tintOpacity),
+                           0.0f, 1.0f));
+
+            if (m_fallbackProxyBrush) {
+                controller.FallbackColor(m_fallbackProxyBrush.Color());
+            } else if (m_params.fallbackColor) {
+                controller.FallbackColor(*m_params.fallbackColor);
+            }
+        }
+
+        static void CloseController(const ControllerEntry& entry) {
+            try {
+                entry.controller.RemoveSystemBackdropTarget(entry.target);
+                entry.controller.Close();
+            } catch (winrt::hresult_error const& ex) {
+                Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+            }
+        }
+
+        XamlBlurBrushParams m_params;
+        Media::SolidColorBrush m_tintProxyBrush{nullptr};
+        Media::SolidColorBrush m_fallbackProxyBrush{nullptr};
+        winrt::weak_ref<FrameworkElement> m_weakProxyElement;
+        std::vector<winrt::hstring> m_proxyKeys;
+        std::vector<ControllerEntry> m_controllers;
+    };
 
     // Helper functions for tracking, caching and retrying remote image loads.
 
@@ -16444,7 +16629,14 @@ struct Styler {
             value = *inspectable;
         } else if (auto* blurBrushParams =
                        std::get_if<XamlBlurBrushParams>(&overrideValue)) {
-            if (auto uiElement = elementDo.template try_as<UIElement>()) {
+            if (GetPropertyName(property) == L"SystemBackdrop") {
+                if constexpr (std::is_same_v<WinUI, WinUI3>) {
+                    value = winrt::make<XamlBlurBackdrop>(
+                        elementDo.template try_as<FrameworkElement>(),
+                        *blurBrushParams);
+                }
+            } else if (auto uiElement =
+                           elementDo.template try_as<UIElement>()) {
                 value = winrt::make<XamlBlurBrush>(
                     uiElement, blurBrushParams->hostBackdrop,
                     blurBrushParams->blurAmount,
@@ -17296,6 +17488,57 @@ struct Styler {
         return result;
     }
 
+    // Reading a null value of a SystemBackdrop setter for
+    // CommandBarFlyoutCommandBar or MenuFlyoutPresenter fails with E_FAIL. A
+    // `WindhawkBlur` or empty value, which a dynamic value has to expand to,
+    // gets a null setter, so for such a rule, the property is looked up
+    // directly. Returns false for any other rule.
+    static bool ResolveSystemBackdropRule(std::wstring_view type,
+                                          const ValueRule& rule,
+                                          ResolvedRules* resolved) {
+        if (rule.propertyName != L"SystemBackdrop" || !rule.isXamlValue) {
+            return false;
+        }
+
+        auto className = type;
+        if (auto pos = type.rfind(L'.'); pos != type.npos) {
+            className = type.substr(pos + 1);
+        }
+
+        DependencyProperty property{nullptr};
+        if constexpr (std::is_same_v<WinUI, WinUI3>) {
+            if (className == L"CommandBarFlyoutCommandBar") {
+                property = Controls::Primitives::CommandBarFlyoutCommandBar::
+                    SystemBackdropProperty();
+            } else if (className == L"MenuFlyoutPresenter") {
+                property =
+                    Controls::MenuFlyoutPresenter::SystemBackdropProperty();
+            }
+        }
+
+        if (!property) {
+            return false;
+        }
+
+        PropertyOverrideValue value;
+        if (rule.isDynamic()) {
+            value = DynamicStyleTemplate{rule.propertyName, rule.value,
+                                         rule.isXamlValue};
+        } else if (rule.value.empty()) {
+            value = DependencyProperty::UnsetValue();
+        } else if (auto blur = ParseNonXamlPropertyOverrideValue(rule.value)) {
+            value = std::move(*blur);
+        } else {
+            return false;
+        }
+
+        RecordPropertyName(property, rule.propertyName);
+        resolved->propertyOverrides[property][rule.visualState] =
+            std::move(value);
+        resolved->hasDynamicValues |= rule.isDynamic();
+        return true;
+    }
+
     static const ResolvedRules& GetResolvedPropertyOverrides(
         const std::wstring_view type,
         const std::wstring_view fallbackType,
@@ -17319,6 +17562,10 @@ struct Styler {
                 translationValues;
             bool hasDynamicTranslation = false;
             for (const auto& rule : unresolved.valueRules) {
+                if (ResolveSystemBackdropRule(type, rule, &resolved)) {
+                    continue;
+                }
+
                 if (rule.propertyName != kTranslationPropertyName) {
                     valueRules.push_back(rule);
                     continue;
