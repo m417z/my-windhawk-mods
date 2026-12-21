@@ -2,7 +2,7 @@
 // @id              shell-flyout-positions
 // @name            Shell Flyout Positions
 // @description     Customize the position of the Notification Center, Action Center, Start menu, and search menu on Windows 11
-// @version         1.4
+// @version         1.5
 // @author          m417z
 // @github          https://github.com/m417z
 // @twitter         https://twitter.com/m417z
@@ -12,7 +12,7 @@
 // @include         ShellHost.exe
 // @include         StartMenuExperienceHost.exe
 // @architecture    x86-64
-// @compilerOptions -ldwmapi -lole32 -loleaut32 -lruntimeobject -lshcore
+// @compilerOptions -ladvapi32 -ldwmapi -lole32 -loleaut32 -lruntimeobject -lshcore
 // ==/WindhawkMod==
 
 // Source code is published under The GNU General Public License v3.0.
@@ -27,6 +27,9 @@
 /*
 # Shell Flyout Positions
 
+Experimental variant of Shell Flyout Positions 1.4. Disable the original mod
+before enabling this variant. The two mods have separate settings.
+
 Customize the position of the Notification Center (Win+N), Action Center
 (Win+A), Start menu, and search menu on Windows 11.
 
@@ -36,6 +39,10 @@ By default, Windows 11 displays the Notification Center and Action Center (Quick
 Settings) anchored to the right side of the screen. This mod allows you to
 change their horizontal alignment to the left or center, with an optional pixel
 shift for fine-tuning.
+
+On supported builds, selecting Left or Right makes the first opening slide
+from the opposite side within the panel width. Dismissal and later openings
+use the selected side. Windows default keeps the native animation.
 
 This is especially useful when using custom taskbar themes that relocate the
 system tray area, as you can reposition these flyouts to match your custom
@@ -222,6 +229,7 @@ opened by itself.
 #include <comdef.h>
 #include <dwmapi.h>
 #include <roapi.h>
+#include <securityappcontainer.h>
 #include <shellscalingapi.h>
 #include <uiautomation.h>
 #include <winrt/base.h>
@@ -242,10 +250,12 @@ opened by itself.
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <functional>
 #include <future>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -315,6 +325,7 @@ LONG g_notificationCenterOriginalX;
 LONG g_notificationCenterCustomX = LONG_MAX;
 HMONITOR g_notificationCenterMonitor;
 std::atomic<HWND> g_notificationCenterPendingWnd;
+std::atomic<TrayElementSettings> g_pendingSettings;
 HWND g_searchMenuWnd;
 LONG g_searchMenuOriginalX;
 LONG g_searchMenuOriginalY;
@@ -507,16 +518,43 @@ HWND GetTaskbarForMonitor(HMONITOR monitor) {
     return enumData.result;
 }
 
-void RestoreNotificationCenterToDefault() {
+TrayElementSettings ReadNotificationCenterSettings() {
+    TrayElementSettings settings{};
+    PCWSTR notificationCenterHorizontalAlignment =
+        Wh_GetStringSetting(L"notificationCenter.horizontalAlignment");
+    settings.horizontalAlignment =
+        TrayHorizontalAlignment::windowsDefault;
+    if (wcscmp(notificationCenterHorizontalAlignment, L"right") == 0) {
+        settings.horizontalAlignment =
+            TrayHorizontalAlignment::right;
+    } else if (wcscmp(notificationCenterHorizontalAlignment, L"center") == 0) {
+        settings.horizontalAlignment =
+            TrayHorizontalAlignment::center;
+    } else if (wcscmp(notificationCenterHorizontalAlignment, L"left") == 0) {
+        settings.horizontalAlignment =
+            TrayHorizontalAlignment::left;
+    } else if (wcscmp(notificationCenterHorizontalAlignment, L"tray") == 0) {
+        settings.horizontalAlignment =
+            TrayHorizontalAlignment::tray;
+    }
+    Wh_FreeStringSetting(notificationCenterHorizontalAlignment);
+
+    settings.horizontalShift =
+        Wh_GetIntSetting(L"notificationCenter.horizontalShift");
+
+    return settings;
+}
+
+void RestoreNotificationCenterToDefault(const TrayElementSettings& settings) {
     if (!g_notificationCenterWnd || !IsWindow(g_notificationCenterWnd)) {
         return;
     }
 
     // On a settings change only restore when switched back to the Windows
     // default; on unload always restore.
-    bool xIsDefault = g_settings.notificationCenter.horizontalAlignment ==
+    bool xIsDefault = settings.horizontalAlignment ==
                           TrayHorizontalAlignment::windowsDefault &&
-                      g_settings.notificationCenter.horizontalShift == 0;
+                      settings.horizontalShift == 0;
 
     if (!g_unloading && !xIsDefault) {
         return;
@@ -530,9 +568,17 @@ void RestoreNotificationCenterToDefault() {
             return;
         }
 
-        SetWindowPos(g_notificationCenterWnd, nullptr,
-                     g_notificationCenterOriginalX, rc.top, 0, 0,
-                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        BOOL moved = SetWindowPos(g_notificationCenterWnd, nullptr,
+                                  g_notificationCenterOriginalX, rc.top, 0, 0,
+                                  SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        RECT after{};
+        bool read = GetWindowRect(g_notificationCenterWnd, &after);
+        if (!read || after.left != g_notificationCenterOriginalX) {
+            Wh_Log(L"NC restore target=%ld actual=%ld moved=%d read=%d",
+                   g_notificationCenterOriginalX, after.left, moved, read);
+            // Retry before the next uncloak.
+            return;
+        }
     }
 
     g_notificationCenterWnd = nullptr;
@@ -957,6 +1003,426 @@ int CalculateAlignedXForMonitor(HMONITOR monitor,
                              showDesktopButtonBounds);
 }
 
+namespace NotificationCenterAnimation {
+
+// Derived from Notification Center to Left by pleromyst (GPL-3.0).
+// Only Explorer decides the direction and transition for an opening.
+using Alignment = TrayHorizontalAlignment;
+HANDLE g_stopped;
+HANDLE g_usedLeft;
+HANDLE g_usedRight;
+std::atomic<HANDLE> g_rightEvent;
+std::atomic<HANDLE> g_leftEvent;
+bool g_registered;
+void* g_invoke;
+
+std::wstring EventName(DWORD pid) {
+    return L"Windhawk." WH_MOD_ID L".NotificationCenter." + std::to_wstring(pid);
+}
+
+std::mutex g_lock;
+HWND g_openWindow;
+std::wstring g_eventPath;
+std::wstring g_hostPath;
+Alignment g_explorerAlignment = Alignment::windowsDefault;
+bool g_used;
+bool g_openTracked;
+constexpr PCWSTR kOpeningProp = L"Windhawk." WH_MOD_ID L".Opening";
+constexpr PCWSTR kNextProp = L"Windhawk." WH_MOD_ID L".NextOpening";
+enum class Opening : ULONG_PTR { none, left, firstLeft, right, firstRight };
+
+std::wstring GetEventPath(DWORD pid) {
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) {
+        return {};
+    }
+
+    HANDLE token;
+    BOOL opened = OpenProcessToken(process, TOKEN_QUERY, &token);
+    CloseHandle(process);
+    if (!opened) {
+        return {};
+    }
+
+    WCHAR path[400];
+    ULONG length;
+    BOOL ok = GetAppContainerNamedObjectPath(token, nullptr, ARRAYSIZE(path),
+                                             path, &length);
+    DWORD error = GetLastError();
+    CloseHandle(token);
+    if (!ok && error != ERROR_NOT_APPCONTAINER) {
+        return {};
+    }
+
+    return std::wstring(ok ? path : L"Local") + L"\\" + EventName(pid);
+}
+
+bool Signal(const std::wstring& path, bool left) {
+    HANDLE event = OpenEvent(EVENT_MODIFY_STATE, FALSE, path.c_str());
+    if (!event) {
+        return false;
+    }
+
+    BOOL ok = left ? SetEvent(event) : ResetEvent(event);
+    CloseHandle(event);
+    return ok;
+}
+
+Opening NextOpening() {
+    if (g_explorerAlignment == Alignment::left) {
+        return g_used ? Opening::left : Opening::firstLeft;
+    }
+    if (g_explorerAlignment == Alignment::right) {
+        return g_used ? Opening::right : Opening::firstRight;
+    }
+    return Opening::none;
+}
+
+// StartInvokeAnimation can run before Explorer even finishes reading settings.
+// Publish on Explorer's taskbar so a late-loading host can read the same state.
+void PublishNextOpening() {
+    HWND tray = FindWindow(L"Shell_TrayWnd", nullptr);
+    DWORD pid = 0;
+    if (!tray || !GetWindowThreadProcessId(tray, &pid) ||
+        pid != GetCurrentProcessId()) {
+        Wh_Log(L"NC next taskbar unavailable");
+        return;
+    }
+    Opening state = g_unloading ? Opening::none : NextOpening();
+    if (state == Opening::none) {
+        RemoveProp(tray, kNextProp);
+        return;
+    }
+    if (!SetProp(tray, kNextProp, reinterpret_cast<HANDLE>(state))) {
+        Wh_Log(L"NC next direction publish failed");
+    }
+}
+
+// Do not change an active opening when the settings change mid-animation.
+void SetAlignment(Alignment alignment) {
+    if (alignment != g_explorerAlignment) {
+        g_explorerAlignment = alignment;
+        g_openTracked = false;
+        g_used = false;
+        PublishNextOpening();
+    }
+}
+
+void ApplyExplorerAlignment(Alignment alignment) {
+    std::lock_guard guard(g_lock);
+    SetAlignment(alignment);
+}
+
+void ClearOpening() {
+    if (g_openWindow) {
+        RemoveProp(g_openWindow, kOpeningProp);
+        if (!g_eventPath.empty()) {
+            Signal(g_eventPath, false);
+        }
+        g_openWindow = nullptr;
+        g_eventPath.clear();
+    }
+}
+
+void EndOpening(HWND window = nullptr, bool shown = true) {
+    std::lock_guard guard(g_lock);
+    if (!window) {
+        PublishNextOpening();
+        if (!g_hostPath.empty()) {
+            Signal(g_hostPath + L".Stopped", true);
+        }
+    }
+    if (g_openWindow && (!window || window == g_openWindow)) {
+        if (window && shown && g_openTracked && !g_used) {
+            g_used = true;
+            PublishNextOpening();
+        }
+        ClearOpening();
+    }
+}
+
+// Animation initialization can run inside SetWindowPos, before it returns.
+void PrepareOpening(HWND window, Alignment alignment) {
+    if (alignment != Alignment::left && alignment != Alignment::right) {
+        return;
+    }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    std::lock_guard guard(g_lock);
+    if (g_unloading || !pid) {
+        return;
+    }
+
+    ClearOpening();
+    SetAlignment(alignment);
+    g_openWindow = window;
+    g_openTracked = false;
+    bool left = alignment == Alignment::left;
+    Opening state = NextOpening();
+    bool marked = SetProp(window, kOpeningProp, reinterpret_cast<HANDLE>(state));
+    g_hostPath = GetEventPath(pid);
+    bool synced = false;
+    if (!g_hostPath.empty()) {
+        auto other = g_hostPath + (left ? L".Right" : L".Left");
+        g_eventPath = g_hostPath + (left ? L".Left" : L".Right");
+        synced = Signal(other, false) &&
+                 Signal(g_hostPath + (left ? L".UsedLeft" : L".UsedRight"), g_used) &&
+                 Signal(g_eventPath, true);
+        Signal(g_hostPath + L".Stopped", false);
+    }
+    if (!synced && !marked) {
+        Wh_Log(L"NC direction sync failed hwnd=%p", window);
+    }
+}
+
+void ConfirmOpening(HWND window, Alignment alignment, int targetX, BOOL moved) {
+    if (alignment != Alignment::left && alignment != Alignment::right) {
+        return;
+    }
+    RECT actual{};
+    bool read = GetWindowRect(window, &actual);
+    std::lock_guard guard(g_lock);
+    if (g_openWindow != window) {
+        return;
+    }
+    if (!moved || !read || actual.left != targetX || g_unloading) {
+        Wh_Log(L"NC rollback target=%d actual=%ld moved=%d read=%d",
+               targetX, actual.left, moved, read);
+        ClearOpening();
+        return;
+    }
+    g_openTracked = alignment == g_explorerAlignment;
+}
+
+bool Signaled(HANDLE event) {
+    return event && WaitForSingleObject(event, 0) == WAIT_OBJECT_0;
+}
+
+bool Stopped() {
+    return g_unloading || Signaled(g_stopped);
+}
+
+Opening CurrentOpening(bool opening = false) {
+    if (Stopped()) {
+        return Opening::none;
+    }
+    if (Signaled(g_leftEvent.load())) {
+        return Signaled(g_usedLeft) ? Opening::left : Opening::firstLeft;
+    }
+    if (Signaled(g_rightEvent.load())) {
+        return Signaled(g_usedRight) ? Opening::right : Opening::firstRight;
+    }
+
+    Opening result = Opening::none;
+    EnumThreadWindows(GetCurrentThreadId(), [](HWND hwnd, LPARAM param) -> BOOL {
+        auto value = reinterpret_cast<ULONG_PTR>(GetProp(hwnd, kOpeningProp));
+        if (value && value <= static_cast<ULONG_PTR>(Opening::firstRight)) {
+            *reinterpret_cast<Opening*>(param) = static_cast<Opening>(value);
+            return FALSE;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&result));
+    if (opening && result == Opening::none && !Stopped()) {
+        HWND tray = FindWindow(L"Shell_TrayWnd", nullptr);
+        auto value = tray ? reinterpret_cast<ULONG_PTR>(GetProp(tray, kNextProp))
+                          : 0;
+        if (value && value <= static_cast<ULONG_PTR>(Opening::firstRight)) {
+            return static_cast<Opening>(value);
+        }
+    }
+    return result;
+}
+
+bool FromLeft(Opening state) {
+    return state == Opening::left || state == Opening::firstLeft;
+}
+
+void PublishReady() {
+    if (g_unloading) {
+        return;
+    }
+    auto path = EventName(GetCurrentProcessId());
+    g_leftEvent = CreateEvent(nullptr, TRUE, FALSE, (path + L".Left").c_str());
+    g_rightEvent = CreateEvent(nullptr, TRUE, FALSE, (path + L".Right").c_str());
+    if (!g_leftEvent || !g_rightEvent) {
+        Wh_Log(L"NC direction event creation failed");
+    }
+}
+
+bool (*ShouldAnimateFromLeft_Original)(void*, bool);
+bool ShouldAnimateFromLeft_Hook(void* page, bool input) {
+    bool original = ShouldAnimateFromLeft_Original(page, input);
+    return FromLeft(CurrentOpening()) || original;
+}
+
+// Some builds skip ShouldAnimateFromLeft. Only change the exact expression
+// constructed synchronously by the Notification Center page.
+
+struct ExpressionScope {
+    bool left;
+    bool transition;
+    ExpressionScope* previous;
+    static thread_local ExpressionScope* current;
+
+    ExpressionScope(bool requested, bool reverse)
+        : left(requested), transition(reverse), previous(current) {
+        current = this;
+    }
+    ~ExpressionScope() { current = previous; }
+};
+thread_local ExpressionScope* ExpressionScope::current;
+
+void* (*HString_Original)(void*, PCWSTR);
+void* HString_Hook(void* self, PCWSTR text) {
+    auto scope = ExpressionScope::current;
+    if (scope && text) {
+        constexpr PCWSTR positive =
+            L"AnimationProps.Width * (1 - AnimationProps.VisibilityProgress)";
+        constexpr PCWSTR negative =
+            L"-AnimationProps.Width * (1 - AnimationProps.VisibilityProgress)";
+        if (scope->left != scope->transition && wcscmp(text, positive) == 0) {
+            text = negative;
+        } else if (scope->left && scope->transition && wcscmp(text, negative) == 0) {
+            text = positive;
+        }
+    }
+    return HString_Original(self, text);
+}
+
+void (*InitExpressions_Original)(void*);
+void InitExpressions_Hook(void* page) {
+    DWORD64 base = 0;
+    auto entry = RtlLookupFunctionEntry(
+        reinterpret_cast<DWORD64>(__builtin_return_address(0)), &base, nullptr);
+    void* caller = entry ? reinterpret_cast<void*>(base + entry->BeginAddress)
+                         : nullptr;
+    bool opening = caller && caller == g_invoke;
+    auto state = CurrentOpening(opening);
+    if (state == Opening::none) {
+        InitExpressions_Original(page);
+        return;
+    }
+    bool first = state == Opening::firstLeft || state == Opening::firstRight;
+    ExpressionScope scope(FromLeft(state), opening && first);
+    InitExpressions_Original(page);
+}
+
+constexpr PCWSTR kModule = L"Windows.UI.ActionCenter.dll";
+std::atomic<bool> g_started;
+HMODULE g_module;
+
+void Install(HMODULE module, bool late) {
+    if (!module || g_started || g_unloading || module != GetModuleHandle(kModule)) {
+        return;
+    }
+
+    HMODULE ref;
+    if (!GetModuleHandleEx(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                           reinterpret_cast<PCWSTR>(module), &ref)) {
+        return;
+    }
+    if (g_started.exchange(true) || g_unloading) {
+        FreeLibrary(ref);
+        return;
+    }
+    g_module = ref;
+
+    decltype(ShouldAnimateFromLeft_Original) direction = nullptr;
+    decltype(InitExpressions_Original) init = nullptr;
+    decltype(HString_Original) stringCtor = nullptr;
+    using Caller = void();
+    Caller* invoke = nullptr;
+    // Windows.UI.ActionCenter.dll
+    WindhawkUtils::SYMBOL_HOOK symbols[] = {
+        {{L"?ShouldAnimateFromLeft@NotificationCenterPage@ActionCenter@@AE$AAA_N_N@Z"},
+         &direction, nullptr, true},
+        {{L"?InitializeInvokeDismissAnimationExpressions@NotificationCenterPage@ActionCenter@@AE$AAAXXZ"},
+         &init, nullptr, true},
+        {{L"??0hstring@param@winrt@@QEAA@QEB_W@Z"}, &stringCtor, nullptr, true},
+        {{L"?StartInvokeAnimation@NotificationCenterPage@ActionCenter@@AE$AAAXPE$AAUIViewAdapter@2@UAnimationDataChangedArgs@2@@Z"},
+         &invoke, nullptr, true},
+    };
+    WH_HOOK_SYMBOLS_OPTIONS options{
+        .optionsSize = sizeof(options),
+        .symbolServer = nullptr,
+        .noUndecoratedSymbols = TRUE,
+        .onlineCacheUrl = nullptr,
+    };
+    if (!WindhawkUtils::HookSymbols(module, symbols, ARRAYSIZE(symbols),
+                                    &options) || g_unloading) {
+        Wh_Log(L"Notification Center animation symbol lookup failed");
+        return;
+    }
+
+    g_invoke = reinterpret_cast<void*>(invoke);
+    bool native = direction && WindhawkUtils::SetFunctionHook(
+        direction, ShouldAnimateFromLeft_Hook, &ShouldAnimateFromLeft_Original);
+    bool formulas = init && stringCtor &&
+                    WindhawkUtils::SetFunctionHook(init, InitExpressions_Hook,
+                                                   &InitExpressions_Original) &&
+                    WindhawkUtils::SetFunctionHook(stringCtor, HString_Hook,
+                                                   &HString_Original);
+    Wh_Log(L"Notification Center animation hooks: direction=%d formulas=%d late=%d invoke=%d",
+           native, formulas, late, invoke != nullptr);
+    if (!native && !formulas) {
+        return;
+    }
+    if (!late) {
+        g_registered = true;
+    } else if (!g_unloading && Wh_ApplyHookOperations()) {
+        PublishReady();
+    } else {
+        Wh_Log(L"Applying Notification Center animation hooks failed");
+    }
+}
+
+decltype(&LoadLibraryExW) LoadLibraryExW_Original;
+HMODULE WINAPI LoadLibraryExW_Hook(PCWSTR path, HANDLE file, DWORD flags) {
+    HMODULE module = LoadLibraryExW_Original(path, file, flags);
+    if (module && !g_started &&
+        !(flags & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE |
+                   LOAD_LIBRARY_AS_IMAGE_RESOURCE | DONT_RESOLVE_DLL_REFERENCES))) {
+        DWORD error = GetLastError();
+        Install(module, true);
+        SetLastError(error);
+    }
+    return module;
+}
+
+void Init() {
+    auto path = EventName(GetCurrentProcessId());
+    g_stopped = CreateEvent(nullptr, TRUE, FALSE, (path + L".Stopped").c_str());
+    g_usedLeft = CreateEvent(nullptr, TRUE, FALSE, (path + L".UsedLeft").c_str());
+    g_usedRight = CreateEvent(nullptr, TRUE, FALSE, (path + L".UsedRight").c_str());
+    if (!g_stopped || !g_usedLeft || !g_usedRight) {
+        Wh_Log(L"NC control event creation failed");
+    }
+
+    Install(GetModuleHandle(kModule), false);
+    if (!g_started) {
+        auto load = reinterpret_cast<decltype(&LoadLibraryExW)>(
+            GetProcAddress(GetModuleHandle(L"kernelbase.dll"), "LoadLibraryExW"));
+        if (!load || !WindhawkUtils::SetFunctionHook(
+                         load, LoadLibraryExW_Hook, &LoadLibraryExW_Original)) {
+            Wh_Log(L"Notification Center loader hook failed");
+        }
+    }
+}
+
+void Uninit() {
+    for (HANDLE event : {g_rightEvent.load(), g_leftEvent.load(),
+                         g_stopped, g_usedLeft, g_usedRight}) {
+        if (event) {
+            CloseHandle(event);
+        }
+    }
+    if (g_module) {
+        FreeLibrary(g_module);
+    }
+}
+
+}  // namespace NotificationCenterAnimation
+
 using SetWindowPos_t = decltype(&SetWindowPos);
 SetWindowPos_t SetWindowPos_Original;
 BOOL WINAPI SetWindowPos_Hook(HWND hWnd,
@@ -973,6 +1439,7 @@ BOOL WINAPI SetWindowPos_Hook(HWND hWnd,
                                      uFlags);
     }
 
+    auto settings = g_pendingSettings.load();
     g_notificationCenterPendingWnd = nullptr;
 
     RECT rc{
@@ -989,16 +1456,16 @@ BOOL WINAPI SetWindowPos_Hook(HWND hWnd,
     GetMonitorInfo(monitor, &monitorInfo);
 
     int xNew;
-    if (g_settings.notificationCenter.horizontalAlignment ==
+    if (settings.horizontalAlignment ==
         TrayHorizontalAlignment::windowsDefault) {
         UINT monitorDpiX = 96;
         UINT monitorDpiY = 96;
         GetDpiForMonitor(monitor, MDT_DEFAULT, &monitorDpiX, &monitorDpiY);
-        xNew = X + MulDiv(g_settings.notificationCenter.horizontalShift,
+        xNew = X + MulDiv(settings.horizontalShift,
                           monitorDpiX, 96);
     } else {
         xNew = CalculateAlignedXForMonitor(monitor, monitorInfo, cx,
-                                           g_settings.notificationCenter);
+                                           settings);
     }
 
     Wh_Log(L"Adjusting notification center on first show: %d -> %d", X,
@@ -1009,8 +1476,13 @@ BOOL WINAPI SetWindowPos_Hook(HWND hWnd,
     g_notificationCenterMonitor = monitor;
     g_notificationCenterCustomX = xNew;
 
-    return SetWindowPos_Original(hWnd, hWndInsertAfter, xNew, Y, cx, cy,
-                                 uFlags);
+    BOOL moved = SetWindowPos_Original(hWnd, hWndInsertAfter, xNew, Y, cx, cy,
+                                       uFlags);
+    DWORD error = GetLastError();
+    NotificationCenterAnimation::ConfirmOpening(
+        hWnd, settings.horizontalAlignment, xNew, moved);
+    SetLastError(error);
+    return moved;
 }
 
 using DwmSetWindowAttribute_t = decltype(&DwmSetWindowAttribute);
@@ -1019,9 +1491,17 @@ HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND hwnd,
                                           DWORD dwAttribute,
                                           LPCVOID pvAttribute,
                                           DWORD cbAttribute) {
-    auto original = [=]() {
-        return DwmSetWindowAttribute_Original(hwnd, dwAttribute, pvAttribute,
-                                              cbAttribute);
+    TrayElementSettings settings{};
+    bool opening = false;
+    auto original = [&]() {
+        HRESULT hr = DwmSetWindowAttribute_Original(hwnd, dwAttribute, pvAttribute,
+                                                    cbAttribute);
+        if (opening && FAILED(hr)) {
+            HWND pending = hwnd;
+            g_notificationCenterPendingWnd.compare_exchange_strong(pending, nullptr);
+            NotificationCenterAnimation::EndOpening(hwnd, false);
+        }
+        return hr;
     };
 
     if (dwAttribute != DWMWA_CLOAK || cbAttribute != sizeof(BOOL)) {
@@ -1057,6 +1537,20 @@ HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND hwnd,
         }
 
         target = DwmTarget::ShellExperienceHost;
+        if (cloak) {
+            HRESULT hr = original();
+            if (SUCCEEDED(hr)) {
+                HWND pending = hwnd;
+                g_notificationCenterPendingWnd.compare_exchange_strong(pending, nullptr);
+                NotificationCenterAnimation::EndOpening(hwnd);
+            }
+            return hr;
+        }
+
+        opening = true;
+        settings = ReadNotificationCenterSettings();
+        NotificationCenterAnimation::EndOpening(hwnd, false);
+        NotificationCenterAnimation::PrepareOpening(hwnd, settings.horizontalAlignment);
     } else {
         return original();
     }
@@ -1074,6 +1568,9 @@ HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND hwnd,
 
     RECT targetRect;
     if (!GetWindowRect(hwnd, &targetRect)) {
+        if (opening) {
+            NotificationCenterAnimation::EndOpening(hwnd, false);
+        }
         return original();
     }
 
@@ -1267,23 +1764,41 @@ HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND hwnd,
         x = xNew;
         y = yNew;
     } else if (target == DwmTarget::ShellExperienceHost) {
-        if (cloak) {
-            return original();
+        bool xIsDefault = settings.horizontalAlignment ==
+                              TrayHorizontalAlignment::windowsDefault &&
+                          settings.horizontalShift == 0;
+
+        // Recover before the no-move return or a switch to Right can save
+        // a parked left edge as the original position for unload.
+        const RECT& work = monitorInfo.rcWork;
+        DWORD cloaked = 0;
+        if ((xIsDefault || settings.horizontalAlignment == TrayHorizontalAlignment::left ||
+             settings.horizontalAlignment == TrayHorizontalAlignment::right) &&
+            (g_notificationCenterWnd != hwnd ||
+             g_notificationCenterMonitor != monitor ||
+             g_notificationCenterOriginalX == work.left) &&
+            x == work.left && y == work.top && cx > 1 && cy > 1 &&
+            cy == work.bottom - work.top && cx < work.right - work.left &&
+            !(GetWindowLong(hwnd, GWL_EXSTYLE) & WS_EX_LAYOUTRTL) &&
+            SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked,
+                                            sizeof(cloaked))) &&
+            cloaked) {
+            g_notificationCenterWnd = hwnd;
+            g_notificationCenterMonitor = monitor;
+            g_notificationCenterOriginalX = work.right - cx;
+            g_notificationCenterCustomX = x;
         }
 
-        bool xIsDefault = g_settings.notificationCenter.horizontalAlignment ==
-                              TrayHorizontalAlignment::windowsDefault &&
-                          g_settings.notificationCenter.horizontalShift == 0;
-
         if (xIsDefault) {
-            // Restoring to the default is handled in Wh_ModSettingsChanged.
-            g_notificationCenterCustomX = LONG_MAX;
+            g_notificationCenterPendingWnd = nullptr;
+            RestoreNotificationCenterToDefault(settings);
             return original();
         }
 
         // On its first show, the window isn't laid out yet when uncloaked, and
         // Explorer positions it right after that.
         if (cx <= 1 || cy <= 1) {
+            g_pendingSettings = settings;
             g_notificationCenterPendingWnd = hwnd;
             return original();
         }
@@ -1291,20 +1806,22 @@ HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND hwnd,
         g_notificationCenterPendingWnd = nullptr;
 
         int xNew;
-        if (g_settings.notificationCenter.horizontalAlignment ==
+        if (settings.horizontalAlignment ==
             TrayHorizontalAlignment::windowsDefault) {
             xNew = (g_notificationCenterCustomX != LONG_MAX &&
                     monitor == g_notificationCenterMonitor)
                        ? g_notificationCenterOriginalX
                        : x;
-            xNew += MulDiv(g_settings.notificationCenter.horizontalShift,
+            xNew += MulDiv(settings.horizontalShift,
                            monitorDpiX, 96);
         } else {
             xNew = CalculateAlignedXForMonitor(monitor, monitorInfo, cx,
-                                               g_settings.notificationCenter);
+                                               settings);
         }
 
         if (xNew == x) {
+            NotificationCenterAnimation::ConfirmOpening(
+                hwnd, settings.horizontalAlignment, xNew, TRUE);
             return original();
         }
 
@@ -1319,7 +1836,12 @@ HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND hwnd,
         g_notificationCenterCustomX = x;
     }
 
-    SetWindowPos(hwnd, nullptr, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE);
+    BOOL moved = SetWindowPos(hwnd, nullptr, x, y, cx, cy,
+                              SWP_NOZORDER | SWP_NOACTIVATE);
+    if (opening) {
+        NotificationCenterAnimation::ConfirmOpening(
+            hwnd, settings.horizontalAlignment, x, moved);
+    }
 
     return original();
 }
@@ -2025,6 +2547,12 @@ HRESULT WINAPI RoGetActivationFactory_Hook(HSTRING activatableClassId,
 
 }  // namespace StartMenuUI
 
+bool ActionCenterNeedsAdjustment() {
+    return g_settings.actionCenter.horizontalAlignment !=
+               TrayHorizontalAlignment::windowsDefault ||
+           g_settings.actionCenter.horizontalShift != 0;
+}
+
 namespace CoreWindowUI {
 
 using SetWindowPos_t = decltype(&SetWindowPos);
@@ -2125,6 +2653,10 @@ void AdjustCoreWindowPos(int* x, int* y, int width, int height) {
 }
 
 void ApplySettings() {
+    if (!SetWindowPos_Original || !ActionCenterNeedsAdjustment()) {
+        return;
+    }
+
     for (HWND hCoreWnd : GetCoreWindows()) {
         Wh_Log(L"Adjusting core window %08X", (DWORD)(ULONG_PTR)hCoreWnd);
 
@@ -2157,7 +2689,7 @@ BOOL WINAPI SetWindowPos_Hook(HWND hWnd,
                                      uFlags);
     };
 
-    if (!IsTargetCoreWindow(hWnd)) {
+    if (!ActionCenterNeedsAdjustment() || !IsTargetCoreWindow(hWnd)) {
         return original();
     }
 
@@ -2760,28 +3292,7 @@ std::optional<StartMenuVerticalAlignment> ParseStartMenuVerticalAlignment(
 }
 
 void LoadSettings() {
-    // Notification center settings.
-    PCWSTR notificationCenterHorizontalAlignment =
-        Wh_GetStringSetting(L"notificationCenter.horizontalAlignment");
-    g_settings.notificationCenter.horizontalAlignment =
-        TrayHorizontalAlignment::windowsDefault;
-    if (wcscmp(notificationCenterHorizontalAlignment, L"right") == 0) {
-        g_settings.notificationCenter.horizontalAlignment =
-            TrayHorizontalAlignment::right;
-    } else if (wcscmp(notificationCenterHorizontalAlignment, L"center") == 0) {
-        g_settings.notificationCenter.horizontalAlignment =
-            TrayHorizontalAlignment::center;
-    } else if (wcscmp(notificationCenterHorizontalAlignment, L"left") == 0) {
-        g_settings.notificationCenter.horizontalAlignment =
-            TrayHorizontalAlignment::left;
-    } else if (wcscmp(notificationCenterHorizontalAlignment, L"tray") == 0) {
-        g_settings.notificationCenter.horizontalAlignment =
-            TrayHorizontalAlignment::tray;
-    }
-    Wh_FreeStringSetting(notificationCenterHorizontalAlignment);
-
-    g_settings.notificationCenter.horizontalShift =
-        Wh_GetIntSetting(L"notificationCenter.horizontalShift");
+    g_settings.notificationCenter = ReadNotificationCenterSettings();
 
     // Action center settings.
     PCWSTR actionCenterHorizontalAlignment =
@@ -2911,41 +3422,22 @@ bool NeedsToBeLoaded() {
         !IsHorizontalDefault(g_settings.startMenu) ||
         !IsVerticalDefault(g_settings.startMenu);
 
-    bool searchMenuNeedsAdjustment =
-        !IsHorizontalDefault(g_settings.searchMenuFromStartMenu) ||
-        !IsVerticalDefault(g_settings.searchMenuFromStartMenu) ||
-        !IsHorizontalDefault(g_settings.searchMenu) ||
-        !IsVerticalDefault(g_settings.searchMenu);
-
     bool newSearchNeedsAdjustment =
         !IsHorizontalDefault(g_settings.newSearchExperience) ||
         !IsVerticalDefault(g_settings.newSearchExperience);
 
-    bool notificationCenterNeedsAdjustment =
-        g_settings.notificationCenter.horizontalAlignment !=
-            TrayHorizontalAlignment::windowsDefault ||
-        g_settings.notificationCenter.horizontalShift != 0;
-
-    bool actionCenterNeedsAdjustment =
-        g_settings.actionCenter.horizontalAlignment !=
-            TrayHorizontalAlignment::windowsDefault ||
-        g_settings.actionCenter.horizontalShift != 0;
-
     switch (g_target) {
         case Target::Explorer:
-            // The search menu and the notification center flyout are
-            // positioned from this process.
-            return searchMenuNeedsAdjustment ||
-                   notificationCenterNeedsAdjustment;
+        case Target::ShellExperienceHost:
+            // Stay ready across settings changes, even while the shell is
+            // suspended. The first uncloak can precede mod initialization.
+            return true;
 
         case Target::StartMenuExperienceHost:
             return startMenuNeedsAdjustment;
 
-        case Target::ShellExperienceHost:
-            return actionCenterNeedsAdjustment;
-
         case Target::ShellHost:
-            return actionCenterNeedsAdjustment || newSearchNeedsAdjustment;
+            return ActionCenterNeedsAdjustment() || newSearchNeedsAdjustment;
     }
 
     return false;
@@ -3005,6 +3497,10 @@ BOOL Wh_ModInit() {
 
     if (g_target == Target::ShellExperienceHost ||
         g_target == Target::ShellHost) {
+        if (g_target == Target::ShellExperienceHost) {
+            NotificationCenterAnimation::Init();
+        }
+
         WindhawkUtils::SetFunctionHook(SetWindowPos,
                                        CoreWindowUI::SetWindowPos_Hook,
                                        &CoreWindowUI::SetWindowPos_Original);
@@ -3043,6 +3539,11 @@ BOOL Wh_ModInit() {
 void Wh_ModAfterInit() {
     Wh_Log(L">");
 
+    if (g_target == Target::Explorer) {
+        NotificationCenterAnimation::ApplyExplorerAlignment(
+            g_settings.notificationCenter.horizontalAlignment);
+    }
+
     if (g_target == Target::StartMenuExperienceHost) {
         HWND hCoreWnd = StartMenuUI::GetCoreWnd();
         if (hCoreWnd) {
@@ -3052,6 +3553,14 @@ void Wh_ModAfterInit() {
         }
     } else if (g_target == Target::ShellExperienceHost ||
                g_target == Target::ShellHost) {
+        if (g_target == Target::ShellExperienceHost) {
+            if (NotificationCenterAnimation::g_registered) {
+                NotificationCenterAnimation::PublishReady();
+            } else {
+                NotificationCenterAnimation::Install(
+                    GetModuleHandle(NotificationCenterAnimation::kModule), true);
+            }
+        }
         CoreWindowUI::ApplySettings();
 
         if (g_target == Target::ShellHost) {
@@ -3082,7 +3591,9 @@ void Wh_ModBeforeUninit() {
     g_unloading = true;
 
     if (g_target == Target::Explorer) {
-        RestoreNotificationCenterToDefault();
+        g_notificationCenterPendingWnd = nullptr;
+        NotificationCenterAnimation::EndOpening();
+        RestoreNotificationCenterToDefault(g_settings.notificationCenter);
         RestoreSearchMenuToDefault();
     } else if (g_target == Target::StartMenuExperienceHost) {
         HWND hCoreWnd = StartMenuUI::GetCoreWnd();
@@ -3105,6 +3616,9 @@ void Wh_ModBeforeUninit() {
 
 void Wh_ModUninit() {
     Wh_Log(L">");
+    if (g_target == Target::ShellExperienceHost) {
+        NotificationCenterAnimation::Uninit();
+    }
 }
 
 BOOL Wh_ModSettingsChanged(BOOL* bReload) {
@@ -3118,9 +3632,11 @@ BOOL Wh_ModSettingsChanged(BOOL* bReload) {
     }
 
     if (g_target == Target::Explorer) {
+        NotificationCenterAnimation::ApplyExplorerAlignment(
+            g_settings.notificationCenter.horizontalAlignment);
         // Restore right away instead of waiting for the next time the flyouts
         // are shown.
-        RestoreNotificationCenterToDefault();
+        RestoreNotificationCenterToDefault(g_settings.notificationCenter);
         RestoreSearchMenuToDefault();
     } else if (g_target == Target::StartMenuExperienceHost) {
         HWND hCoreWnd = StartMenuUI::GetCoreWnd();
