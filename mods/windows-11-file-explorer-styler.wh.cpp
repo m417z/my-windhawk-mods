@@ -174,8 +174,8 @@ provides a built-in blur brush via the `WindhawkBlur` object, which supports the
 `BlurAmount`, `TintColor`, `TintOpacity`, `TintLuminosityOpacity`,
 `TintSaturation`, `NoiseOpacity`, `NoiseDensity`, and `FallbackColor`
 properties. For example: `Fill:=<WindhawkBlur BlurAmount="10"
-TintColor="#80FF00FF"/>`. Theme resources are also supported for `TintColor` and
-`FallbackColor`, for example: `Fill:=<WindhawkBlur BlurAmount="18"
+TintColor="#80FF00FF"/>`. Theme resources are also supported for these
+properties, for example: `Fill:=<WindhawkBlur BlurAmount="18"
 TintColor="{ThemeResource SystemAccentColorDark1}" TintOpacity="0.5"/>`. The
 `FallbackColor` is used in place of the blur effect when battery saver is on or
 when transparency effects are disabled in the system settings.
@@ -3504,11 +3504,28 @@ struct SystemComposition
 };
 
 // XamlBlurBrush.h
+
+// Keys of the theme resources that `WindhawkBlur` properties are set to, empty
+// for a property without one.
+struct XamlBlurThemeResourceKeys
+{
+    std::wstring tint;
+    std::wstring blurAmount;
+    std::wstring tintOpacity;
+    std::wstring tintLuminosityOpacity;
+    std::wstring tintSaturation;
+    std::wstring noiseOpacity;
+    std::wstring noiseDensity;
+    std::wstring fallbackColor;
+};
+
 template <typename WinUI>
 class XamlBlurBrush : public WinUI::Media::template XamlCompositionBrushBaseT<XamlBlurBrush<WinUI>>
 {
     using Composition = WinUI::Composition;
     using Controls = WinUI::Controls;
+    using DependencyObject = WinUI::DependencyObject;
+    using DependencyProperty = WinUI::DependencyProperty;
     using DispatcherQueue = WinUI::DispatcherQueue;
     using FrameworkElement = WinUI::FrameworkElement;
     using Hosting = WinUI::Hosting;
@@ -3521,13 +3538,12 @@ public:
                   float blurAmount,
                   winrt::Windows::UI::Color tint,
                   std::optional<uint8_t> tintOpacity,
-                  winrt::hstring tintThemeResourceKey,
                   std::optional<float> tintLuminosityOpacity,
                   std::optional<float> tintSaturation,
                   std::optional<float> noiseOpacity,
                   std::optional<float> noiseDensity,
                   std::optional<winrt::Windows::UI::Color> fallbackColor,
-                  winrt::hstring fallbackThemeResourceKey);
+                  XamlBlurThemeResourceKeys const& themeResourceKeys);
     ~XamlBlurBrush();
 
     void OnConnected();
@@ -3543,31 +3559,41 @@ public:
     void SystemBrushChanged(std::function<void()> handler);
 
 private:
-    void RefreshThemeTint();
-    void RefreshFallbackColor();
+    DependencyObject AddThemeResourceProxy(FrameworkElement const& element,
+                                           std::wstring_view type,
+                                           std::wstring_view propertyName,
+                                           DependencyProperty const& property,
+                                           std::wstring const& themeResourceKey);
+    void RefreshThemeResourceValues();
     bool ShouldUseFallback() const;
     void RefreshBrush();
+    void QueueRefreshBrush();
     template <typename Comp>
     Comp::CompositionBrush CreateBrush(typename Comp::Compositor const& compositor);
     template <typename Comp>
     Comp::CompositionBrush CreateEffectBrush(typename Comp::Compositor const& compositor);
 
     Composition::Compositor m_compositor;
+    winrt::weak_ref<FrameworkElement> m_weakElement;
     float m_blurAmount;
     winrt::Windows::UI::Color m_tint;
     std::optional<uint8_t> m_tintOpacity;
-    winrt::hstring m_tintThemeResourceKey;
     std::optional<float> m_tintLuminosityOpacity;
     std::optional<float> m_tintSaturation;
     std::optional<float> m_noiseOpacity;
     std::optional<float> m_noiseDensity;
     std::optional<winrt::Windows::UI::Color> m_fallbackColor;
-    winrt::hstring m_fallbackThemeResourceKey;
-    Media::SolidColorBrush m_proxyBrush{nullptr};
-    Media::SolidColorBrush m_fallbackProxyBrush{nullptr};
-    winrt::weak_ref<FrameworkElement> m_weakProxyElement;
-    winrt::hstring m_proxyKey;
-    winrt::hstring m_fallbackProxyKey;
+    // Proxies of the properties set to theme resources, null for the others.
+    Media::SolidColorBrush m_tintProxy{nullptr};
+    Media::ScaleTransform m_blurAmountProxy{nullptr};
+    Media::ScaleTransform m_tintOpacityProxy{nullptr};
+    Media::ScaleTransform m_tintLuminosityOpacityProxy{nullptr};
+    Media::ScaleTransform m_tintSaturationProxy{nullptr};
+    Media::ScaleTransform m_noiseOpacityProxy{nullptr};
+    Media::ScaleTransform m_noiseDensityProxy{nullptr};
+    Media::SolidColorBrush m_fallbackColorProxy{nullptr};
+    std::vector<winrt::hstring> m_proxyKeys;
+    bool m_refreshBrushQueued = false;
     winrt::Windows::UI::ViewManagement::UISettings m_uiSettings{nullptr};
     winrt::event_token m_advancedEffectsEnabledChangedToken{};
     winrt::event_token m_energySaverStatusChangedToken{};
@@ -3588,13 +3614,12 @@ XamlBlurBrush<WinUI>::XamlBlurBrush(UIElement element,
                              float blurAmount,
                              winrt::Windows::UI::Color tint,
                              std::optional<uint8_t> tintOpacity,
-                             winrt::hstring tintThemeResourceKey,
                              std::optional<float> tintLuminosityOpacity,
                              std::optional<float> tintSaturation,
                              std::optional<float> noiseOpacity,
                              std::optional<float> noiseDensity,
                              std::optional<winrt::Windows::UI::Color> fallbackColor,
-                             winrt::hstring fallbackThemeResourceKey) :
+                             XamlBlurThemeResourceKeys const& themeResourceKeys) :
     // A temporary element provides the compositor: a hand-off visual on
     // `element` stops a MenuFlyoutPresenter from receiving pointer input.
     m_compositor(Hosting::ElementCompositionPreview::GetElementVisual(
@@ -3603,111 +3628,48 @@ XamlBlurBrush<WinUI>::XamlBlurBrush(UIElement element,
     m_blurAmount(blurAmount),
     m_tint(tint),
     m_tintOpacity(tintOpacity),
-    m_tintThemeResourceKey(std::move(tintThemeResourceKey)),
     m_tintLuminosityOpacity(tintLuminosityOpacity),
     m_tintSaturation(tintSaturation),
     m_noiseOpacity(noiseOpacity),
     m_noiseDensity(noiseDensity),
-    m_fallbackColor(fallbackColor),
-    m_fallbackThemeResourceKey(std::move(fallbackThemeResourceKey))
+    m_fallbackColor(fallbackColor)
 {
     auto fe = element.template try_as<FrameworkElement>();
-
-    auto createProxy = [&](winrt::hstring const& themeResourceKey)
-        -> Media::SolidColorBrush
+    if (fe)
     {
-        if (!fe)
+        m_weakElement = winrt::make_weak(fe);
+
+        auto colorProxy = [&](std::wstring const& themeResourceKey)
         {
-            return nullptr;
-        }
-        std::wstring xaml =
-            L"<SolidColorBrush"
-            L" xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/"
-            L"presentation\""
-            L" Color=\"{ThemeResource " +
-            std::wstring(themeResourceKey) + L"}\"/>";
-        try
-        {
-            return Markup::XamlReader::Load(winrt::hstring(xaml))
+            return AddThemeResourceProxy(
+                       fe, L"SolidColorBrush", L"Color",
+                       Media::SolidColorBrush::ColorProperty(),
+                       themeResourceKey)
                 .template try_as<typename Media::SolidColorBrush>();
-        }
-        catch (winrt::hresult_error const& ex)
-        {
-            Wh_Log(L"Failed to create proxy brush: %08X", ex.code());
-            return nullptr;
-        }
-    };
+        };
 
-    static std::atomic<uint64_t> s_proxyCounter{0};
-
-    if (!m_tintThemeResourceKey.empty())
-    {
-        if (auto proxyBrush = createProxy(m_tintThemeResourceKey))
+        // ScaleX is a double that takes any value.
+        auto numberProxy = [&](std::wstring const& themeResourceKey)
         {
-            auto proxyKey = winrt::hstring(
-                L"__WhBlurProxy_" +
-                std::to_wstring(++s_proxyCounter));
-            fe.Resources().Insert(
-                winrt::box_value(proxyKey), proxyBrush);
-            m_proxyBrush = proxyBrush;
-            m_weakProxyElement = winrt::make_weak(fe);
-            m_proxyKey = proxyKey;
-            Wh_Log(L"Tint proxy brush for %s inserted with key %s",
-                   m_tintThemeResourceKey.c_str(),
-                   proxyKey.c_str());
-        }
+            return AddThemeResourceProxy(
+                       fe, L"ScaleTransform", L"ScaleX",
+                       Media::ScaleTransform::ScaleXProperty(),
+                       themeResourceKey)
+                .template try_as<typename Media::ScaleTransform>();
+        };
 
-        if (m_proxyBrush)
-        {
-            m_proxyBrush.RegisterPropertyChangedCallback(
-                Media::SolidColorBrush::ColorProperty(),
-                [weakThis = this->get_weak()](auto&&, auto&&)
-                {
-                    if (auto self = weakThis.get())
-                    {
-                        Wh_Log(L"Tint theme color changed");
-                        self->RefreshBrush();
-                    }
-                });
-        }
+        m_tintProxy = colorProxy(themeResourceKeys.tint);
+        m_blurAmountProxy = numberProxy(themeResourceKeys.blurAmount);
+        m_tintOpacityProxy = numberProxy(themeResourceKeys.tintOpacity);
+        m_tintLuminosityOpacityProxy =
+            numberProxy(themeResourceKeys.tintLuminosityOpacity);
+        m_tintSaturationProxy = numberProxy(themeResourceKeys.tintSaturation);
+        m_noiseOpacityProxy = numberProxy(themeResourceKeys.noiseOpacity);
+        m_noiseDensityProxy = numberProxy(themeResourceKeys.noiseDensity);
+        m_fallbackColorProxy = colorProxy(themeResourceKeys.fallbackColor);
     }
 
-    if (!m_fallbackThemeResourceKey.empty())
-    {
-        if (auto proxyBrush = createProxy(m_fallbackThemeResourceKey))
-        {
-            auto proxyKey = winrt::hstring(
-                L"__WhBlurFallbackProxy_" +
-                std::to_wstring(++s_proxyCounter));
-            fe.Resources().Insert(
-                winrt::box_value(proxyKey), proxyBrush);
-            m_fallbackProxyBrush = proxyBrush;
-            if (!m_weakProxyElement.get())
-            {
-                m_weakProxyElement = winrt::make_weak(fe);
-            }
-            m_fallbackProxyKey = proxyKey;
-            Wh_Log(L"Fallback proxy brush for %s inserted with key %s",
-                   m_fallbackThemeResourceKey.c_str(),
-                   proxyKey.c_str());
-        }
-
-        if (m_fallbackProxyBrush)
-        {
-            m_fallbackProxyBrush.RegisterPropertyChangedCallback(
-                Media::SolidColorBrush::ColorProperty(),
-                [weakThis = this->get_weak()](auto&&, auto&&)
-                {
-                    if (auto self = weakThis.get())
-                    {
-                        Wh_Log(L"Fallback theme color changed");
-                        self->RefreshBrush();
-                    }
-                });
-        }
-    }
-
-    if (m_fallbackColor || !m_fallbackThemeResourceKey.empty())
+    if (m_fallbackColor || m_fallbackColorProxy)
     {
         m_dispatcher =
             DispatcherQueue::GetForCurrentThread();
@@ -3804,6 +3766,63 @@ XamlBlurBrush<WinUI>::XamlBlurBrush(UIElement element,
     }
 }
 
+// Adds an object of the XAML type to the element's resources with the property
+// set to the theme resource, which XAML updates when the theme changes, and
+// queues a brush refresh when it does.
+template <typename WinUI>
+auto XamlBlurBrush<WinUI>::AddThemeResourceProxy(FrameworkElement const& element,
+                                                 std::wstring_view type,
+                                                 std::wstring_view propertyName,
+                                                 DependencyProperty const& property,
+                                                 std::wstring const& themeResourceKey) -> DependencyObject
+{
+    if (themeResourceKey.empty())
+    {
+        return nullptr;
+    }
+
+    std::wstring xaml =
+        L"<" + std::wstring(type) +
+        L" xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" " +
+        std::wstring(propertyName) + L"=\"{ThemeResource " + themeResourceKey +
+        L"}\"/>";
+
+    DependencyObject proxy{nullptr};
+    try
+    {
+        proxy = Markup::XamlReader::Load(winrt::hstring(xaml))
+                    .template as<DependencyObject>();
+    }
+    catch (winrt::hresult_error const& ex)
+    {
+        Wh_Log(L"Failed to create a proxy for %s: %08X",
+               themeResourceKey.c_str(), ex.code());
+        return nullptr;
+    }
+
+    static std::atomic<uint64_t> s_proxyCounter{0};
+    auto proxyKey = winrt::hstring(L"__WhBlurProxy_" +
+                                   std::to_wstring(++s_proxyCounter));
+    element.Resources().Insert(winrt::box_value(proxyKey), proxy);
+    m_proxyKeys.push_back(proxyKey);
+    Wh_Log(L"Proxy for %s inserted with key %s", themeResourceKey.c_str(),
+           proxyKey.c_str());
+
+    proxy.RegisterPropertyChangedCallback(
+        property,
+        [weakThis = this->get_weak(),
+         themeResourceKey = winrt::hstring(themeResourceKey)](auto&&, auto&&)
+        {
+            if (auto self = weakThis.get())
+            {
+                Wh_Log(L"Theme resource %s changed", themeResourceKey.c_str());
+                self->QueueRefreshBrush();
+            }
+        });
+
+    return proxy;
+}
+
 template <typename WinUI>
 void CALLBACK XamlBlurBrush<WinUI>::OnEnergySaverRegistryChanged(PVOID context,
                                                           BOOLEAN)
@@ -3879,18 +3898,13 @@ XamlBlurBrush<WinUI>::~XamlBlurBrush()
         }
     }
 
-    if (auto element = m_weakProxyElement.get())
+    if (auto element = m_weakElement.get())
     {
         try
         {
-            if (!m_proxyKey.empty())
+            for (auto const& proxyKey : m_proxyKeys)
             {
-                element.Resources().Remove(winrt::box_value(m_proxyKey));
-            }
-            if (!m_fallbackProxyKey.empty())
-            {
-                element.Resources().Remove(
-                    winrt::box_value(m_fallbackProxyKey));
+                element.Resources().Remove(winrt::box_value(proxyKey));
             }
         }
         catch (...)
@@ -3906,8 +3920,7 @@ void XamlBlurBrush<WinUI>::OnConnected()
 {
     if (!this->CompositionBrush())
     {
-        RefreshThemeTint();
-        RefreshFallbackColor();
+        RefreshThemeResourceValues();
 
         this->CompositionBrush(CreateBrush<Composition>(m_compositor));
     }
@@ -4076,35 +4089,64 @@ void XamlBlurBrush<WinUI>::OnDisconnected()
 }
 
 template <typename WinUI>
-void XamlBlurBrush<WinUI>::RefreshThemeTint()
+void XamlBlurBrush<WinUI>::RefreshThemeResourceValues()
 {
-    if (!m_proxyBrush)
+    auto number = [](typename Media::ScaleTransform const& proxy)
     {
-        return;
+        return static_cast<float>(proxy.ScaleX());
+    };
+
+    if (m_tintProxy)
+    {
+        m_tint = m_tintProxy.Color();
     }
 
-    m_tint = m_proxyBrush.Color();
+    if (m_blurAmountProxy)
+    {
+        m_blurAmount = number(m_blurAmountProxy);
+    }
+
+    if (m_tintOpacityProxy)
+    {
+        float opacity = std::clamp(number(m_tintOpacityProxy), 0.0f, 1.0f);
+        m_tintOpacity = static_cast<uint8_t>(opacity * 255.0f);
+    }
+
     if (m_tintOpacity)
     {
         m_tint.A = *m_tintOpacity;
     }
-}
 
-template <typename WinUI>
-void XamlBlurBrush<WinUI>::RefreshFallbackColor()
-{
-    if (!m_fallbackProxyBrush)
+    if (m_tintLuminosityOpacityProxy)
     {
-        return;
+        m_tintLuminosityOpacity = number(m_tintLuminosityOpacityProxy);
     }
 
-    m_fallbackColor = m_fallbackProxyBrush.Color();
+    if (m_tintSaturationProxy)
+    {
+        m_tintSaturation = number(m_tintSaturationProxy);
+    }
+
+    if (m_noiseOpacityProxy)
+    {
+        m_noiseOpacity = number(m_noiseOpacityProxy);
+    }
+
+    if (m_noiseDensityProxy)
+    {
+        m_noiseDensity = number(m_noiseDensityProxy);
+    }
+
+    if (m_fallbackColorProxy)
+    {
+        m_fallbackColor = m_fallbackColorProxy.Color();
+    }
 }
 
 template <typename WinUI>
 bool XamlBlurBrush<WinUI>::ShouldUseFallback() const
 {
-    if (!m_fallbackColor && m_fallbackThemeResourceKey.empty())
+    if (!m_fallbackColor && !m_fallbackColorProxy)
     {
         return false;
     }
@@ -4176,6 +4218,32 @@ void XamlBlurBrush<WinUI>::RefreshBrush()
     }
 }
 
+// Refreshes the brush once for the properties that a theme change updates one
+// after another.
+template <typename WinUI>
+void XamlBlurBrush<WinUI>::QueueRefreshBrush()
+{
+    if (m_refreshBrushQueued)
+    {
+        return;
+    }
+
+    auto dispatcher = DispatcherQueue::GetForCurrentThread();
+    m_refreshBrushQueued = dispatcher && dispatcher.TryEnqueue(
+        [weakThis = this->get_weak()]
+        {
+            if (auto self = weakThis.get())
+            {
+                self->m_refreshBrushQueued = false;
+                self->RefreshBrush();
+            }
+        });
+    if (!m_refreshBrushQueued)
+    {
+        RefreshBrush();
+    }
+}
+
 template <typename WinUI>
 auto XamlBlurBrush<WinUI>::CreateSystemBrush() -> SystemComposition::CompositionBrush
 {
@@ -4202,8 +4270,7 @@ auto XamlBlurBrush<WinUI>::CreateSystemBrush() -> SystemComposition::Composition
         return nullptr;
     }
 
-    RefreshThemeTint();
-    RefreshFallbackColor();
+    RefreshThemeResourceValues();
 
     typename SystemComposition::Compositor compositor;
     return CreateBrush<SystemComposition>(compositor);
@@ -4321,14 +4388,12 @@ struct Styler {
         float blurAmount;
         winrt::Windows::UI::Color tint;
         std::optional<uint8_t> tintOpacity;
-        std::wstring tintThemeResourceKey;  // Empty if not from ThemeResource
         std::optional<float> tintLuminosityOpacity;
         std::optional<float> tintSaturation;
         std::optional<float> noiseOpacity;
         std::optional<float> noiseDensity;
         std::optional<winrt::Windows::UI::Color> fallbackColor;
-        // Empty if not from ThemeResource
-        std::wstring fallbackThemeResourceKey;
+        XamlBlurThemeResourceKeys themeResourceKeys;
     };
 
     // Holds the raw rule body for a style whose value depends on `{{...}}`
@@ -5341,12 +5406,12 @@ struct Styler {
             : m_brush(winrt::make_self<XamlBlurBrush>(
                   element, params.blurAmount, params.tint,
                   params.tintOpacity,
-                  winrt::hstring(params.tintThemeResourceKey),
                   params.tintLuminosityOpacity, params.tintSaturation,
                   params.noiseOpacity, params.noiseDensity,
-                  params.fallbackColor,
-                  winrt::hstring(params.fallbackThemeResourceKey))) {
-            if (params.noiseOpacity || params.noiseDensity) {
+                  params.fallbackColor, params.themeResourceKeys)) {
+            if (params.noiseOpacity || params.noiseDensity ||
+                !params.themeResourceKeys.noiseOpacity.empty() ||
+                !params.themeResourceKeys.noiseDensity.empty()) {
                 Wh_Log(L"Noise doesn't apply to a system backdrop");
             }
         }
@@ -7088,13 +7153,12 @@ struct Styler {
                 value = winrt::make<XamlBlurBrush>(
                     uiElement, blurBrushParams->blurAmount,
                     blurBrushParams->tint, blurBrushParams->tintOpacity,
-                    winrt::hstring(blurBrushParams->tintThemeResourceKey),
                     blurBrushParams->tintLuminosityOpacity,
                     blurBrushParams->tintSaturation,
                     blurBrushParams->noiseOpacity,
                     blurBrushParams->noiseDensity,
                     blurBrushParams->fallbackColor,
-                    winrt::hstring(blurBrushParams->fallbackThemeResourceKey));
+                    blurBrushParams->themeResourceKeys);
             } else {
                 Wh_Log(L"Can't get UIElement for blur brush");
                 return nullptr;
@@ -7389,10 +7453,10 @@ struct Styler {
         substr =
             substr.substr(0, substr.size() - std::size(kWindhawkBlurSuffix));
 
-        bool pendingTintColorThemeResource = false;
-        bool pendingFallbackColorThemeResource = false;
-        std::wstring tintThemeResourceKey;
-        std::wstring fallbackThemeResourceKey;
+        XamlBlurThemeResourceKeys themeResourceKeys;
+        // Set after a `Property="{ThemeResource` token, for the key token that
+        // follows.
+        std::wstring* pendingThemeResourceKey = nullptr;
         winrt::Windows::UI::Color tint{};
         std::optional<winrt::Windows::UI::Color> fallbackColor;
         float tintOpacity = std::numeric_limits<float>::quiet_NaN();
@@ -7402,9 +7466,8 @@ struct Styler {
         float noiseDensity = std::numeric_limits<float>::quiet_NaN();
         float blurAmount = 0;
 
-        constexpr auto kTintColorThemeResourcePrefix =
-            L"TintColor=\"{ThemeResource"sv;
-        constexpr auto kTintColorThemeResourceSuffix = L"}\""sv;
+        constexpr auto kThemeResourceStart = L"=\"{ThemeResource"sv;
+        constexpr auto kThemeResourceEnd = L"}\""sv;
         constexpr auto kTintColorPrefix = L"TintColor=\"#"sv;
         constexpr auto kTintOpacityPrefix = L"TintOpacity=\""sv;
         constexpr auto kTintLuminosityOpacityPrefix =
@@ -7413,9 +7476,6 @@ struct Styler {
         constexpr auto kNoiseOpacityPrefix = L"NoiseOpacity=\""sv;
         constexpr auto kNoiseDensityPrefix = L"NoiseDensity=\""sv;
         constexpr auto kBlurAmountPrefix = L"BlurAmount=\""sv;
-        constexpr auto kFallbackColorThemeResourcePrefix =
-            L"FallbackColor=\"{ThemeResource"sv;
-        constexpr auto kFallbackColorThemeResourceSuffix = L"}\""sv;
         constexpr auto kFallbackColorPrefix = L"FallbackColor=\"#"sv;
         for (const auto prop : SplitStringView(substr, L" ")) {
             const auto propSubstr = TrimStringView(prop);
@@ -7426,45 +7486,42 @@ struct Styler {
             Wh_Log(L"  %.*s", static_cast<int>(propSubstr.length()),
                    propSubstr.data());
 
-            if (pendingTintColorThemeResource) {
-                if (!propSubstr.ends_with(kTintColorThemeResourceSuffix)) {
+            if (pendingThemeResourceKey) {
+                if (!propSubstr.ends_with(kThemeResourceEnd)) {
                     throw std::runtime_error(
-                        "WindhawkBlur: Invalid TintColor theme resource "
-                        "syntax");
+                        "WindhawkBlur: Invalid theme resource syntax");
                 }
 
-                pendingTintColorThemeResource = false;
-
-                tintThemeResourceKey = propSubstr.substr(
-                    0, propSubstr.size() -
-                           std::size(kTintColorThemeResourceSuffix));
-
+                *pendingThemeResourceKey = propSubstr.substr(
+                    0, propSubstr.size() - std::size(kThemeResourceEnd));
+                pendingThemeResourceKey = nullptr;
                 continue;
             }
 
-            if (pendingFallbackColorThemeResource) {
-                if (!propSubstr.ends_with(kFallbackColorThemeResourceSuffix)) {
+            if (propSubstr.ends_with(kThemeResourceStart)) {
+                auto name = propSubstr.substr(
+                    0, propSubstr.size() - std::size(kThemeResourceStart));
+                if (name == L"TintColor") {
+                    pendingThemeResourceKey = &themeResourceKeys.tint;
+                } else if (name == L"BlurAmount") {
+                    pendingThemeResourceKey = &themeResourceKeys.blurAmount;
+                } else if (name == L"TintOpacity") {
+                    pendingThemeResourceKey = &themeResourceKeys.tintOpacity;
+                } else if (name == L"TintLuminosityOpacity") {
+                    pendingThemeResourceKey =
+                        &themeResourceKeys.tintLuminosityOpacity;
+                } else if (name == L"TintSaturation") {
+                    pendingThemeResourceKey = &themeResourceKeys.tintSaturation;
+                } else if (name == L"NoiseOpacity") {
+                    pendingThemeResourceKey = &themeResourceKeys.noiseOpacity;
+                } else if (name == L"NoiseDensity") {
+                    pendingThemeResourceKey = &themeResourceKeys.noiseDensity;
+                } else if (name == L"FallbackColor") {
+                    pendingThemeResourceKey = &themeResourceKeys.fallbackColor;
+                } else {
                     throw std::runtime_error(
-                        "WindhawkBlur: Invalid FallbackColor theme resource "
-                        "syntax");
+                        "WindhawkBlur: Unsupported theme resource property");
                 }
-
-                pendingFallbackColorThemeResource = false;
-
-                fallbackThemeResourceKey = propSubstr.substr(
-                    0, propSubstr.size() -
-                           std::size(kFallbackColorThemeResourceSuffix));
-
-                continue;
-            }
-
-            if (propSubstr == kTintColorThemeResourcePrefix) {
-                pendingTintColorThemeResource = true;
-                continue;
-            }
-
-            if (propSubstr == kFallbackColorThemeResourcePrefix) {
-                pendingFallbackColorThemeResource = true;
                 continue;
             }
 
@@ -7582,14 +7639,9 @@ struct Styler {
             throw std::runtime_error("WindhawkBlur: Bad property");
         }
 
-        if (pendingTintColorThemeResource) {
+        if (pendingThemeResourceKey) {
             throw std::runtime_error(
-                "WindhawkBlur: Unterminated TintColor theme resource");
-        }
-
-        if (pendingFallbackColorThemeResource) {
-            throw std::runtime_error(
-                "WindhawkBlur: Unterminated FallbackColor theme resource");
+                "WindhawkBlur: Unterminated theme resource");
         }
 
         if (!std::isnan(tintOpacity)) {
@@ -7607,7 +7659,6 @@ struct Styler {
             .tint = tint,
             .tintOpacity =
                 !std::isnan(tintOpacity) ? std::optional(tint.A) : std::nullopt,
-            .tintThemeResourceKey = std::move(tintThemeResourceKey),
             .tintLuminosityOpacity = !std::isnan(tintLuminosityOpacity)
                                          ? std::optional(tintLuminosityOpacity)
                                          : std::nullopt,
@@ -7621,7 +7672,7 @@ struct Styler {
                                 ? std::optional(noiseDensity)
                                 : std::nullopt,
             .fallbackColor = fallbackColor,
-            .fallbackThemeResourceKey = std::move(fallbackThemeResourceKey),
+            .themeResourceKeys = std::move(themeResourceKeys),
         };
     }
 
