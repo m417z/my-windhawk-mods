@@ -6044,6 +6044,7 @@ private:
     bool ShouldUseFallback() const;
     void RefreshBrush();
     void QueueRefreshBrush();
+    void CheckFallbackState();
     Composition::CompositionBrush CreateEffectBrush();
     Composition::CompositionBrush CreateFallbackBrush();
 
@@ -6068,6 +6069,8 @@ private:
     Media::SolidColorBrush m_fallbackColorProxy{nullptr};
     std::vector<winrt::hstring> m_proxyKeys;
     bool m_refreshBrushQueued = false;
+    // Whether the last brush created is the fallback color.
+    bool m_usingFallback = false;
     winrt::Windows::UI::ViewManagement::UISettings m_uiSettings{nullptr};
     winrt::event_token m_advancedEffectsEnabledChangedToken{};
     winrt::event_token m_energySaverStatusChangedToken{};
@@ -6160,7 +6163,7 @@ XamlBlurBrush<WinUI>::XamlBlurBrush(UIElement element,
                             if (auto self = weakThis.get())
                             {
                                 Wh_Log(L"AdvancedEffectsEnabled changed");
-                                self->RefreshBrush();
+                                self->CheckFallbackState();
                             }
                         });
                     });
@@ -6174,7 +6177,7 @@ XamlBlurBrush<WinUI>::XamlBlurBrush(UIElement element,
                                 if (auto self = weakThis.get())
                                 {
                                     Wh_Log(L"EnergySaverStatus changed");
-                                    self->RefreshBrush();
+                                    self->CheckFallbackState();
                                 }
                             });
                         });
@@ -6317,8 +6320,8 @@ void CALLBACK XamlBlurBrush<WinUI>::OnEnergySaverRegistryChanged(PVOID context,
         {
             if (auto strongThis = weakThis.get())
             {
-                Wh_Log(L"Power registry key changed, refreshing brush");
-                strongThis->RefreshBrush();
+                Wh_Log(L"Power registry key changed");
+                strongThis->CheckFallbackState();
             }
         });
     }
@@ -6395,7 +6398,8 @@ void XamlBlurBrush<WinUI>::OnConnected()
     {
         RefreshThemeResourceValues();
 
-        this->CompositionBrush(ShouldUseFallback() ? CreateFallbackBrush()
+        m_usingFallback = ShouldUseFallback();
+        this->CompositionBrush(m_usingFallback ? CreateFallbackBrush()
                                              : CreateEffectBrush());
     }
 }
@@ -6666,8 +6670,8 @@ void XamlBlurBrush<WinUI>::RefreshBrush()
     }
 }
 
-// Refreshes the brush once for the properties that a theme change updates one
-// after another.
+// Refreshes the brush once for changes that come together, such as the theme
+// resource proxies, which a theme change updates one after another.
 template <typename WinUI>
 void XamlBlurBrush<WinUI>::QueueRefreshBrush()
 {
@@ -6689,6 +6693,18 @@ void XamlBlurBrush<WinUI>::QueueRefreshBrush()
     if (!m_refreshBrushQueued)
     {
         RefreshBrush();
+    }
+}
+
+// Queues a brush refresh if the fallback state differs from the brush's. The
+// events that can change it also fire without a change, such as
+// AdvancedEffectsEnabledChanged, twice for a theme change.
+template <typename WinUI>
+void XamlBlurBrush<WinUI>::CheckFallbackState()
+{
+    if (ShouldUseFallback() != m_usingFallback)
+    {
+        QueueRefreshBrush();
     }
 }
 
