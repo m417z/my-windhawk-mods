@@ -11115,6 +11115,7 @@ HRESULT InjectWindhawkTAP() noexcept
 #include <cmath>
 #include <condition_variable>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <list>
 #include <memory>
@@ -11142,7 +11143,6 @@ using namespace std::string_view_literals;
 #include <windows.graphics.effects.h>
 #include <winstring.h>
 
-#include <winrt/Microsoft.UI.Composition.SystemBackdrops.h>
 #include <winrt/Microsoft.UI.Composition.h>
 #include <winrt/Microsoft.UI.Dispatching.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.Peers.h>
@@ -12944,6 +12944,15 @@ public:
     void OnConnected();
     void OnDisconnected();
 
+    // A brush drawn by the system compositor, with what's behind the window,
+    // for a system backdrop.
+    SystemComposition::CompositionBrush CreateSystemBrush();
+
+    // Sets the handler called when the brush is created again, such as for a
+    // change of the theme or of the fallback state, so that the brushes from
+    // CreateSystemBrush are created again too.
+    void SystemBrushChanged(std::function<void()> handler);
+
 private:
     void RefreshThemeTint();
     void RefreshFallbackColor();
@@ -12994,6 +13003,7 @@ private:
     HKEY m_powerKey{nullptr};
     HANDLE m_regNotifyEvent{nullptr};
     HANDLE m_regWaitHandle{nullptr};
+    std::function<void()> m_systemBrushChanged;
 
     static void CALLBACK OnEnergySaverRegistryChanged(PVOID context,
                                                       BOOLEAN timerOrWaitFired);
@@ -13793,6 +13803,53 @@ void XamlBlurBrush<WinUI>::RefreshBrush()
         this->CompositionBrush(nullptr);
         OnConnected();
     }
+
+    if (m_systemBrushChanged)
+    {
+        m_systemBrushChanged();
+    }
+}
+
+template <typename WinUI>
+auto XamlBlurBrush<WinUI>::CreateSystemBrush() -> SystemComposition::CompositionBrush
+{
+    // The system compositor requires a system dispatcher queue, which a WinUI 3
+    // thread doesn't necessarily have, such as File Explorer's.
+    if (!winrt::Windows::System::DispatcherQueue::GetForCurrentThread())
+    {
+        if constexpr (std::is_same_v<WinUI, WinUI3>)
+        {
+            try
+            {
+                if (auto dispatcherQueue = DispatcherQueue::GetForCurrentThread())
+                {
+                    dispatcherQueue.EnsureSystemDispatcherQueue();
+                }
+            }
+            catch (winrt::hresult_error const& ex)
+            {
+                Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+            }
+        }
+    }
+
+    if (!winrt::Windows::System::DispatcherQueue::GetForCurrentThread())
+    {
+        Wh_Log(L"Can't create a system brush: No system dispatcher queue");
+        return nullptr;
+    }
+
+    RefreshThemeTint();
+    RefreshFallbackColor();
+
+    typename SystemComposition::Compositor compositor;
+    return CreateBrush<SystemComposition>(compositor);
+}
+
+template <typename WinUI>
+void XamlBlurBrush<WinUI>::SystemBrushChanged(std::function<void()> handler)
+{
+    m_systemBrushChanged = std::move(handler);
 }
 
 // clang-format on
@@ -14961,56 +15018,28 @@ struct Styler {
         return name;
     }
 
-    // `WindhawkBlur` set as a SystemBackdrop, drawn as the system acrylic, which
-    // DWM draws under the content of the window or popup, with what's behind
+    // `WindhawkBlur` set as a SystemBackdrop. Its brush is drawn by the system
+    // compositor under the content of the window or popup, with what's behind
     // the window. In a popup with its own window, such as a context menu, the
     // blur brush has nothing behind it to sample, and with a host backdrop,
-    // it's drawn over the element's content. The acrylic tint keeps the
-    // backdrop's luminance, so TintLuminosityOpacity defaults to the tint
-    // opacity, making a tint darken or lighten as it does with the brush. Only
+    // it's drawn over the element's content. Noise doesn't apply to it. Only
     // WinUI 3 has system backdrops.
     class XamlBlurBackdrop
         : public winrt::Microsoft::UI::Xaml::Media::SystemBackdropT<
               XamlBlurBackdrop> {
        public:
-        XamlBlurBackdrop(FrameworkElement element, XamlBlurBrushParams params)
-            : m_params(std::move(params)) {
-            if (m_params.hostBackdrop || m_params.blurAmount ||
-                m_params.tintSaturation || m_params.noiseOpacity ||
-                m_params.noiseDensity) {
-                Wh_Log(
-                    L"BackgroundSource, BlurAmount, TintSaturation and noise "
-                    L"don't apply to a system backdrop");
-            }
-
-            if (!element) {
-                return;
-            }
-
-            if (!m_params.tintThemeResourceKey.empty()) {
-                m_tintProxyBrush = AddThemeResourceProxy(
-                    element, m_params.tintThemeResourceKey);
-            }
-
-            if (!m_params.fallbackThemeResourceKey.empty()) {
-                m_fallbackProxyBrush = AddThemeResourceProxy(
-                    element, m_params.fallbackThemeResourceKey);
-            }
-        }
-
-        ~XamlBlurBackdrop() {
-            for (const auto& entry : m_controllers) {
-                CloseController(entry);
-            }
-
-            if (auto element = m_weakProxyElement.get()) {
-                try {
-                    for (const auto& key : m_proxyKeys) {
-                        element.Resources().Remove(winrt::box_value(key));
-                    }
-                } catch (winrt::hresult_error const& ex) {
-                    Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
-                }
+        XamlBlurBackdrop(FrameworkElement element,
+                         const XamlBlurBrushParams& params)
+            : m_brush(winrt::make_self<XamlBlurBrush>(
+                  element, /*hostBackdrop=*/true, params.blurAmount,
+                  params.tint, params.tintOpacity,
+                  winrt::hstring(params.tintThemeResourceKey),
+                  params.tintLuminosityOpacity, params.tintSaturation,
+                  params.noiseOpacity, params.noiseDensity,
+                  params.fallbackColor,
+                  winrt::hstring(params.fallbackThemeResourceKey))) {
+            if (params.noiseOpacity || params.noiseDensity) {
+                Wh_Log(L"Noise doesn't apply to a system backdrop");
             }
         }
 
@@ -15019,121 +15048,44 @@ struct Styler {
             XamlRoot const& xamlRoot) {
             this->SystemBackdropT::OnTargetConnected(target, xamlRoot);
 
-            try {
-                DesktopAcrylicController controller;
-                controller.AddSystemBackdropTarget(target);
-                controller.SetSystemBackdropConfiguration(
-                    this->GetDefaultSystemBackdropConfiguration(target,
-                                                                xamlRoot));
-                ApplyColors(controller);
-                m_controllers.push_back({target, controller});
-            } catch (winrt::hresult_error const& ex) {
-                Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
-            }
+            m_brush->SystemBrushChanged([weakThis = this->get_weak()] {
+                if (auto self = weakThis.get()) {
+                    auto targets = self->m_targets;
+                    for (const auto& connectedTarget : targets) {
+                        self->SetBrush(connectedTarget);
+                    }
+                }
+            });
+
+            m_targets.push_back(target);
+            SetBrush(target);
         }
 
         void OnTargetDisconnected(
             Composition::ICompositionSupportsSystemBackdrop const& target) {
             this->SystemBackdropT::OnTargetDisconnected(target);
 
-            auto it = std::find_if(m_controllers.begin(), m_controllers.end(),
-                                   [&](const ControllerEntry& entry) {
-                                       return entry.target == target;
-                                   });
-            if (it != m_controllers.end()) {
-                CloseController(*it);
-                m_controllers.erase(it);
-            }
-        }
-
-       private:
-        using DesktopAcrylicController = winrt::Microsoft::UI::Composition::
-            SystemBackdrops::DesktopAcrylicController;
-
-        struct ControllerEntry {
-            Composition::ICompositionSupportsSystemBackdrop target;
-            DesktopAcrylicController controller;
-        };
-
-        // The proxy brush follows the element's theme while it's in the
-        // element's resources.
-        Media::SolidColorBrush AddThemeResourceProxy(
-            FrameworkElement const& element,
-            std::wstring_view themeResourceKey) {
-            std::wstring xaml =
-                L"<SolidColorBrush"
-                L" xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/"
-                L"presentation\""
-                L" Color=\"{ThemeResource ";
-            xaml += themeResourceKey;
-            xaml += L"}\"/>";
-
-            static std::atomic<uint64_t> s_proxyCounter{0};
-
+            std::erase(m_targets, target);
             try {
-                auto proxyBrush =
-                    Markup::XamlReader::Load(xaml)
-                        .template as<typename Media::SolidColorBrush>();
-                winrt::hstring key{L"__WhBlurBackdropProxy_" +
-                                   std::to_wstring(++s_proxyCounter)};
-                element.Resources().Insert(winrt::box_value(key), proxyBrush);
-                m_weakProxyElement = winrt::make_weak(element);
-                m_proxyKeys.push_back(key);
-
-                proxyBrush.RegisterPropertyChangedCallback(
-                    Media::SolidColorBrush::ColorProperty(),
-                    [weakThis = this->get_weak()](auto&&, auto&&) {
-                        if (auto self = weakThis.get()) {
-                            for (const auto& entry : self->m_controllers) {
-                                self->ApplyColors(entry.controller);
-                            }
-                        }
-                    });
-
-                return proxyBrush;
-            } catch (winrt::hresult_error const& ex) {
-                Wh_Log(L"Failed to create proxy brush: %08X", ex.code());
-                return nullptr;
-            }
-        }
-
-        void ApplyColors(DesktopAcrylicController const& controller) {
-            auto tint =
-                m_tintProxyBrush ? m_tintProxyBrush.Color() : m_params.tint;
-            if (m_params.tintOpacity) {
-                tint.A = *m_params.tintOpacity;
-            }
-
-            float tintOpacity = tint.A / 255.0f;
-            tint.A = 255;
-            controller.TintColor(tint);
-            controller.TintOpacity(tintOpacity);
-            controller.LuminosityOpacity(
-                std::clamp(m_params.tintLuminosityOpacity.value_or(tintOpacity),
-                           0.0f, 1.0f));
-
-            if (m_fallbackProxyBrush) {
-                controller.FallbackColor(m_fallbackProxyBrush.Color());
-            } else if (m_params.fallbackColor) {
-                controller.FallbackColor(*m_params.fallbackColor);
-            }
-        }
-
-        static void CloseController(const ControllerEntry& entry) {
-            try {
-                entry.controller.RemoveSystemBackdropTarget(entry.target);
-                entry.controller.Close();
+                target.SystemBackdrop(nullptr);
             } catch (winrt::hresult_error const& ex) {
                 Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
             }
         }
 
-        XamlBlurBrushParams m_params;
-        Media::SolidColorBrush m_tintProxyBrush{nullptr};
-        Media::SolidColorBrush m_fallbackProxyBrush{nullptr};
-        winrt::weak_ref<FrameworkElement> m_weakProxyElement;
-        std::vector<winrt::hstring> m_proxyKeys;
-        std::vector<ControllerEntry> m_controllers;
+       private:
+        void SetBrush(
+            Composition::ICompositionSupportsSystemBackdrop const& target) {
+            try {
+                target.SystemBackdrop(m_brush->CreateSystemBrush());
+            } catch (winrt::hresult_error const& ex) {
+                Wh_Log(L"Error %08X: %s", ex.code(), ex.message().c_str());
+            }
+        }
+
+        winrt::com_ptr<XamlBlurBrush> m_brush;
+        std::vector<typename Composition::ICompositionSupportsSystemBackdrop>
+            m_targets;
     };
 
     // The popup which an element is the child of, such as a flyout's presenter.
