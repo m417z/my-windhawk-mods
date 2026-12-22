@@ -87,8 +87,26 @@ Control mod takes precedence due to the way the mod works.
 - terseFormat: false
   $name: Terse format
   $description: >-
-    When enabled, the tooltip shows a compact format with emojis instead of
-    text (e.g., "🔊 64%" instead of "Volume: 64%").
+    When enabled, the tooltip shows the terse texts below, which by default are
+    a compact format with emojis instead of text (e.g., "🔊 64%" instead of
+    "Volume: 64%").
+- tooltipText:
+  - noAudioSession: No audio session
+    $name: No audio session
+  - muted: Muted
+    $name: Muted
+  - volume: 'Volume: {volume}%'
+    $name: Volume
+  - terseNoAudioSession: '🔕'
+    $name: No audio session (terse format)
+  - terseMuted: '🔇'
+    $name: Muted (terse format)
+  - terseVolume: '🔊 {volume}%'
+    $name: Volume (terse format)
+  $name: Tooltip text
+  $description: >-
+    {volume} is replaced with the volume percentage. If a text is empty, no
+    tooltip is shown in that case.
 - tooltipColor: ""
   $name: Tooltip color
   $description: >-
@@ -111,6 +129,7 @@ Control mod takes precedence due to the way the mod works.
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -142,7 +161,9 @@ struct {
     bool middleClickToMute;
     bool ctrlScrollVolumeChange;
     bool touchpadScroll;
-    bool terseFormat;
+    WindhawkUtils::StringSetting tooltipNoAudioSessionText;
+    WindhawkUtils::StringSetting tooltipMutedText;
+    WindhawkUtils::StringSetting tooltipVolumeText;
     std::optional<winrt::Windows::UI::Color> tooltipColor;
     bool noAutomaticMuteToggle;
 } g_settings;
@@ -1222,19 +1243,30 @@ void ShowVolumeResultTooltip(UIElement element,
         return;
     }
 
-    WCHAR tooltipText[64];
+    std::wstring tooltipText;
     if (!volumeResult) {
-        wcscpy_s(tooltipText,
-                 g_settings.terseFormat ? L"🔕" : L"No audio session");
+        tooltipText = g_settings.tooltipNoAudioSessionText.get();
     } else if (volumeResult->muted) {
-        wcscpy_s(tooltipText, g_settings.terseFormat ? L"🔇" : L"Muted");
+        tooltipText = g_settings.tooltipMutedText.get();
     } else {
-        swprintf_s(tooltipText,
-                   g_settings.terseFormat ? L"🔊 %d%%" : L"Volume: %d%%",
-                   volumeResult->volume);
+        tooltipText = g_settings.tooltipVolumeText.get();
+        constexpr std::wstring_view kVolumePlaceholder = L"{volume}";
+        std::wstring volumeStr = std::to_wstring(volumeResult->volume);
+        size_t pos = 0;
+        while ((pos = tooltipText.find(kVolumePlaceholder, pos)) !=
+               std::wstring::npos) {
+            tooltipText.replace(pos, kVolumePlaceholder.size(), volumeStr);
+            pos += volumeStr.size();
+        }
     }
+
+    if (tooltipText.empty()) {
+        HideVolumeTooltip();
+        return;
+    }
+
     ShowVolumeTooltip(taskbarFrame, rootPoint.X, rootPoint.Y, isOverflowPopup,
-                      tooltipText);
+                      tooltipText.c_str());
 }
 
 void ShowVolumeResultTooltip(UIElement element,
@@ -2111,7 +2143,15 @@ void LoadSettings() {
     g_settings.ctrlScrollVolumeChange =
         Wh_GetIntSetting(L"ctrlScrollVolumeChange");
     g_settings.touchpadScroll = Wh_GetIntSetting(L"touchpadScroll");
-    g_settings.terseFormat = Wh_GetIntSetting(L"terseFormat");
+
+    bool terseFormat = Wh_GetIntSetting(L"terseFormat");
+    g_settings.tooltipNoAudioSessionText = WindhawkUtils::StringSetting::make(
+        terseFormat ? L"tooltipText.terseNoAudioSession"
+                    : L"tooltipText.noAudioSession");
+    g_settings.tooltipMutedText = WindhawkUtils::StringSetting::make(
+        terseFormat ? L"tooltipText.terseMuted" : L"tooltipText.muted");
+    g_settings.tooltipVolumeText = WindhawkUtils::StringSetting::make(
+        terseFormat ? L"tooltipText.terseVolume" : L"tooltipText.volume");
 
     g_settings.tooltipColor.reset();
     PCWSTR tooltipColorStr = Wh_GetStringSetting(L"tooltipColor");
@@ -2343,7 +2383,13 @@ void Wh_ModUninit() {
 void Wh_ModSettingsChanged() {
     Wh_Log(L">");
 
-    LoadSettings();
+    // The hooks read the settings on the taskbar thread.
+    HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd();
+    if (!hTaskbarWnd ||
+        !RunFromWindowThread(
+            hTaskbarWnd, [](void*) { LoadSettings(); }, nullptr)) {
+        LoadSettings();
+    }
 
     if (g_settings.touchpadScroll) {
         TouchpadThreadInit();
