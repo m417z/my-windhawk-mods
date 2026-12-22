@@ -405,16 +405,25 @@ target `RunUX.PaletteComposer#PaletteComposerInstance` is the search panel, and
 `TextBlock#ItemTitle` are the titles of the results. The search WebView styles
 below don't apply to it.
 
-The search panel's acrylic background can't be changed with styles. Instead, a
-`WindhawkBlur` object with `BackgroundSource="HostBackdrop"`, which blurs what's
-behind the window instead of what the app drew behind the element, can be set on
-the empty `Grid#AcrylicAnchor` element, and is drawn over the acrylic
-background, for example: `Background:=<WindhawkBlur
-BackgroundSource="HostBackdrop" BlurAmount="5" TintColor="#1A000000"
-TintSaturation="1.5"/>`. Such a blur is drawn over the element's content, so
-it's only suitable for elements without children, and `NoiseOpacity` doesn't
-apply to it. The Start menu and the previous search experience have no host
-backdrop, so `BackgroundSource="HostBackdrop"` draws the tint over black there.
+In the search panel, a regular `WindhawkBlur` object can't blur what's behind
+the window. Set its `BackgroundSource` property for that:
+
+* `ScreenBackdrop`: Blurs what's on screen behind the element by `BlurAmount`.
+* `HostBackdrop`: Uses the system's heavily blurred background, and `BlurAmount`
+  adds to that blur.
+
+Such a blur covers the element's content, so set it on an empty element.
+`NoiseOpacity` doesn't apply to it. For example, for a light glass effect, hide
+the panel's acrylic background with the `Opacity=0` style on
+`Grid#AcrylicAnchor`, and set this style on `Border#HighContrastBackgroundFix`:
+`Background:=<WindhawkBlur BackgroundSource="ScreenBackdrop" BlurAmount="5"
+TintColor="#1A000000" TintSaturation="1.5"/>`. Context menus can be styled the
+same way with the `SystemBackdrop` property of `MenuFlyoutPresenter`, for
+example: `SystemBackdrop:=<WindhawkBlur BackgroundSource="ScreenBackdrop"
+BlurAmount="5" TintColor="#1A000000"/>`.
+
+These values are only for the new search experience. In the Start menu and the
+previous search experience, use the default `BackgroundSource`.
 
 ### Search WebView styles
 
@@ -12910,6 +12919,17 @@ struct IContentExternalBackdropLink : ::IInspectable {
 // clang-format off
 // XamlBlurBrush.h
 
+// What a `WindhawkBlur` blurs.
+enum class XamlBlurBackgroundSource
+{
+    // What the app drew behind the element.
+    Backdrop,
+    // What's behind the window, which the system blurs.
+    HostBackdrop,
+    // What's on screen behind the element, unblurred.
+    ScreenBackdrop,
+};
+
 // Keys of the theme resources that `WindhawkBlur` properties are set to, empty
 // for a property without one.
 struct XamlBlurThemeResourceKeys
@@ -12944,7 +12964,7 @@ class XamlBlurBrush : public WinUI::Media::template XamlCompositionBrushBaseT<Xa
 
 public:
     XamlBlurBrush(UIElement element,
-                  bool hostBackdrop,
+                  XamlBlurBackgroundSource backgroundSource,
                   float blurAmount,
                   winrt::Windows::UI::Color tint,
                   std::optional<uint8_t> tintOpacity,
@@ -12983,12 +13003,13 @@ private:
     Comp::CompositionBrush CreateBrush(typename Comp::Compositor const& compositor);
     template <typename Comp>
     Comp::CompositionBrush CreateEffectBrush(typename Comp::Compositor const& compositor);
-    bool ConnectHostBackdrop();
-    void UpdateHostBackdropBounds();
-    void DisconnectHostBackdrop();
+    bool ConnectBackdropLink();
+    void UpdateBackdropLinkBounds();
+    void DisconnectBackdropLink();
 
-    // A host backdrop drawn by the system compositor, used for WinUI 3.
-    struct HostBackdropLink
+    // A host or screen backdrop drawn by the system compositor, used for
+    // WinUI 3.
+    struct BackdropLink
     {
         winrt::Windows::Foundation::IInspectable link{nullptr};
         Composition::Visual placementVisual{nullptr};
@@ -13000,8 +13021,8 @@ private:
 
     Composition::Compositor m_compositor;
     winrt::weak_ref<FrameworkElement> m_weakElement;
-    HostBackdropLink m_hostBackdropLink;
-    bool m_hostBackdrop;
+    BackdropLink m_backdropLink;
+    XamlBlurBackgroundSource m_backgroundSource;
     float m_blurAmount;
     winrt::Windows::UI::Color m_tint;
     std::optional<uint8_t> m_tintOpacity;
@@ -13040,7 +13061,7 @@ private:
 // XamlBlurBrush.cpp
 template <typename WinUI>
 XamlBlurBrush<WinUI>::XamlBlurBrush(UIElement element,
-                             bool hostBackdrop,
+                             XamlBlurBackgroundSource backgroundSource,
                              float blurAmount,
                              winrt::Windows::UI::Color tint,
                              std::optional<uint8_t> tintOpacity,
@@ -13055,7 +13076,7 @@ XamlBlurBrush<WinUI>::XamlBlurBrush(UIElement element,
     m_compositor(Hosting::ElementCompositionPreview::GetElementVisual(
                      typename Controls::Canvas())
                      .Compositor()),
-    m_hostBackdrop(hostBackdrop),
+    m_backgroundSource(backgroundSource),
     m_blurAmount(blurAmount),
     m_tint(tint),
     m_tintOpacity(tintOpacity),
@@ -13353,12 +13374,13 @@ void XamlBlurBrush<WinUI>::OnConnected()
     {
         RefreshThemeResourceValues();
 
-        // WinUI 3's compositor can't sample what's behind the window, so the
-        // blur is drawn by the system compositor in the element's visual tree,
-        // and this brush is transparent.
+        // WinUI 3's compositor can only sample what the app drew, so a host or
+        // screen backdrop is drawn by the system compositor in the element's
+        // visual tree, and this brush is transparent.
         if constexpr (std::is_same_v<WinUI, WinUI3>)
         {
-            if (m_hostBackdrop && ConnectHostBackdrop())
+            if (m_backgroundSource != XamlBlurBackgroundSource::Backdrop &&
+                ConnectBackdropLink())
             {
                 this->CompositionBrush(
                     m_compositor.CreateColorBrush(winrt::Windows::UI::Color{}));
@@ -13392,8 +13414,10 @@ auto XamlBlurBrush<WinUI>::CreateEffectBrush(typename Comp::Compositor const& co
     {
         // The host backdrop is what's behind the window, which only the system
         // compositor can sample.
-        backdropBrush = m_hostBackdrop ? compositor.CreateHostBackdropBrush()
-                                       : compositor.CreateBackdropBrush();
+        backdropBrush =
+            m_backgroundSource == XamlBlurBackgroundSource::HostBackdrop
+                ? compositor.CreateHostBackdropBrush()
+                : compositor.CreateBackdropBrush();
     }
     else
     {
@@ -13525,7 +13549,7 @@ auto XamlBlurBrush<WinUI>::CreateEffectBrush(typename Comp::Compositor const& co
 }
 
 template <typename WinUI>
-bool XamlBlurBrush<WinUI>::ConnectHostBackdrop()
+bool XamlBlurBrush<WinUI>::ConnectBackdropLink()
 {
     auto element = m_weakElement.get();
     if (!element)
@@ -13535,18 +13559,18 @@ bool XamlBlurBrush<WinUI>::ConnectHostBackdrop()
 
     if (Hosting::ElementCompositionPreview::GetElementChildVisual(element))
     {
-        Wh_Log(L"Can't use the host backdrop: The element has a child visual");
+        Wh_Log(L"Can't use the backdrop link: The element has a child visual");
         return false;
     }
 
     // The system compositor requires a system dispatcher queue.
     if (!winrt::Windows::System::DispatcherQueue::GetForCurrentThread())
     {
-        Wh_Log(L"Can't use the host backdrop: No system dispatcher queue");
+        Wh_Log(L"Can't use the backdrop link: No system dispatcher queue");
         return false;
     }
 
-    auto& backdrop = m_hostBackdropLink;
+    auto& backdrop = m_backdropLink;
 
     try
     {
@@ -13590,7 +13614,7 @@ bool XamlBlurBrush<WinUI>::ConnectHostBackdrop()
             backdrop.cornerRadiusProperty = Controls::Control::CornerRadiusProperty();
         }
 
-        UpdateHostBackdropBounds();
+        UpdateBackdropLinkBounds();
 
         auto weakThis = this->get_weak();
         backdrop.sizeChangedToken = element.SizeChanged(
@@ -13598,7 +13622,7 @@ bool XamlBlurBrush<WinUI>::ConnectHostBackdrop()
             {
                 if (auto self = weakThis.get())
                 {
-                    self->UpdateHostBackdropBounds();
+                    self->UpdateBackdropLinkBounds();
                 }
             });
         if (backdrop.cornerRadiusProperty)
@@ -13610,7 +13634,7 @@ bool XamlBlurBrush<WinUI>::ConnectHostBackdrop()
                     {
                         if (auto self = weakThis.get())
                         {
-                            self->UpdateHostBackdropBounds();
+                            self->UpdateBackdropLinkBounds();
                         }
                     });
         }
@@ -13620,8 +13644,8 @@ bool XamlBlurBrush<WinUI>::ConnectHostBackdrop()
     }
     catch (winrt::hresult_error const& ex)
     {
-        Wh_Log(L"Can't use the host backdrop: Error %08X", ex.code());
-        DisconnectHostBackdrop();
+        Wh_Log(L"Can't use the backdrop link: Error %08X", ex.code());
+        DisconnectBackdropLink();
         return false;
     }
 
@@ -13629,10 +13653,10 @@ bool XamlBlurBrush<WinUI>::ConnectHostBackdrop()
 }
 
 template <typename WinUI>
-void XamlBlurBrush<WinUI>::UpdateHostBackdropBounds()
+void XamlBlurBrush<WinUI>::UpdateBackdropLinkBounds()
 {
     auto element = m_weakElement.get();
-    auto const& backdrop = m_hostBackdropLink;
+    auto const& backdrop = m_backdropLink;
     if (!element || !backdrop.placementVisual)
     {
         return;
@@ -13661,9 +13685,9 @@ void XamlBlurBrush<WinUI>::UpdateHostBackdropBounds()
 }
 
 template <typename WinUI>
-void XamlBlurBrush<WinUI>::DisconnectHostBackdrop()
+void XamlBlurBrush<WinUI>::DisconnectBackdropLink()
 {
-    auto& backdrop = m_hostBackdropLink;
+    auto& backdrop = m_backdropLink;
     if (!backdrop.link)
     {
         return;
@@ -13710,7 +13734,7 @@ void XamlBlurBrush<WinUI>::DisconnectHostBackdrop()
 template <typename WinUI>
 void XamlBlurBrush<WinUI>::OnDisconnected()
 {
-    DisconnectHostBackdrop();
+    DisconnectBackdropLink();
 
     if (const auto brush = this->CompositionBrush())
     {
@@ -13838,7 +13862,7 @@ void XamlBlurBrush<WinUI>::RefreshBrush()
 {
     if (const auto brush = this->CompositionBrush())
     {
-        DisconnectHostBackdrop();
+        DisconnectBackdropLink();
         brush.Close();
         this->CompositionBrush(nullptr);
         OnConnected();
@@ -14031,7 +14055,7 @@ struct Styler {
     };
 
     struct XamlBlurBrushParams {
-        bool hostBackdrop;
+        XamlBlurBackgroundSource backgroundSource;
         float blurAmount;
         winrt::Windows::UI::Color tint;
         std::optional<uint8_t> tintOpacity;
@@ -15095,8 +15119,9 @@ struct Styler {
 
     // `WindhawkBlur` set as a SystemBackdrop. Its brush is drawn by the system
     // compositor under the content of the window or popup, with what's behind
-    // the window. In a popup with its own window, such as a context menu, the
-    // blur brush has nothing behind it to sample, and with a host backdrop,
+    // the window, or with a screen backdrop, with what's on screen behind it.
+    // In a popup with its own window, such as a context menu, the blur brush
+    // has nothing behind it to sample, and with a host or screen backdrop,
     // it's drawn over the element's content. Noise doesn't apply to it. Only
     // WinUI 3 has system backdrops.
     class XamlBlurBackdrop
@@ -15106,11 +15131,20 @@ struct Styler {
         XamlBlurBackdrop(FrameworkElement element,
                          const XamlBlurBrushParams& params)
             : m_brush(winrt::make_self<XamlBlurBrush>(
-                  element, /*hostBackdrop=*/true, params.blurAmount,
-                  params.tint, params.tintOpacity,
-                  params.tintLuminosityOpacity, params.tintSaturation,
-                  params.noiseOpacity, params.noiseDensity,
-                  params.fallbackColor, params.themeResourceKeys)) {
+                  element,
+                  params.backgroundSource ==
+                          XamlBlurBackgroundSource::ScreenBackdrop
+                      ? XamlBlurBackgroundSource::ScreenBackdrop
+                      : XamlBlurBackgroundSource::HostBackdrop,
+                  params.blurAmount,
+                  params.tint,
+                  params.tintOpacity,
+                  params.tintLuminosityOpacity,
+                  params.tintSaturation,
+                  params.noiseOpacity,
+                  params.noiseDensity,
+                  params.fallbackColor,
+                  params.themeResourceKeys)) {
             if (params.noiseOpacity || params.noiseDensity ||
                 !params.themeResourceKeys.noiseOpacity.empty() ||
                 !params.themeResourceKeys.noiseDensity.empty()) {
@@ -16860,9 +16894,9 @@ struct Styler {
             } else if (auto uiElement =
                            elementDo.template try_as<UIElement>()) {
                 value = winrt::make<XamlBlurBrush>(
-                    uiElement, blurBrushParams->hostBackdrop,
-                    blurBrushParams->blurAmount,
-                    blurBrushParams->tint, blurBrushParams->tintOpacity,
+                    uiElement, blurBrushParams->backgroundSource,
+                    blurBrushParams->blurAmount, blurBrushParams->tint,
+                    blurBrushParams->tintOpacity,
                     blurBrushParams->tintLuminosityOpacity,
                     blurBrushParams->tintSaturation,
                     blurBrushParams->noiseOpacity,
@@ -17337,7 +17371,7 @@ struct Styler {
         float noiseOpacity = std::numeric_limits<float>::quiet_NaN();
         float noiseDensity = std::numeric_limits<float>::quiet_NaN();
         float blurAmount = 0;
-        bool hostBackdrop = false;
+        auto backgroundSource = XamlBlurBackgroundSource::Backdrop;
 
         constexpr auto kThemeResourceStart = L"=\"{ThemeResource"sv;
         constexpr auto kThemeResourceEnd = L"}\""sv;
@@ -17516,9 +17550,11 @@ struct Styler {
                     std::size(kBackgroundSourcePrefix),
                     propSubstr.size() - std::size(kBackgroundSourcePrefix) - 1);
                 if (valStr == L"Backdrop") {
-                    hostBackdrop = false;
+                    backgroundSource = XamlBlurBackgroundSource::Backdrop;
                 } else if (valStr == L"HostBackdrop") {
-                    hostBackdrop = true;
+                    backgroundSource = XamlBlurBackgroundSource::HostBackdrop;
+                } else if (valStr == L"ScreenBackdrop") {
+                    backgroundSource = XamlBlurBackgroundSource::ScreenBackdrop;
                 } else {
                     throw std::runtime_error(
                         "WindhawkBlur: Unsupported BackgroundSource value");
@@ -17545,7 +17581,7 @@ struct Styler {
         }
 
         return XamlBlurBrushParams{
-            .hostBackdrop = hostBackdrop,
+            .backgroundSource = backgroundSource,
             .blurAmount = blurAmount,
             .tint = tint,
             .tintOpacity =
