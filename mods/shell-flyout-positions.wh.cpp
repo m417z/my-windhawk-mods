@@ -323,6 +323,27 @@ LONG g_searchMenuCustomY = LONG_MAX;
 HMONITOR g_searchMenuMonitor;
 bool g_searchMenuFromStartMenu;
 
+// Defines data shared by all instances of the library, even across processes
+// and sessions.
+#define SHARED_SECTION __attribute__((section(".shared")))
+asm(".section .shared,\"dws\"\n");
+
+enum class NotificationCenterAnimation : char {
+    unknown,  // Not set by explorer.exe yet.
+    windowsDefault,
+    fromRight,
+    fromLeft,
+};
+
+// Set in explorer.exe, which applies settings changes right away, and read in
+// ShellExperienceHost.exe, which is suspended while the Notification Center is
+// hidden. Indexed by session id.
+volatile NotificationCenterAnimation
+    g_notificationCenterAnimation[1024] SHARED_SECTION = {};
+
+// Null if the session id is out of range.
+volatile NotificationCenterAnimation* g_sessionNotificationCenterAnimation;
+
 bool IsHorizontalDefault(const StartMenuSettings& settings) {
     return settings.horizontalAlignment ==
                StartMenuHorizontalAlignment::windowsDefault &&
@@ -349,6 +370,33 @@ std::optional<bool> ShouldNotificationCenterAnimateFromLeft() {
         default:
             return std::nullopt;
     }
+}
+
+void PublishNotificationCenterAnimation() {
+    if (!g_sessionNotificationCenterAnimation) {
+        return;
+    }
+
+    std::optional<bool> fromLeft;
+    if (g_unloading) {
+        // Only the taskbar's process restores the default, since other
+        // explorer.exe processes, such as for folder windows, exit on their
+        // own.
+        HWND hTaskbarWnd = FindWindow(L"Shell_TrayWnd", nullptr);
+        DWORD processId = 0;
+        if (!hTaskbarWnd ||
+            !GetWindowThreadProcessId(hTaskbarWnd, &processId) ||
+            processId != GetCurrentProcessId()) {
+            return;
+        }
+    } else {
+        fromLeft = ShouldNotificationCenterAnimateFromLeft();
+    }
+
+    *g_sessionNotificationCenterAnimation =
+        !fromLeft   ? NotificationCenterAnimation::windowsDefault
+        : *fromLeft ? NotificationCenterAnimation::fromLeft
+                    : NotificationCenterAnimation::fromRight;
 }
 
 FrameworkElement EnumChildElements(
@@ -2217,8 +2265,29 @@ BOOL WINAPI SetWindowPos_Hook(HWND hWnd,
 // of the native taskbar, which can be on the left.
 namespace NotificationCenterUI {
 
-bool g_animationHookRequested;
 std::atomic<bool> g_actionCenterDllHooked;
+
+// The direction set by explorer.exe applies even if the settings changed while
+// this process was suspended, and didn't reach it yet.
+std::optional<bool> ShouldAnimateFromLeft() {
+    if (g_sessionNotificationCenterAnimation) {
+        switch (*g_sessionNotificationCenterAnimation) {
+            case NotificationCenterAnimation::unknown:
+                break;
+
+            case NotificationCenterAnimation::windowsDefault:
+                return std::nullopt;
+
+            case NotificationCenterAnimation::fromRight:
+                return false;
+
+            case NotificationCenterAnimation::fromLeft:
+                return true;
+        }
+    }
+
+    return ShouldNotificationCenterAnimateFromLeft();
+}
 
 using NotificationCenterPage_ShouldAnimateFromLeft_t =
     bool(WINAPI*)(void* pThis, bool inputDriven);
@@ -2233,8 +2302,7 @@ NotificationCenterPage_ShouldAnimateFromLeft_Hook(void* pThis,
     // An input-driven animation follows a swipe from the edge of the screen.
     bool newFromLeft = fromLeft;
     if (!inputDriven) {
-        newFromLeft =
-            ShouldNotificationCenterAnimateFromLeft().value_or(fromLeft);
+        newFromLeft = ShouldAnimateFromLeft().value_or(fromLeft);
     }
 
     Wh_Log(L"> inputDriven=%d, fromLeft=%d->%d", inputDriven, fromLeft,
@@ -2291,7 +2359,7 @@ HMODULE WINAPI LoadLibraryExW_Hook(LPCWSTR lpLibFileName,
 
 // Handles the module being loaded before the LoadLibraryExW hook was applied.
 void HookIfActionCenterDllLoaded() {
-    if (!g_animationHookRequested || g_actionCenterDllHooked) {
+    if (g_actionCenterDllHooked) {
         return;
     }
 
@@ -2301,19 +2369,10 @@ void HookIfActionCenterDllLoaded() {
     }
 }
 
-// The hook is set only once needed, since it requires the module's symbols.
-void HookAnimation(bool applyHookOperations) {
-    if (g_animationHookRequested) {
-        return;
-    }
-
-    g_animationHookRequested = true;
-
+void HookAnimation() {
     if (HMODULE module = GetActionCenterModuleHandle()) {
         g_actionCenterDllHooked = true;
-        if (HookActionCenterDllSymbols(module) && applyHookOperations) {
-            Wh_ApplyHookOperations();
-        }
+        HookActionCenterDllSymbols(module);
         return;
     }
 
@@ -2323,11 +2382,6 @@ void HookAnimation(bool applyHookOperations) {
     WindhawkUtils::SetFunctionHook(pKernelBaseLoadLibraryExW,
                                    LoadLibraryExW_Hook,
                                    &LoadLibraryExW_Original);
-
-    if (applyHookOperations) {
-        Wh_ApplyHookOperations();
-        HookIfActionCenterDllLoaded();
-    }
 }
 
 }  // namespace NotificationCenterUI
@@ -3122,6 +3176,19 @@ BOOL Wh_ModInit() {
             break;
     }
 
+    DWORD sessionId;
+    if (ProcessIdToSessionId(GetCurrentProcessId(), &sessionId) &&
+        sessionId < ARRAYSIZE(g_notificationCenterAnimation)) {
+        g_sessionNotificationCenterAnimation =
+            &g_notificationCenterAnimation[sessionId];
+    } else {
+        Wh_Log(L"No shared Notification Center state for this session");
+    }
+
+    if (g_target == Target::Explorer) {
+        PublishNotificationCenterAnimation();
+    }
+
     if (!NeedsToBeLoaded()) {
         Wh_Log(L"No need to be loaded due to settings");
         return FALSE;
@@ -3146,10 +3213,10 @@ BOOL Wh_ModInit() {
                                        CoreWindowUI::SetWindowPos_Hook,
                                        &CoreWindowUI::SetWindowPos_Original);
 
-        if (g_target == Target::ShellExperienceHost &&
-            ShouldNotificationCenterAnimateFromLeft().has_value()) {
-            NotificationCenterUI::HookAnimation(
-                /*applyHookOperations=*/false);
+        // Set even if not needed with the current settings, since a settings
+        // change only reaches this process when the flyout is shown.
+        if (g_target == Target::ShellExperienceHost) {
+            NotificationCenterUI::HookAnimation();
         }
 
         if (g_target == Target::ShellHost) {
@@ -3196,7 +3263,10 @@ void Wh_ModAfterInit() {
     } else if (g_target == Target::ShellExperienceHost ||
                g_target == Target::ShellHost) {
         CoreWindowUI::ApplySettings();
-        NotificationCenterUI::HookIfActionCenterDllLoaded();
+
+        if (g_target == Target::ShellExperienceHost) {
+            NotificationCenterUI::HookIfActionCenterDllLoaded();
+        }
 
         if (g_target == Target::ShellHost) {
             // If ShellHost is already running, the search window exists and
@@ -3226,6 +3296,7 @@ void Wh_ModBeforeUninit() {
     g_unloading = true;
 
     if (g_target == Target::Explorer) {
+        PublishNotificationCenterAnimation();
         RestoreNotificationCenterToDefault();
         RestoreSearchMenuToDefault();
     } else if (g_target == Target::StartMenuExperienceHost) {
@@ -3256,6 +3327,10 @@ BOOL Wh_ModSettingsChanged(BOOL* bReload) {
 
     LoadSettings();
 
+    if (g_target == Target::Explorer) {
+        PublishNotificationCenterAnimation();
+    }
+
     if (!NeedsToBeLoaded()) {
         Wh_Log(L"No need to be loaded due to settings");
         return FALSE;
@@ -3277,11 +3352,6 @@ BOOL Wh_ModSettingsChanged(BOOL* bReload) {
     } else if (g_target == Target::ShellExperienceHost ||
                g_target == Target::ShellHost) {
         CoreWindowUI::ApplySettings();
-
-        if (g_target == Target::ShellExperienceHost &&
-            ShouldNotificationCenterAnimateFromLeft().has_value()) {
-            NotificationCenterUI::HookAnimation(/*applyHookOperations=*/true);
-        }
 
         HWND hSearchWnd = NewSearchUI::g_searchWnd;
         if (g_target == Target::ShellHost && hSearchWnd) {
