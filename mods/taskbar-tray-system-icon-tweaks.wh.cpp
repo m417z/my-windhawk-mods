@@ -147,6 +147,9 @@ std::vector<BellIconState> g_bellIconStates;
 winrt::weak_ref<FrameworkElement> g_controlCenterPanel;
 winrt::event_token g_controlCenterPanelSizeChangedToken;
 
+// Control center buttons collapsed because all of their icons are hidden.
+std::vector<winrt::weak_ref<FrameworkElement>> g_collapsedControlCenterButtons;
+
 struct BatteryTextBlockState {
     winrt::weak_ref<Controls::TextBlock> textBlock;
     Media::Brush savedForeground{nullptr};
@@ -1025,6 +1028,29 @@ bool UpdateControlCenterButtonStackPanel(FrameworkElement stackPanel) {
     return !!pendingContainer;
 }
 
+bool IsControlCenterButtonCollapsedByMod(FrameworkElement controlCenterButton) {
+    return std::any_of(g_collapsedControlCenterButtons.begin(),
+                       g_collapsedControlCenterButtons.end(),
+                       [&controlCenterButton](const auto& ref) {
+                           return ref.get() == controlCenterButton;
+                       });
+}
+
+void SetControlCenterButtonCollapsed(FrameworkElement controlCenterButton,
+                                     bool collapsed) {
+    controlCenterButton.Visibility(collapsed ? Visibility::Collapsed
+                                             : Visibility::Visible);
+
+    std::erase_if(g_collapsedControlCenterButtons,
+                  [&controlCenterButton](const auto& ref) {
+                      auto element = ref.get();
+                      return !element || element == controlCenterButton;
+                  });
+    if (collapsed) {
+        g_collapsedControlCenterButtons.push_back(controlCenterButton);
+    }
+}
+
 // Hides the button if all icons are hidden.
 void UpdateControlCenterButtonPanel(FrameworkElement panel) {
     bool anyVisible;
@@ -1055,8 +1081,7 @@ void UpdateControlCenterButtonPanel(FrameworkElement panel) {
         return;
     }
 
-    controlCenterButton.Visibility(anyVisible ? Visibility::Visible
-                                              : Visibility::Collapsed);
+    SetControlCenterButtonCollapsed(controlCenterButton, !anyVisible);
 }
 
 void ApplyControlCenterButtonIconStyle(FrameworkElement systemTrayIconElement) {
@@ -1577,9 +1602,8 @@ bool ApplyNonActivatableStackStyle(FrameworkElement container) {
     return true;
 }
 
-bool ApplyControlCenterButtonStyle(FrameworkElement controlCenterButton) {
-    FrameworkElement panel = nullptr;
-
+FrameworkElement FindControlCenterButtonPanel(
+    FrameworkElement controlCenterButton) {
     FrameworkElement child = controlCenterButton;
     if ((child =
              FindChildByClassName(child, L"Windows.UI.Xaml.Controls.Grid")) &&
@@ -1587,7 +1611,24 @@ bool ApplyControlCenterButtonStyle(FrameworkElement controlCenterButton) {
         (child = FindChildByClassName(
              child, L"Windows.UI.Xaml.Controls.ItemsPresenter")) &&
         (child = FindChildPanel(child))) {
-        panel = child;
+        return child;
+    }
+
+    return nullptr;
+}
+
+bool ApplyControlCenterButtonStyle(FrameworkElement controlCenterButton) {
+    FrameworkElement panel = FindControlCenterButtonPanel(controlCenterButton);
+
+    // A collapsed button isn't measured, so it has no items panel after the
+    // panel is replaced, e.g. when the taskbar layout changes. Show it and
+    // update the layout to have the panel created. The icons in it may be the
+    // previous ones, so they're handled below rather than when they load.
+    if (!panel && IsControlCenterButtonCollapsedByMod(controlCenterButton)) {
+        Wh_Log(L"Showing a collapsed ControlCenterButton without a panel");
+        SetControlCenterButtonCollapsed(controlCenterButton, false);
+        controlCenterButton.UpdateLayout();
+        panel = FindControlCenterButtonPanel(controlCenterButton);
     }
 
     if (!panel) {
@@ -2186,6 +2227,7 @@ void ApplySettings() {
             if (g_unloading) {
                 g_autoRevokerList.reset();
                 g_batteryTextBlockStates.reset();
+                g_collapsedControlCenterButtons.clear();
             }
         },
         nullptr);
