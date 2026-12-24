@@ -787,6 +787,15 @@ struct FormattedStrings {
     std::vector<std::wstring> strings;
 };
 
+struct LunarFormattedStrings {
+    DWORD formatIndex;
+    WCHAR date[FORMATTED_BUFFER_SIZE];
+    WCHAR day[FORMATTED_BUFFER_SIZE];
+    WCHAR month[FORMATTED_BUFFER_SIZE];
+    WCHAR year[FORMATTED_BUFFER_SIZE];
+    WCHAR full[FORMATTED_BUFFER_SIZE];
+};
+
 FormattedString<FORMATTED_BUFFER_SIZE> g_timeFormatted;
 std::vector<std::wstring> g_timeFormattedExtra;
 std::vector<FormattedStrings> g_timeFormattedTz;
@@ -794,11 +803,7 @@ FormattedString<FORMATTED_BUFFER_SIZE> g_unixTimeFormatted;
 FormattedString<FORMATTED_BUFFER_SIZE> g_dateFormatted;
 std::vector<std::wstring> g_dateFormattedExtra;
 std::vector<FormattedStrings> g_dateFormattedTz;
-FormattedString<FORMATTED_BUFFER_SIZE> g_lunarFormatted;
-FormattedString<FORMATTED_BUFFER_SIZE> g_lunarDayFormatted;
-FormattedString<FORMATTED_BUFFER_SIZE> g_lunarMonthFormatted;
-FormattedString<FORMATTED_BUFFER_SIZE> g_lunarYearFormatted;
-FormattedString<FORMATTED_BUFFER_SIZE> g_lunarFullFormatted;
+LunarFormattedStrings g_lunarFormatted;
 FormattedString<FORMATTED_BUFFER_SIZE> g_weekdayFormatted;
 std::vector<FormattedString<FORMATTED_BUFFER_SIZE>> g_weekdayFormattedTz;
 FormattedString<INTEGER_BUFFER_SIZE> g_weekdayNumFormatted;
@@ -2420,6 +2425,13 @@ struct Lunation {
     int day = 0;
 };
 
+struct LunarDate {
+    int day;
+    int month;
+    int year;
+    bool isLeapMonth;
+};
+
 // Finds the lunation on or immediately preceding local Julian day jd.
 inline Lunation FindNewMoonBefore(int jd, double timeZone) {
     int k = static_cast<int>(std::floor(
@@ -2484,17 +2496,12 @@ inline int FindLeapMonthOffset(int k11, double timeZone) {
 //   the first month without a Major Solar Term (Trung khí / 中气) is a leap
 //   month.
 // - Civil lunar years (Năm / 年) begin at Month 1 (Tết / Lunar New Year).
-inline void ConvertSolarToLunar(int day,
-                                int month,
-                                int year,
-                                int& lunarDay,
-                                int& lunarMonth,
-                                int& lunarYear,
-                                int& lunarLeap,
-                                double timeZone) {
+inline LunarDate ConvertSolarToLunar(int day,
+                                     int month,
+                                     int year,
+                                     double timeZone) {
     int jd = JulianDayFromGregorian(day, month, year);
     Lunation curLun = FindNewMoonBefore(jd, timeZone);
-    lunarDay = jd - curLun.day + 1;
 
     // Anchor at Month 11 (the month containing the Winter Solstice) for the
     // current Gregorian year.
@@ -2523,27 +2530,29 @@ inline void ConvertSolarToLunar(int day,
                          ? FindLeapMonthOffset(lun11Prev.index, timeZone)
                          : 0;
 
-    lunarLeap = 0;
-    int m = monthOffset + 11;
+    bool isLeapMonth = false;
+    int lunarMonth = monthOffset + 11;
     if (leapOffset > 0 && monthOffset >= leapOffset) {
         if (monthOffset == leapOffset) {
-            lunarLeap = 1;
+            isLeapMonth = true;
         }
-        m = monthOffset + 10;
+        lunarMonth = monthOffset + 10;
     }
-    if (m > 12) {
-        m -= 12;
+    if (lunarMonth > 12) {
+        lunarMonth -= 12;
     }
-    lunarMonth = m;
 
     // In a Sui from Month 11 to next Month 11:
     // Month 11 and 12 precede Lunar New Year (Tết) and belong to civil year
     // (suiYear - 1). Months 1 through 10 belong to civil year (suiYear).
-    if (lunarMonth >= 11) {
-        lunarYear = suiYear - 1;
-    } else {
-        lunarYear = suiYear;
-    }
+    int lunarYear = lunarMonth >= 11 ? suiYear - 1 : suiYear;
+
+    return {
+        .day = jd - curLun.day + 1,
+        .month = lunarMonth,
+        .year = lunarYear,
+        .isLeapMonth = isLeapMonth,
+    };
 }
 
 }  // namespace EastAsianLunar
@@ -2613,31 +2622,19 @@ bool IsTraditionalChineseUILanguage() {
     }
 }
 
-inline void FormatLunarStrings(LunarCalendarType type,
-                               LunarFormat format,
-                               int lunarDay,
-                               int lunarMonth,
-                               int lunarYear,
-                               int lunarLeap,
-                               wchar_t* outShort,
-                               size_t shortSize,
-                               wchar_t* outDay,
-                               size_t daySize,
-                               wchar_t* outMonth,
-                               size_t monthSize,
-                               wchar_t* outYear,
-                               size_t yearSize,
-                               wchar_t* outFull,
-                               size_t fullSize) {
+void FormatLunarStrings(LunarCalendarType type,
+                        LunarFormat format,
+                        const EastAsianLunar::LunarDate& lunarDate,
+                        LunarFormattedStrings* out) {
     if (format == LunarFormat::numeric) {
-        PCWSTR leapSuffix = lunarLeap ? L"+" : L"";
-        swprintf_s(outYear, yearSize, L"%d", lunarYear);
-        swprintf_s(outMonth, monthSize, L"%d%s", lunarMonth, leapSuffix);
-        swprintf_s(outDay, daySize, L"%d", lunarDay);
-        swprintf_s(outShort, shortSize, L"%02d/%02d%s", lunarDay, lunarMonth,
+        PCWSTR leapSuffix = lunarDate.isLeapMonth ? L"+" : L"";
+        swprintf_s(out->year, L"%d", lunarDate.year);
+        swprintf_s(out->month, L"%d%s", lunarDate.month, leapSuffix);
+        swprintf_s(out->day, L"%d", lunarDate.day);
+        swprintf_s(out->date, L"%02d/%02d%s", lunarDate.day, lunarDate.month,
                    leapSuffix);
-        swprintf_s(outFull, fullSize, L"%02d/%02d%s/%d", lunarDay, lunarMonth,
-                   leapSuffix, lunarYear);
+        swprintf_s(out->full, L"%02d/%02d%s/%d", lunarDate.day, lunarDate.month,
+                   leapSuffix, lunarDate.year);
         return;
     }
 
@@ -2707,142 +2704,106 @@ inline void FormatLunarStrings(LunarCalendarType type,
         L"\uC790", L"\uCD95", L"\uC778", L"\uBB18", L"\uC9C4", L"\uC0AC",
         L"\uC624", L"\uBBF8", L"\uC2E0", L"\uC720", L"\uC220", L"\uD574"};
 
-    int canIdx = (lunarYear + 6) % 10;
+    int canIdx = (lunarDate.year + 6) % 10;
     if (canIdx < 0) {
         canIdx += 10;
     }
-    int chiIdx = (lunarYear + 8) % 12;
+    int chiIdx = (lunarDate.year + 8) % 12;
     if (chiIdx < 0) {
         chiIdx += 12;
     }
 
     switch (type) {
         case LunarCalendarType::chinese: {
-            swprintf_s(outYear, yearSize, L"%s%s", kCanZh[canIdx],
-                       kChiZh[chiIdx]);
-            if (lunarMonth >= 1 && lunarMonth <= 12) {
-                if (lunarLeap) {
-                    swprintf_s(outMonth, monthSize, L"%s%s",
+            swprintf_s(out->year, L"%s%s", kCanZh[canIdx], kChiZh[chiIdx]);
+            if (lunarDate.month >= 1 && lunarDate.month <= 12) {
+                if (lunarDate.isLeapMonth) {
+                    swprintf_s(out->month, L"%s%s",
                                IsTraditionalChineseUILanguage() ? L"\u958F"
                                                                 : L"\u95F0",
-                               kMonthZh[lunarMonth]);
+                               kMonthZh[lunarDate.month]);
                 } else {
-                    swprintf_s(outMonth, monthSize, L"%s",
-                               kMonthZh[lunarMonth]);
+                    swprintf_s(out->month, L"%s", kMonthZh[lunarDate.month]);
                 }
             } else {
-                swprintf_s(outMonth, monthSize, L"%d\u6708", lunarMonth);
+                swprintf_s(out->month, L"%d\u6708", lunarDate.month);
             }
-            if (lunarDay >= 1 && lunarDay <= 30) {
-                swprintf_s(outDay, daySize, L"%s", kDayZh[lunarDay]);
+            if (lunarDate.day >= 1 && lunarDate.day <= 30) {
+                swprintf_s(out->day, L"%s", kDayZh[lunarDate.day]);
             } else {
-                swprintf_s(outDay, daySize, L"%d", lunarDay);
+                swprintf_s(out->day, L"%d", lunarDate.day);
             }
-            swprintf_s(outShort, shortSize, L"%s%s", outMonth, outDay);
-            swprintf_s(outFull, fullSize, L"%s\u5E74 %s%s", outYear, outMonth,
-                       outDay);
+            swprintf_s(out->date, L"%s%s", out->month, out->day);
+            swprintf_s(out->full, L"%s\u5E74 %s%s", out->year, out->month,
+                       out->day);
             break;
         }
         case LunarCalendarType::korean: {
-            swprintf_s(outYear, yearSize, L"%s%s", kCanKo[canIdx],
-                       kChiKo[chiIdx]);
-            if (lunarLeap) {
-                swprintf_s(outMonth, monthSize, L"\uC724%d\uC6D4", lunarMonth);
+            swprintf_s(out->year, L"%s%s", kCanKo[canIdx], kChiKo[chiIdx]);
+            if (lunarDate.isLeapMonth) {
+                swprintf_s(out->month, L"\uC724%d\uC6D4", lunarDate.month);
             } else {
-                swprintf_s(outMonth, monthSize, L"%d\uC6D4", lunarMonth);
+                swprintf_s(out->month, L"%d\uC6D4", lunarDate.month);
             }
-            swprintf_s(outDay, daySize, L"%d\uC77C", lunarDay);
-            swprintf_s(outShort, shortSize, L"%s %s", outMonth, outDay);
-            swprintf_s(outFull, fullSize, L"%s\uB144 %s %s", outYear, outMonth,
-                       outDay);
+            swprintf_s(out->day, L"%d\uC77C", lunarDate.day);
+            swprintf_s(out->date, L"%s %s", out->month, out->day);
+            swprintf_s(out->full, L"%s\uB144 %s %s", out->year, out->month,
+                       out->day);
             break;
         }
         case LunarCalendarType::vietnamese:
         default: {
-            swprintf_s(outYear, yearSize, L"%s %s", kCanVn[canIdx],
-                       kChiVn[chiIdx]);
-            if (lunarLeap) {
-                swprintf_s(outMonth, monthSize, L"%d (Nhu\u1EADn)", lunarMonth);
+            swprintf_s(out->year, L"%s %s", kCanVn[canIdx], kChiVn[chiIdx]);
+            if (lunarDate.isLeapMonth) {
+                swprintf_s(out->month, L"%d (Nhu\u1EADn)", lunarDate.month);
             } else {
-                swprintf_s(outMonth, monthSize, L"%d", lunarMonth);
+                swprintf_s(out->month, L"%d", lunarDate.month);
             }
-            swprintf_s(outDay, daySize, L"%d", lunarDay);
-            swprintf_s(outShort, shortSize, L"%02d/%02d%s", lunarDay,
-                       lunarMonth, lunarLeap ? L"N" : L"");
-            swprintf_s(outFull, fullSize, L"%02d/%02d%s %s", lunarDay,
-                       lunarMonth, lunarLeap ? L"N" : L"", outYear);
+            swprintf_s(out->day, L"%d", lunarDate.day);
+            swprintf_s(out->date, L"%02d/%02d%s", lunarDate.day,
+                       lunarDate.month, lunarDate.isLeapMonth ? L"N" : L"");
+            swprintf_s(out->full, L"%02d/%02d%s %s", lunarDate.day,
+                       lunarDate.month, lunarDate.isLeapMonth ? L"N" : L"",
+                       out->year);
             break;
         }
     }
 }
 
-void UpdateLunarFormatted() {
-    if (g_lunarFormatted.formatIndex == g_formatIndex) {
-        return;
+const LunarFormattedStrings& GetLunarFormattedStrings() {
+    if (g_lunarFormatted.formatIndex != g_formatIndex) {
+        const SYSTEMTIME* time = &g_formatTime;
+
+        auto [type, format] = ResolveLunarCalendar();
+        auto lunarDate = EastAsianLunar::ConvertSolarToLunar(
+            time->wDay, time->wMonth, time->wYear,
+            GetLunarCalendarTimeZone(type));
+        FormatLunarStrings(type, format, lunarDate, &g_lunarFormatted);
+
+        g_lunarFormatted.formatIndex = g_formatIndex;
     }
 
-    g_lunarFormatted.formatIndex = g_formatIndex;
-    g_lunarDayFormatted.formatIndex = g_formatIndex;
-    g_lunarMonthFormatted.formatIndex = g_formatIndex;
-    g_lunarYearFormatted.formatIndex = g_formatIndex;
-    g_lunarFullFormatted.formatIndex = g_formatIndex;
-
-    auto [type, format] = ResolveLunarCalendar();
-
-    const SYSTEMTIME* time = &g_formatTime;
-
-    static int s_cachedDay = 0;
-    static int s_cachedMonth = 0;
-    static int s_cachedYear = 0;
-    static LunarCalendarType s_cachedType = LunarCalendarType::autoDetect;
-    static int s_lunarDay = 0;
-    static int s_lunarMonth = 0;
-    static int s_lunarYear = 0;
-    static int s_lunarLeap = 0;
-
-    if (s_cachedDay != time->wDay || s_cachedMonth != time->wMonth ||
-        s_cachedYear != time->wYear || s_cachedType != type) {
-        EastAsianLunar::ConvertSolarToLunar(
-            time->wDay, time->wMonth, time->wYear, s_lunarDay, s_lunarMonth,
-            s_lunarYear, s_lunarLeap, GetLunarCalendarTimeZone(type));
-        s_cachedDay = time->wDay;
-        s_cachedMonth = time->wMonth;
-        s_cachedYear = time->wYear;
-        s_cachedType = type;
-    }
-
-    FormatLunarStrings(
-        type, format, s_lunarDay, s_lunarMonth, s_lunarYear, s_lunarLeap,
-        g_lunarFormatted.buffer, ARRAYSIZE(g_lunarFormatted.buffer),
-        g_lunarDayFormatted.buffer, ARRAYSIZE(g_lunarDayFormatted.buffer),
-        g_lunarMonthFormatted.buffer, ARRAYSIZE(g_lunarMonthFormatted.buffer),
-        g_lunarYearFormatted.buffer, ARRAYSIZE(g_lunarYearFormatted.buffer),
-        g_lunarFullFormatted.buffer, ARRAYSIZE(g_lunarFullFormatted.buffer));
+    return g_lunarFormatted;
 }
 
 PCWSTR GetLunarFormatted() {
-    UpdateLunarFormatted();
-    return g_lunarFormatted.buffer;
+    return GetLunarFormattedStrings().date;
 }
 
 PCWSTR GetLunarDayFormatted() {
-    UpdateLunarFormatted();
-    return g_lunarDayFormatted.buffer;
+    return GetLunarFormattedStrings().day;
 }
 
 PCWSTR GetLunarMonthFormatted() {
-    UpdateLunarFormatted();
-    return g_lunarMonthFormatted.buffer;
+    return GetLunarFormattedStrings().month;
 }
 
 PCWSTR GetLunarYearFormatted() {
-    UpdateLunarFormatted();
-    return g_lunarYearFormatted.buffer;
+    return GetLunarFormattedStrings().year;
 }
 
 PCWSTR GetLunarFullFormatted() {
-    UpdateLunarFormatted();
-    return g_lunarFullFormatted.buffer;
+    return GetLunarFormattedStrings().full;
 }
 
 void FormatWeekday(const SYSTEMTIME* time, PWSTR buffer, size_t bufferSize) {
