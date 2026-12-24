@@ -186,25 +186,6 @@ styles, such as the font color and size.
     refer to the following page:
 
     https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-lcid/a9eac961-e77d-41a6-90a5-ce1a8b0cdb9c
-- LunarCalendar: auto
-  $name: Lunar calendar
-  $description: >-
-    The East Asian lunisolar calendar used for the %lunar%, %lunar_day%,
-    %lunar_month%, %lunar_year%, and %lunar_full% patterns. Auto-detect uses the
-    calendar that matches the Windows display language. For languages other than
-    Vietnamese, Chinese, and Korean, it uses the numeric format, with the
-    Vietnamese or Korean calendar if the Windows region is Vietnam or Korea, and
-    the Chinese calendar otherwise.
-  $options:
-  - auto: Auto-detect
-  - vietnamese: Vietnamese (UTC+7)
-  - chinese: Chinese (UTC+8)
-  - korean: Korean (UTC+9)
-- LunarFormat: native
-  $name: Lunar date format
-  $options:
-  - native: Native text of the calendar
-  - numeric: Numeric (e.g. 15/08)
 - WeekdayFormat: dddd
   $name: Week day format
   $description: The format for the %weekday% pattern.
@@ -412,6 +393,27 @@ styles, such as the font color and size.
     supported time zones, run the following PowerShell command:
 
     Get-TimeZone -ListAvailable
+- LunarCalendar:
+  - Calendar: auto
+    $name: Calendar
+    $description: >-
+      The East Asian lunisolar calendar used for the %lunar%, %lunar_day%,
+      %lunar_month%, %lunar_year%, and %lunar_full% patterns. Auto-detect uses
+      the calendar that matches the Windows display language. For languages
+      other than Vietnamese, Chinese, and Korean, it uses the numeric format,
+      with the Vietnamese or Korean calendar if the Windows region is Vietnam or
+      Korea, and the Chinese calendar otherwise.
+    $options:
+    - auto: Auto-detect
+    - vietnamese: Vietnamese (UTC+7)
+    - chinese: Chinese (UTC+8)
+    - korean: Korean (UTC+9)
+  - Format: native
+    $name: Date format
+    $options:
+    - native: Native text of the calendar
+    - numeric: Numeric (e.g. 15/08)
+  $name: Lunar calendar
 - TimeStyle:
   - Hidden: false
   - TextColor: ""
@@ -709,13 +711,16 @@ enum class LunarFormat {
     numeric,
 };
 
+struct LunarCalendarSettings {
+    LunarCalendarType type;
+    LunarFormat format;
+};
+
 struct {
     bool showSeconds;
     StringSetting timeFormat;
     StringSetting dateFormat;
     std::vector<std::wstring> dateLocales;
-    LunarCalendarType lunarCalendar;
-    LunarFormat lunarFormat;
     StringSetting weekdayFormat;
     std::vector<std::wstring> weekdayFormatCustom;
     StringSetting topLine;
@@ -734,6 +739,7 @@ struct {
     std::vector<WebContentsSettings> webContentsItems;
     int webContentsUpdateInterval;
     std::vector<StringSetting> timeZones;
+    LunarCalendarSettings lunarCalendar;
     bool oldTaskbarOnWin11;
 
     // Kept for compatibility with old settings:
@@ -2557,16 +2563,12 @@ inline LunarDate ConvertSolarToLunar(int day,
 
 }  // namespace EastAsianLunar
 
-struct ResolvedLunarCalendar {
-    LunarCalendarType type;
-    LunarFormat format;
-};
+// Returns the lunar calendar settings with auto-detect resolved to a calendar.
+LunarCalendarSettings ResolveLunarCalendar() {
+    auto [type, format] = g_settings.lunarCalendar;
 
-ResolvedLunarCalendar ResolveLunarCalendar() {
-    LunarFormat format = g_settings.lunarFormat;
-
-    if (g_settings.lunarCalendar != LunarCalendarType::autoDetect) {
-        return {g_settings.lunarCalendar, format};
+    if (type != LunarCalendarType::autoDetect) {
+        return {type, format};
     }
 
     switch (PRIMARYLANGID(GetUserDefaultUILanguage())) {
@@ -6859,22 +6861,6 @@ void LoadSettings() {
         g_settings.dateLocales.emplace_back(TrimStringView(locale));
     }
 
-    g_settings.lunarCalendar = LunarCalendarType::autoDetect;
-    StringSetting lunarCalendar = StringSetting::make(L"LunarCalendar");
-    if (wcscmp(lunarCalendar, L"vietnamese") == 0) {
-        g_settings.lunarCalendar = LunarCalendarType::vietnamese;
-    } else if (wcscmp(lunarCalendar, L"chinese") == 0) {
-        g_settings.lunarCalendar = LunarCalendarType::chinese;
-    } else if (wcscmp(lunarCalendar, L"korean") == 0) {
-        g_settings.lunarCalendar = LunarCalendarType::korean;
-    }
-
-    g_settings.lunarFormat = LunarFormat::native;
-    StringSetting lunarFormat = StringSetting::make(L"LunarFormat");
-    if (wcscmp(lunarFormat, L"numeric") == 0) {
-        g_settings.lunarFormat = LunarFormat::numeric;
-    }
-
     g_settings.weekdayFormat = StringSetting::make(L"WeekdayFormat");
 
     g_settings.weekdayFormatCustom.clear();
@@ -7056,6 +7042,23 @@ void LoadSettings() {
         g_weekdayFormattedTz.emplace_back();
 
         g_settings.timeZones.push_back(std::move(timeZone));
+    }
+
+    g_settings.lunarCalendar.type = LunarCalendarType::autoDetect;
+    StringSetting lunarCalendarType =
+        StringSetting::make(L"LunarCalendar.Calendar");
+    if (wcscmp(lunarCalendarType, L"vietnamese") == 0) {
+        g_settings.lunarCalendar.type = LunarCalendarType::vietnamese;
+    } else if (wcscmp(lunarCalendarType, L"chinese") == 0) {
+        g_settings.lunarCalendar.type = LunarCalendarType::chinese;
+    } else if (wcscmp(lunarCalendarType, L"korean") == 0) {
+        g_settings.lunarCalendar.type = LunarCalendarType::korean;
+    }
+
+    g_settings.lunarCalendar.format = LunarFormat::native;
+    StringSetting lunarFormat = StringSetting::make(L"LunarCalendar.Format");
+    if (wcscmp(lunarFormat, L"numeric") == 0) {
+        g_settings.lunarCalendar.format = LunarFormat::numeric;
     }
 
     ClockElementStyleSettings styleSettings;
