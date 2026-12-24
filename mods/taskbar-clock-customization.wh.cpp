@@ -65,15 +65,16 @@ be used:
     settings).
   * `%date<n>_tz<m>%` - additional date format `<n>` with custom time zone
     `<m>`, for example, `%date2_tz1%`.
-* `%lunar%` - the lunisolar date according to the configured lunar calendar
-  (or auto-detected from system locale and time zone).
+* `%lunar%` - the lunisolar date according to the lunar calendar and the lunar
+  date format configured in settings.
   * `%lunar_day%` - the lunar day of the month (e.g. `15`).
   * `%lunar_month%` - the lunar month of the year (e.g. `8`, or with a leap
     month indicator if applicable).
   * `%lunar_year%` - the cyclical year name (e.g. `Giáp Thìn` for Vietnamese,
-    `甲辰` for Chinese, `갑진` for Korean).
-  * `%lunar_full%` - the full formatted lunar date (e.g. `15/08 Giáp Thìn` or
-    `甲辰年 八月十五`).
+    `甲辰` for Chinese, `갑진` for Korean), or the year number in the numeric
+    format (e.g. `2024`).
+  * `%lunar_full%` - the full formatted lunar date (e.g. `15/08 Giáp Thìn`,
+    `甲辰年 八月十五`, or `15/08/2024` in the numeric format).
 * `%weekday%` - the week day as configured in settings.
   * `%weekday_tz<n>%` - the week day with a custom time zone. `<n>` is the time
     zone number in the list of time zones configured in the mod settings (not
@@ -185,19 +186,23 @@ styles, such as the font color and size.
     refer to the following page:
 
     https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-lcid/a9eac961-e77d-41a6-90a5-ce1a8b0cdb9c
-- LunarCalendar: none
+- LunarCalendar: auto
   $name: Lunar calendar
   $description: >-
-    East Asian lunisolar calendar support for %lunar%, %lunar_day%, %lunar_month%,
-    %lunar_year%, and %lunar_full% patterns. Set to "auto" to automatically
-    detect Vietnamese (UTC+7), Chinese (UTC+8), or Korean (UTC+9) based on system
-    locale and time zone.
+    The East Asian lunisolar calendar used for the %lunar%, %lunar_day%,
+    %lunar_month%, %lunar_year%, and %lunar_full% patterns. Auto-detect uses the
+    calendar that matches the Windows display language. For languages other than
+    Vietnamese, Chinese, and Korean, it uses the Chinese calendar in the numeric
+    format.
   $options:
-  - none: None (disabled)
   - auto: Auto-detect
   - vietnamese: Vietnamese (UTC+7)
   - chinese: Chinese (UTC+8)
   - korean: Korean (UTC+9)
+- LunarFormat: native
+  $name: Lunar date format
+  $options:
+  - native: Native text of the calendar
   - numeric: Numeric (e.g. 15/08)
 - WeekdayFormat: dddd
   $name: Week day format
@@ -692,11 +697,14 @@ struct ClockElementStyleSettings {
 };
 
 enum class LunarCalendarType {
-    none,
-    auto_detect,
+    autoDetect,
     vietnamese,
     chinese,
     korean,
+};
+
+enum class LunarFormat {
+    native,
     numeric,
 };
 
@@ -706,6 +714,7 @@ struct {
     StringSetting dateFormat;
     std::vector<std::wstring> dateLocales;
     LunarCalendarType lunarCalendar;
+    LunarFormat lunarFormat;
     StringSetting weekdayFormat;
     std::vector<std::wstring> weekdayFormatCustom;
     StringSetting topLine;
@@ -2490,75 +2499,61 @@ inline void convertSolar2Lunar(int day, int month, int year, int& lunarDay, int&
 
 }  // namespace EastAsianLunar
 
-inline LunarCalendarType ResolveLunarCalendarType(LunarCalendarType configured, double& outTimeZone) {
-    if (configured == LunarCalendarType::none) {
-        outTimeZone = 7.0;
-        return LunarCalendarType::none;
-    }
-    if (configured != LunarCalendarType::auto_detect) {
-        switch (configured) {
-            case LunarCalendarType::vietnamese: outTimeZone = 7.0; break;
-            case LunarCalendarType::chinese:    outTimeZone = 8.0; break;
-            case LunarCalendarType::korean:     outTimeZone = 9.0; break;
-            case LunarCalendarType::numeric: {
-                TIME_ZONE_INFORMATION tzi;
-                if (GetTimeZoneInformation(&tzi) != TIME_ZONE_ID_INVALID) {
-                    outTimeZone = -static_cast<double>(tzi.Bias) / 60.0;
-                } else {
-                    outTimeZone = 7.0;
-                }
-                break;
-            }
-            default: outTimeZone = 7.0; break;
-        }
-        return configured;
+struct ResolvedLunarCalendar {
+    LunarCalendarType type;
+    LunarFormat format;
+};
+
+ResolvedLunarCalendar ResolveLunarCalendar() {
+    LunarFormat format = g_settings.lunarFormat;
+
+    if (g_settings.lunarCalendar != LunarCalendarType::autoDetect) {
+        return {g_settings.lunarCalendar, format};
     }
 
-    // Auto-detect based on primary UI language
-    LANGID langId = PRIMARYLANGID(GetUserDefaultUILanguage());
-    if (langId == LANG_VIETNAMESE) {
-        outTimeZone = 7.0;
-        return LunarCalendarType::vietnamese;
+    switch (PRIMARYLANGID(GetUserDefaultUILanguage())) {
+        case LANG_VIETNAMESE:
+            return {LunarCalendarType::vietnamese, format};
+        case LANG_CHINESE:
+            return {LunarCalendarType::chinese, format};
+        case LANG_KOREAN:
+            return {LunarCalendarType::korean, format};
+        default:
+            return {LunarCalendarType::chinese, LunarFormat::numeric};
     }
-    if (langId == LANG_CHINESE) {
-        outTimeZone = 8.0;
-        return LunarCalendarType::chinese;
-    }
-    if (langId == LANG_KOREAN) {
-        outTimeZone = 9.0;
-        return LunarCalendarType::korean;
-    }
-
-    // Fallback: check system time zone offset
-    TIME_ZONE_INFORMATION tzi;
-    if (GetTimeZoneInformation(&tzi) != TIME_ZONE_ID_INVALID) {
-        int offsetMinutes = -tzi.Bias;
-        if (offsetMinutes >= 390 && offsetMinutes <= 450) { // UTC+7
-            outTimeZone = 7.0;
-            return LunarCalendarType::vietnamese;
-        }
-        if (offsetMinutes >= 451 && offsetMinutes <= 510) { // UTC+8
-            outTimeZone = 8.0;
-            return LunarCalendarType::chinese;
-        }
-        if (offsetMinutes >= 511 && offsetMinutes <= 570) { // UTC+9
-            outTimeZone = 9.0;
-            return LunarCalendarType::korean;
-        }
-        outTimeZone = static_cast<double>(offsetMinutes) / 60.0;
-        return LunarCalendarType::numeric;
-    }
-
-    outTimeZone = 7.0;
-    return LunarCalendarType::vietnamese;
 }
 
-inline void FormatLunarStrings(LunarCalendarType type, int lunarDay, int lunarMonth, int lunarYear, int lunarLeap,
+// Returns the UTC offset, in hours, that the calendar's dates are based on.
+double GetLunarCalendarTimeZone(LunarCalendarType type) {
+    switch (type) {
+        case LunarCalendarType::vietnamese:
+            return 7.0;
+        case LunarCalendarType::korean:
+            return 9.0;
+        default:
+            return 8.0;
+    }
+}
+
+inline void FormatLunarStrings(LunarCalendarType type, LunarFormat format,
+                              int lunarDay, int lunarMonth, int lunarYear, int lunarLeap,
                               wchar_t* outShort, size_t shortSize,
                               wchar_t* outDay, size_t daySize,
                               wchar_t* outMonth, size_t monthSize,
                               wchar_t* outYear, size_t yearSize,
                               wchar_t* outFull, size_t fullSize) {
+    if (format == LunarFormat::numeric) {
+        PCWSTR leapSuffix = lunarLeap ? L"+" : L"";
+        swprintf_s(outYear, yearSize, L"%d", lunarYear);
+        swprintf_s(outMonth, monthSize, L"%d%s", lunarMonth, leapSuffix);
+        swprintf_s(outDay, daySize, L"%d", lunarDay);
+        swprintf_s(outShort, shortSize, L"%02d/%02d%s", lunarDay, lunarMonth,
+                   leapSuffix);
+        swprintf_s(outFull, fullSize, L"%02d/%02d/%d%s", lunarDay, lunarMonth,
+                   lunarYear, leapSuffix);
+        return;
+    }
+
     static const wchar_t* const kCanVn[] = {
         L"Gi\u00E1p", L"\u1EA4t", L"B\u00EDnh", L"\u0110inh", L"M\u1EADu",
         L"K\u1EF7", L"Canh", L"T\u00E2n", L"Nh\u00E2m", L"Qu\u00FD"
@@ -2637,18 +2632,6 @@ inline void FormatLunarStrings(LunarCalendarType type, int lunarDay, int lunarMo
             swprintf_s(outFull, fullSize, L"%s\uB144 %s %s", outYear, outMonth, outDay);
             break;
         }
-        case LunarCalendarType::numeric: {
-            swprintf_s(outYear, yearSize, L"%d", lunarYear);
-            if (lunarLeap) {
-                swprintf_s(outMonth, monthSize, L"%d+", lunarMonth);
-            } else {
-                swprintf_s(outMonth, monthSize, L"%d", lunarMonth);
-            }
-            swprintf_s(outDay, daySize, L"%d", lunarDay);
-            swprintf_s(outShort, shortSize, L"%02d/%02d%s", lunarDay, lunarMonth, lunarLeap ? L"+" : L"");
-            swprintf_s(outFull, fullSize, L"%02d/%02d/%d%s", lunarDay, lunarMonth, lunarYear, lunarLeap ? L"+" : L"");
-            break;
-        }
         case LunarCalendarType::vietnamese:
         default: {
             swprintf_s(outYear, yearSize, L"%s %s", kCanVn[canIdx], kChiVn[chiIdx]);
@@ -2676,41 +2659,32 @@ void UpdateLunarFormatted() {
     g_lunarYearFormatted.formatIndex = g_formatIndex;
     g_lunarFullFormatted.formatIndex = g_formatIndex;
 
-    if (g_settings.lunarCalendar == LunarCalendarType::none) {
-        g_lunarFormatted.buffer[0] = L'\0';
-        g_lunarDayFormatted.buffer[0] = L'\0';
-        g_lunarMonthFormatted.buffer[0] = L'\0';
-        g_lunarYearFormatted.buffer[0] = L'\0';
-        g_lunarFullFormatted.buffer[0] = L'\0';
-        return;
-    }
-
-    double timeZone = 7.0;
-    LunarCalendarType resolvedType = ResolveLunarCalendarType(g_settings.lunarCalendar, timeZone);
+    auto [type, format] = ResolveLunarCalendar();
 
     const SYSTEMTIME* time = &g_formatTime;
 
     static int s_cachedDay = 0;
     static int s_cachedMonth = 0;
     static int s_cachedYear = 0;
-    static LunarCalendarType s_cachedType = LunarCalendarType::none;
+    static LunarCalendarType s_cachedType = LunarCalendarType::autoDetect;
     static int s_lunarDay = 0;
     static int s_lunarMonth = 0;
     static int s_lunarYear = 0;
     static int s_lunarLeap = 0;
 
     if (s_cachedDay != time->wDay || s_cachedMonth != time->wMonth ||
-        s_cachedYear != time->wYear || s_cachedType != resolvedType) {
+        s_cachedYear != time->wYear || s_cachedType != type) {
         EastAsianLunar::convertSolar2Lunar(time->wDay, time->wMonth, time->wYear,
                                            s_lunarDay, s_lunarMonth, s_lunarYear,
-                                           s_lunarLeap, timeZone);
+                                           s_lunarLeap,
+                                           GetLunarCalendarTimeZone(type));
         s_cachedDay = time->wDay;
         s_cachedMonth = time->wMonth;
         s_cachedYear = time->wYear;
-        s_cachedType = resolvedType;
+        s_cachedType = type;
     }
 
-    FormatLunarStrings(resolvedType, s_lunarDay, s_lunarMonth, s_lunarYear, s_lunarLeap,
+    FormatLunarStrings(type, format, s_lunarDay, s_lunarMonth, s_lunarYear, s_lunarLeap,
                        g_lunarFormatted.buffer, ARRAYSIZE(g_lunarFormatted.buffer),
                        g_lunarDayFormatted.buffer, ARRAYSIZE(g_lunarDayFormatted.buffer),
                        g_lunarMonthFormatted.buffer, ARRAYSIZE(g_lunarMonthFormatted.buffer),
@@ -6796,18 +6770,20 @@ void LoadSettings() {
         g_settings.dateLocales.emplace_back(TrimStringView(locale));
     }
 
-    g_settings.lunarCalendar = LunarCalendarType::none;
+    g_settings.lunarCalendar = LunarCalendarType::autoDetect;
     StringSetting lunarCalendar = StringSetting::make(L"LunarCalendar");
-    if (wcscmp(lunarCalendar, L"auto") == 0) {
-        g_settings.lunarCalendar = LunarCalendarType::auto_detect;
-    } else if (wcscmp(lunarCalendar, L"vietnamese") == 0) {
+    if (wcscmp(lunarCalendar, L"vietnamese") == 0) {
         g_settings.lunarCalendar = LunarCalendarType::vietnamese;
     } else if (wcscmp(lunarCalendar, L"chinese") == 0) {
         g_settings.lunarCalendar = LunarCalendarType::chinese;
     } else if (wcscmp(lunarCalendar, L"korean") == 0) {
         g_settings.lunarCalendar = LunarCalendarType::korean;
-    } else if (wcscmp(lunarCalendar, L"numeric") == 0) {
-        g_settings.lunarCalendar = LunarCalendarType::numeric;
+    }
+
+    g_settings.lunarFormat = LunarFormat::native;
+    StringSetting lunarFormat = StringSetting::make(L"LunarFormat");
+    if (wcscmp(lunarFormat, L"numeric") == 0) {
+        g_settings.lunarFormat = LunarFormat::numeric;
     }
 
     g_settings.weekdayFormat = StringSetting::make(L"WeekdayFormat");
