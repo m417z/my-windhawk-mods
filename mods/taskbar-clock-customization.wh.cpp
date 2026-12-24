@@ -192,8 +192,9 @@ styles, such as the font color and size.
     The East Asian lunisolar calendar used for the %lunar%, %lunar_day%,
     %lunar_month%, %lunar_year%, and %lunar_full% patterns. Auto-detect uses the
     calendar that matches the Windows display language. For languages other than
-    Vietnamese, Chinese, and Korean, it uses the Chinese calendar in the numeric
-    format.
+    Vietnamese, Chinese, and Korean, it uses the numeric format, with the
+    Vietnamese or Korean calendar if the Windows region is Vietnam or Korea, and
+    the Chinese calendar otherwise.
   $options:
   - auto: Auto-detect
   - vietnamese: Vietnamese (UTC+7)
@@ -2518,9 +2519,22 @@ ResolvedLunarCalendar ResolveLunarCalendar() {
             return {LunarCalendarType::chinese, format};
         case LANG_KOREAN:
             return {LunarCalendarType::korean, format};
-        default:
-            return {LunarCalendarType::chinese, LunarFormat::numeric};
     }
+
+    // Native text might not be readable for users of other display languages.
+    format = LunarFormat::numeric;
+
+    WCHAR region[3];
+    if (GetGeoInfo(GetUserGeoID(GEOCLASS_NATION), GEO_ISO2, region,
+                   ARRAYSIZE(region), 0)) {
+        if (wcscmp(region, L"VN") == 0) {
+            return {LunarCalendarType::vietnamese, format};
+        } else if (wcscmp(region, L"KR") == 0) {
+            return {LunarCalendarType::korean, format};
+        }
+    }
+
+    return {LunarCalendarType::chinese, format};
 }
 
 // Returns the UTC offset, in hours, that the calendar's dates are based on.
