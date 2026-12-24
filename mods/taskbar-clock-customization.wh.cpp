@@ -2549,6 +2549,22 @@ double GetLunarCalendarTimeZone(LunarCalendarType type) {
     }
 }
 
+bool IsTraditionalChineseUILanguage() {
+    LANGID langId = GetUserDefaultUILanguage();
+    if (PRIMARYLANGID(langId) != LANG_CHINESE) {
+        return false;
+    }
+
+    switch (SUBLANGID(langId)) {
+        case SUBLANG_CHINESE_TRADITIONAL:
+        case SUBLANG_CHINESE_HONGKONG:
+        case SUBLANG_CHINESE_MACAU:
+            return true;
+        default:
+            return false;
+    }
+}
+
 inline void FormatLunarStrings(LunarCalendarType type, LunarFormat format,
                               int lunarDay, int lunarMonth, int lunarYear, int lunarLeap,
                               wchar_t* outShort, size_t shortSize,
@@ -2563,8 +2579,8 @@ inline void FormatLunarStrings(LunarCalendarType type, LunarFormat format,
         swprintf_s(outDay, daySize, L"%d", lunarDay);
         swprintf_s(outShort, shortSize, L"%02d/%02d%s", lunarDay, lunarMonth,
                    leapSuffix);
-        swprintf_s(outFull, fullSize, L"%02d/%02d/%d%s", lunarDay, lunarMonth,
-                   lunarYear, leapSuffix);
+        swprintf_s(outFull, fullSize, L"%02d/%02d%s/%d", lunarDay, lunarMonth,
+                   leapSuffix, lunarYear);
         return;
     }
 
@@ -2618,7 +2634,10 @@ inline void FormatLunarStrings(LunarCalendarType type, LunarFormat format,
             swprintf_s(outYear, yearSize, L"%s%s", kCanZh[canIdx], kChiZh[chiIdx]);
             if (lunarMonth >= 1 && lunarMonth <= 12) {
                 if (lunarLeap) {
-                    swprintf_s(outMonth, monthSize, L"\u95f0%s", kMonthZh[lunarMonth]);
+                    swprintf_s(outMonth, monthSize, L"%s%s",
+                               IsTraditionalChineseUILanguage() ? L"\u958F"
+                                                                : L"\u95F0",
+                               kMonthZh[lunarMonth]);
                 } else {
                     swprintf_s(outMonth, monthSize, L"%s", kMonthZh[lunarMonth]);
                 }
