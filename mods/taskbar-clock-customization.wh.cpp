@@ -2446,7 +2446,7 @@ inline int FindLeapMonthOffset(int k11, double timeZone) {
 // - A solar cycle (Sui / 岁) spans from Month 11 to the next Month 11. If it contains 13 months,
 //   the first month without a Major Solar Term (Trung khí / 中气) is a leap month.
 // - Civil lunar years (Năm / 年) begin at Month 1 (Tết / Lunar New Year).
-inline void convertSolar2Lunar(int day, int month, int year, int& lunarDay, int& lunarMonth,
+inline void ConvertSolarToLunar(int day, int month, int year, int& lunarDay, int& lunarMonth,
                                int& lunarYear, int& lunarLeap, double timeZone) {
     int jd = JulianDayFromGregorian(day, month, year);
     Lunation curLun = FindNewMoonBefore(jd, timeZone);
@@ -2707,7 +2707,7 @@ void UpdateLunarFormatted() {
 
     if (s_cachedDay != time->wDay || s_cachedMonth != time->wMonth ||
         s_cachedYear != time->wYear || s_cachedType != type) {
-        EastAsianLunar::convertSolar2Lunar(time->wDay, time->wMonth, time->wYear,
+        EastAsianLunar::ConvertSolarToLunar(time->wDay, time->wMonth, time->wYear,
                                            s_lunarDay, s_lunarMonth, s_lunarYear,
                                            s_lunarLeap,
                                            GetLunarCalendarTimeZone(type));
