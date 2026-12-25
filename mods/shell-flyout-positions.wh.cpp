@@ -2289,6 +2289,10 @@ std::optional<bool> ShouldAnimateFromLeft() {
     return ShouldNotificationCenterAnimateFromLeft();
 }
 
+// Windows calls ShouldAnimateFromLeft only on newer builds, behind a feature
+// flag. Until it's called, the slide expression is replaced below instead.
+std::atomic<bool> g_shouldAnimateFromLeftCalled;
+
 using NotificationCenterPage_ShouldAnimateFromLeft_t =
     bool(WINAPI*)(void* pThis, bool inputDriven);
 NotificationCenterPage_ShouldAnimateFromLeft_t
@@ -2296,6 +2300,8 @@ NotificationCenterPage_ShouldAnimateFromLeft_t
 bool WINAPI
 NotificationCenterPage_ShouldAnimateFromLeft_Hook(void* pThis,
                                                   bool inputDriven) {
+    g_shouldAnimateFromLeftCalled = true;
+
     bool fromLeft = NotificationCenterPage_ShouldAnimateFromLeft_Original(
         pThis, inputDriven);
 
@@ -2311,6 +2317,79 @@ NotificationCenterPage_ShouldAnimateFromLeft_Hook(void* pThis,
     return newFromLeft;
 }
 
+// Named for a left-to-right page. A right-to-left page is mirrored.
+constexpr WCHAR kSlideFromRightExpression[] =
+    L"AnimationProps.Width * (1 - AnimationProps.VisibilityProgress)";
+constexpr WCHAR kSlideFromLeftExpression[] =
+    L"-AnimationProps.Width * (1 - AnimationProps.VisibilityProgress)";
+
+thread_local PCWSTR g_slideExpression;
+
+using ICompositor_CreateExpressionAnimation_t =
+    void*(WINAPI*)(void* pThis,
+                   void* result,
+                   winrt::param::hstring const& expression);
+ICompositor_CreateExpressionAnimation_t
+    ICompositor_CreateExpressionAnimation_Original;
+void* WINAPI ICompositor_CreateExpressionAnimation_Hook(
+    void* pThis,
+    void* result,
+    winrt::param::hstring const& expression) {
+    if (g_slideExpression) {
+        winrt::hstring const& text = expression;
+        if (text == kSlideFromRightExpression ||
+            text == kSlideFromLeftExpression) {
+            winrt::param::hstring slideExpression(g_slideExpression);
+            return ICompositor_CreateExpressionAnimation_Original(
+                pThis, result, slideExpression);
+        }
+    }
+
+    return ICompositor_CreateExpressionAnimation_Original(pThis, result,
+                                                          expression);
+}
+
+bool IsRightToLeft(void* page) {
+    try {
+        // A C++/CX object pointer is also its IInspectable pointer.
+        winrt::Windows::Foundation::IInspectable inspectable;
+        winrt::copy_from_abi(inspectable, page);
+        return inspectable.as<winrt::Windows::UI::Xaml::FrameworkElement>()
+                   .FlowDirection() ==
+               winrt::Windows::UI::Xaml::FlowDirection::RightToLeft;
+    } catch (...) {
+        HRESULT hr = winrt::to_hresult();
+        Wh_Log(L"Error %08X", hr);
+        return false;
+    }
+}
+
+using NotificationCenterPage_InitializeInvokeDismissAnimationExpressions_t =
+    void(WINAPI*)(void* pThis);
+NotificationCenterPage_InitializeInvokeDismissAnimationExpressions_t
+    NotificationCenterPage_InitializeInvokeDismissAnimationExpressions_Original;
+void WINAPI
+NotificationCenterPage_InitializeInvokeDismissAnimationExpressions_Hook(
+    void* pThis) {
+    std::optional<bool> fromLeft;
+    if (!g_shouldAnimateFromLeftCalled) {
+        fromLeft = ShouldAnimateFromLeft();
+    }
+
+    if (fromLeft) {
+        bool rightToLeft = IsRightToLeft(pThis);
+        Wh_Log(L"> fromLeft=%d, rightToLeft=%d", *fromLeft, rightToLeft);
+        g_slideExpression = *fromLeft != rightToLeft
+                                ? kSlideFromLeftExpression
+                                : kSlideFromRightExpression;
+    }
+
+    NotificationCenterPage_InitializeInvokeDismissAnimationExpressions_Original(
+        pThis);
+
+    g_slideExpression = nullptr;
+}
+
 bool HookActionCenterDllSymbols(HMODULE module) {
     // Windows.UI.ActionCenter.dll
     WindhawkUtils::SYMBOL_HOOK symbolHooks[] = {
@@ -2318,6 +2397,19 @@ bool HookActionCenterDllSymbols(HMODULE module) {
             {LR"(private: bool __cdecl ActionCenter::NotificationCenterPage::ShouldAnimateFromLeft(bool))"},
             &NotificationCenterPage_ShouldAnimateFromLeft_Original,
             NotificationCenterPage_ShouldAnimateFromLeft_Hook,
+            true,  // Since 10.0.26100.8737.
+        },
+        {
+            {LR"(private: void __cdecl ActionCenter::NotificationCenterPage::InitializeInvokeDismissAnimationExpressions(void))"},
+            &NotificationCenterPage_InitializeInvokeDismissAnimationExpressions_Original,
+            NotificationCenterPage_InitializeInvokeDismissAnimationExpressions_Hook,
+            true,  // Only needed if ShouldAnimateFromLeft isn't called.
+        },
+        {
+            {LR"(public: __cdecl winrt::impl::consume_Windows_UI_Composition_ICompositor<struct winrt::Windows::UI::Composition::ICompositor>::CreateExpressionAnimation(struct winrt::param::hstring const &)const )"},
+            &ICompositor_CreateExpressionAnimation_Original,
+            ICompositor_CreateExpressionAnimation_Hook,
+            true,  // Only needed if ShouldAnimateFromLeft isn't called.
         },
     };
 
