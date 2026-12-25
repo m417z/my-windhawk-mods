@@ -2289,6 +2289,11 @@ std::optional<bool> ShouldAnimateFromLeft() {
     return ShouldNotificationCenterAnimateFromLeft();
 }
 
+// Dismissing the Notification Center can rebuild the animation expressions
+// without calling ShouldAnimateFromLeft again. Remember the page so we don't
+// override the direction of an input-driven animation on dismissal.
+thread_local void* g_inputDrivenPage;
+
 using NotificationCenterPage_ShouldAnimateFromLeft_t =
     bool(WINAPI*)(void* pThis, bool inputDriven);
 NotificationCenterPage_ShouldAnimateFromLeft_t
@@ -2300,6 +2305,7 @@ NotificationCenterPage_ShouldAnimateFromLeft_Hook(void* pThis,
         pThis, inputDriven);
 
     // An input-driven animation follows a swipe from the edge of the screen.
+    g_inputDrivenPage = inputDriven ? pThis : nullptr;
     bool newFromLeft = fromLeft;
     if (!inputDriven) {
         newFromLeft = ShouldAnimateFromLeft().value_or(fromLeft);
@@ -2311,7 +2317,58 @@ NotificationCenterPage_ShouldAnimateFromLeft_Hook(void* pThis,
     return newFromLeft;
 }
 
+// On some Windows builds, the Notification Center uses a positive X offset
+// without calling ShouldAnimateFromLeft. Negate it for a left-side flyout.
+//
+// Only replace strings constructed on this thread while the Notification
+// Center initializes its animation expressions.
+struct AnimationExpressionScope {
+    static thread_local AnimationExpressionScope* current;
+    AnimationExpressionScope* previous = current;
+    bool fixLeft;
+
+    explicit AnimationExpressionScope(bool fix) : fixLeft(fix) {
+        current = this;
+    }
+    ~AnimationExpressionScope() { current = previous; }
+};
+thread_local AnimationExpressionScope* AnimationExpressionScope::current;
+
+using HStringCtor_t = void*(WINAPI*)(void* pThis, PCWSTR text);
+HStringCtor_t HStringCtor_Original;
+void* WINAPI HStringCtor_Hook(void* pThis, PCWSTR text) {
+    auto scope = AnimationExpressionScope::current;
+    if (scope && scope->fixLeft && !g_unloading && text &&
+        wcscmp(text,
+               L"AnimationProps.Width * (1 - "
+               L"AnimationProps.VisibilityProgress)") == 0) {
+        text =
+            L"-AnimationProps.Width * (1 - AnimationProps.VisibilityProgress)";
+    }
+    return HStringCtor_Original(pThis, text);
+}
+
+using NotificationCenterPage_InitializeInvokeDismissAnimationExpressions_t =
+    void(WINAPI*)(void* pThis);
+NotificationCenterPage_InitializeInvokeDismissAnimationExpressions_t
+    NotificationCenterPage_InitializeInvokeDismissAnimationExpressions_Original;
+void WINAPI
+NotificationCenterPage_InitializeInvokeDismissAnimationExpressions_Hook(
+    void* pThis) {
+    auto fromLeft = ShouldAnimateFromLeft();
+    AnimationExpressionScope scope(fromLeft.value_or(false) &&
+                                   pThis != g_inputDrivenPage && !g_unloading);
+    NotificationCenterPage_InitializeInvokeDismissAnimationExpressions_Original(
+        pThis);
+}
+
 bool HookActionCenterDllSymbols(HMODULE module) {
+    // Resolve both symbols before installing the fallback hooks. If either
+    // is missing, keep using ShouldAnimateFromLeft alone.
+    NotificationCenterPage_InitializeInvokeDismissAnimationExpressions_t
+        initExpressions = nullptr;
+    HStringCtor_t hstringCtor = nullptr;
+
     // Windows.UI.ActionCenter.dll
     WindhawkUtils::SYMBOL_HOOK symbolHooks[] = {
         {
@@ -2319,11 +2376,35 @@ bool HookActionCenterDllSymbols(HMODULE module) {
             &NotificationCenterPage_ShouldAnimateFromLeft_Original,
             NotificationCenterPage_ShouldAnimateFromLeft_Hook,
         },
+        {
+            {LR"(private: void __cdecl ActionCenter::NotificationCenterPage::InitializeInvokeDismissAnimationExpressions(void))"},
+            &initExpressions,
+            nullptr,
+            true,
+        },
+        {
+            {LR"(public: __cdecl winrt::param::hstring::hstring(wchar_t const * const))"},
+            &hstringCtor,
+            nullptr,
+            true,
+        },
     };
 
     if (!HookSymbols(module, symbolHooks, ARRAYSIZE(symbolHooks))) {
         Wh_Log(L"HookSymbols failed");
         return false;
+    }
+
+    bool fallbackHooked =
+        initExpressions && hstringCtor &&
+        WindhawkUtils::SetFunctionHook(
+            initExpressions,
+            NotificationCenterPage_InitializeInvokeDismissAnimationExpressions_Hook,
+            &NotificationCenterPage_InitializeInvokeDismissAnimationExpressions_Original) &&
+        WindhawkUtils::SetFunctionHook(hstringCtor, HStringCtor_Hook,
+                                       &HStringCtor_Original);
+    if (!fallbackHooked) {
+        Wh_Log(L"Notification Center animation fallback unavailable");
     }
 
     return true;
