@@ -1,0 +1,19 @@
+# Regression check for restoring a TemplateBinding on pointer exit.
+# Use this file in the mod's textual settings on a test desktop. The affected
+# build can crash Explorer. Start with a fresh Explorer window wide enough
+# to show the command bar's "..." button.
+#
+# Hover over "..." until it takes the accent color. After about 0.75 s, move
+# the pointer into the file list without clicking. Repeat a few times.
+# The original background should return and the window should keep responding.
+#
+# The accent color confirms the rule matched. A simpler rule with
+# a literal background color alone didn't reproduce the crash in ten attempts.
+backgroundTranslucentEffect: acrylic
+backgroundTranslucentEffectRegion: explorerFrame
+controlStyles:
+  - target: CommandBar#FileExplorerCommandBar > * > Button#MoreButton > Grid@CommonStates > ContentPresenter#ContentPresenter
+    styles:
+      - 'Background@PointerOver:=<SolidColorBrush Color="{ThemeResource SystemAccentColor}"/>'
+      - Background@Pressed=Red
+      - CornerRadius=7
