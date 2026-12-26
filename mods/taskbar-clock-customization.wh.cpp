@@ -139,6 +139,10 @@ be used:
     playing and when it isn't can be customized in the media player settings.
     It's recommended to use this field on the taskbar and the other fields in
     the tooltip.
+* `%notifications%` - the number of notifications in the notification center.
+  Requires Windows 11 version 22H2 or newer.
+* `%notifications_new%` - the number of new notifications, received since the
+  notification center was last opened.
 * `%weather%` - weather information, powered by [wttr.in](https://wttr.in/),
   using the location and format configured in settings.
 * `%web<n>%` - the web content as configured in settings, truncated with an
@@ -769,6 +773,7 @@ std::atomic<bool> g_explorerPatcherInitialized;
 bool g_formattingInitialized;
 
 bool g_unixPatternUsed;
+bool g_notificationsPatternUsed;
 
 DWORD g_formatIndex;
 SYSTEMTIME g_formatTime;
@@ -852,6 +857,9 @@ FormattedString<FORMATTED_BUFFER_SIZE> g_mediaArtistFormatted;
 FormattedString<FORMATTED_BUFFER_SIZE> g_mediaAlbumFormatted;
 FormattedString<FORMATTED_BUFFER_SIZE> g_mediaStatusFormatted;
 FormattedString<FORMATTED_BUFFER_SIZE> g_mediaInfoFormatted;
+
+FormattedString<INTEGER_BUFFER_SIZE> g_notificationsFormatted;
+FormattedString<INTEGER_BUFFER_SIZE> g_notificationsNewFormatted;
 
 [[clang::no_destroy]] winrt::Windows::Media::Control::
     GlobalSystemMediaTransportControlsSessionManager g_mediaSessionManager{
@@ -5074,6 +5082,69 @@ PCWSTR GetMediaInfoFormatted() {
     return g_mediaInfoFormatted.buffer;
 }
 
+// WNF states in which the shell publishes its notification counts.
+// WNF_SHEL_NOTIFICATIONS: received since the notification center was last
+// opened.
+constexpr ULONGLONG kWnfShelNotifications = 0x0D83063EA3BC1035;
+// WNF_SHEL_NOTIFICATION_COUNT: all notifications in the notification center.
+// Windows 11 version 22H2 and newer.
+constexpr ULONGLONG kWnfShelNotificationCount = 0x0D83063EA3B8D035;
+
+// Returns an empty value if the state doesn't exist in this Windows version.
+std::optional<DWORD> QueryWnfDword(ULONGLONG stateName) {
+    using NtQueryWnfStateData_t =
+        NTSTATUS(NTAPI*)(const ULONGLONG* stateName, const GUID* typeId,
+                         const void* explicitScope, DWORD* changeStamp,
+                         void* buffer, ULONG* bufferSize);
+    static auto pNtQueryWnfStateData = []() -> NtQueryWnfStateData_t {
+        HMODULE hNtdll = GetModuleHandle(L"ntdll.dll");
+        return hNtdll ? (NtQueryWnfStateData_t)GetProcAddress(
+                            hNtdll, "NtQueryWnfStateData")
+                      : nullptr;
+    }();
+    if (!pNtQueryWnfStateData) {
+        return std::nullopt;
+    }
+
+    // Left as is if nothing was published yet.
+    DWORD value = 0;
+    ULONG valueSize = sizeof(value);
+    DWORD changeStamp;
+    NTSTATUS status = pNtQueryWnfStateData(&stateName, nullptr, nullptr,
+                                           &changeStamp, &value, &valueSize);
+    if (status < 0) {
+        return std::nullopt;
+    }
+
+    return value;
+}
+
+PCWSTR GetNotificationCountFormatted(
+    FormattedString<INTEGER_BUFFER_SIZE>& formatted,
+    ULONGLONG stateName) {
+    if (formatted.formatIndex != g_formatIndex) {
+        if (auto count = QueryWnfDword(stateName)) {
+            swprintf_s(formatted.buffer, L"%u", *count);
+        } else {
+            wcscpy_s(formatted.buffer, L"-");
+        }
+
+        formatted.formatIndex = g_formatIndex;
+    }
+
+    return formatted.buffer;
+}
+
+PCWSTR GetNotificationsFormatted() {
+    return GetNotificationCountFormatted(g_notificationsFormatted,
+                                         kWnfShelNotificationCount);
+}
+
+PCWSTR GetNotificationsNewFormatted() {
+    return GetNotificationCountFormatted(g_notificationsNewFormatted,
+                                         kWnfShelNotifications);
+}
+
 // Matches a token of the form <prefix><n><suffix>, where <n> is a positive
 // decimal number without leading zeros. Returns the token length and sets
 // *number, or returns 0 if there's no match.
@@ -5165,6 +5236,8 @@ size_t ResolveFormatToken(
         {L"%media_album%"sv, GetMediaAlbumFormatted},
         {L"%media_status%"sv, GetMediaStatusFormatted},
         {L"%media_info%"sv, GetMediaInfoFormatted},
+        {L"%notifications%"sv, GetNotificationsFormatted},
+        {L"%notifications_new%"sv, GetNotificationsNewFormatted},
         {L"%newline%"sv, []() { return L"\n"; }},
         {L"%n%"sv, []() { return L"\n"; }},
     };
@@ -5345,6 +5418,9 @@ void EnsureFormattingInitialized() {
     g_formattingInitialized = true;
 
     g_unixPatternUsed = IsStrInDateTimePatternSettings(L"%unix%");
+    g_notificationsPatternUsed =
+        IsStrInDateTimePatternSettings(L"%notifications%") ||
+        IsStrInDateTimePatternSettings(L"%notifications_new%");
 
     WebContentUpdateThreadInit();
     DataCollectionSessionInit();
@@ -5479,7 +5555,7 @@ void ClockSystemTrayIconDataModel_RefreshIcon_Hook_Impl(
         g_refreshIconNeedToAdjustTimer =
             g_settings.showSeconds || g_unixPatternUsed ||
             g_dataCollectionPatternUsed || g_mediaPatternUsed ||
-            webContentPending;
+            g_notificationsPatternUsed || webContentPending;
     }
 
     g_inRefreshIcon = true;
@@ -6327,7 +6403,7 @@ ClockButton_UpdateTextStringsIfNecessary_Hook(LPVOID pThis, bool* param1) {
             g_webContentUpdateThread && !g_webContentLoaded;
         updateEverySecond = g_settings.showSeconds || g_unixPatternUsed ||
                             g_dataCollectionPatternUsed || g_mediaPatternUsed ||
-                            webContentPending;
+                            g_notificationsPatternUsed || webContentPending;
     }
 
     if (updateEverySecond) {
