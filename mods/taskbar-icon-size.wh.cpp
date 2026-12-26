@@ -1891,45 +1891,81 @@ void* ExperienceToggleButton_UpdateIconAndLabelColumnDefinitions_Original;
 // from the resources when its template is applied, in a function that computes
 // the icon column width from it. The small extent is stored right before it.
 LONG FindMediumTaskbarButtonExtentOffset(void* function) {
+    // The column width is an extent minus the paddings, all of them loaded from
+    // the button. The medium extent is the default, the small and tablet ones
+    // replace it depending on the icon height, so the first subtraction of two
+    // values loaded from the same register is the medium extent minus a
+    // padding. In newer builds with vertical taskbar support, a subtraction of
+    // values which aren't loaded from the button comes first.
 #if defined(_M_X64)
-    // Search for movsd followed by subsd. In newer builds with vertical
-    // taskbar support, there may be an additional movsd without a matching
-    // subsd above.
+    // movsd xmm6, qword ptr [rsi+0x348]
+    // subsd xmm6, [rsi+0x380]
     //
-    // f20f10b648030000 movsd   xmm6,mmword ptr [rsi+348h]
-    // f20f5cb680030000 subsd   xmm6,mmword ptr [rsi+380h]
-    // f20f5cb690030000 subsd   xmm6,mmword ptr [rsi+390h]
-
+    // Newer builds (first seen in 2611.17000.0.0):
+    // movsd xmm3, qword ptr [rsi+0x388]
+    // movsd xmm1, qword ptr [rsi+0x350]
+    // movsd xmm0, qword ptr [rsi+0x78]
+    // subsd xmm1, xmm3
     const BYTE* start = (const BYTE*)function;
     const BYTE* end = start + 0x200;
-    LONG offsetCandidate = 0;
-    LONG offset = 0;
-    for (const BYTE* p = start; p != end; p++) {
-        if (p[0] == 0xF2 && p[1] == 0x0F && p[2] == 0x10 &&
-            (p[3] & 0xC0) == 0x80) {
-            offsetCandidate = *(LONG*)(p + 4);
-        }
-
-        if (p[0] == 0xF2 && p[1] == 0x44 && p[2] == 0x0F && p[3] == 0x10 &&
-            (p[4] & 0xC0) == 0x80) {
-            offsetCandidate = *(LONG*)(p + 5);
-        }
-
-        if (p[0] == 0xF2 && p[1] == 0x0F && p[2] == 0x5C &&
-            (p[3] & 0xC0) == 0x80) {
-            offset = offsetCandidate;
+    std::regex regexMovsd(
+        R"(movsd (xmm\d+), qword ptr \[(r\w+)\+0x([0-9a-f]+)\])",
+        std::regex_constants::icase);
+    std::regex regexMovsdOther(R"(movsd (xmm\d+),.*)");
+    std::regex regexSubsd(R"(subsd (xmm\d+), (xmm\d+))");
+    std::regex regexSubsdMem(R"(subsd (xmm\d+), \[(r\w+)\+0x[0-9a-f]+\])",
+                             std::regex_constants::icase);
+    struct Load {
+        std::string regSrc;
+        LONG offset;
+    };
+    std::unordered_map<std::string, Load> loads;
+    for (const BYTE* p = start; p < end;) {
+        WH_DISASM_RESULT result;
+        if (!Wh_Disasm((void*)p, &result)) {
             break;
         }
 
-        if (p[0] == 0xF2 && p[1] == 0x44 && p[2] == 0x0F && p[3] == 0x5C &&
-            (p[4] & 0xC0) == 0x80) {
-            offset = offsetCandidate;
+        p += result.length;
+
+        std::string_view s = result.text;
+        if (s == "ret") {
             break;
+        }
+
+        std::match_results<std::string_view::const_iterator> match;
+        if (std::regex_match(s.begin(), s.end(), match, regexMovsd)) {
+            loads[match[1].str()] = {match[2].str(),
+                                     (LONG)std::stoull(match[3], nullptr, 16)};
+            continue;
+        }
+
+        if (std::regex_match(s.begin(), s.end(), match, regexMovsdOther)) {
+            loads.erase(match[1].str());
+            continue;
+        }
+
+        std::string regA;
+        std::string regSrcB;
+        if (std::regex_match(s.begin(), s.end(), match, regexSubsd)) {
+            regA = match[1];
+            if (auto it = loads.find(match[2].str()); it != loads.end()) {
+                regSrcB = it->second.regSrc;
+            }
+        } else if (std::regex_match(s.begin(), s.end(), match, regexSubsdMem)) {
+            regA = match[1];
+            regSrcB = match[2];
+        } else {
+            continue;
+        }
+
+        if (auto it = loads.find(regA);
+            it != loads.end() && it->second.regSrc == regSrcB) {
+            LONG offset = it->second.offset;
+            Wh_Log(L"mediumTaskbarButtonExtentOffset=0x%X", offset);
+            return (offset < 0 || offset > 0xFFFF) ? 0 : offset;
         }
     }
-
-    Wh_Log(L"mediumTaskbarButtonExtentOffset=0x%X", offset);
-    return (offset < 0 || offset > 0xFFFF) ? 0 : offset;
 #elif defined(_M_ARM64)
     // ...
     // fd41b670 ldr  d16,[x19,#0x368]
@@ -2386,10 +2422,23 @@ void WINAPI ExperienceToggleButton_UpdateButtonPadding_Hook(void* pThis) {
         return;
     }
 
+    FrameworkElement toggleButtonElement = nullptr;
+    ((IUnknown**)pThis)[1]->QueryInterface(winrt::guid_of<FrameworkElement>(),
+                                           winrt::put_abi(toggleButtonElement));
+
+    // AugmentedEntryPointButton::UpdateButtonPadding has no exit of its own,
+    // it tail calls this one, so the widgets button arrives here as well.
+    bool isAugmentedEntryPoint =
+        toggleButtonElement && winrt::get_class_name(toggleButtonElement) ==
+                                   L"Taskbar.AugmentedEntryPointButton";
+
     // The button sizes itself from the extents it stored when its template was
     // applied. The template isn't applied again, so the extents are set to the
-    // settings here, or to the defaults when unloading.
-    if (LONG offset = GetExperienceToggleButtonMediumExtentOffset()) {
+    // settings here, or to the defaults when unloading. The widgets button sets
+    // them itself right before, from its own copy or, when it shows the
+    // weather text, from the text's width, so they're left alone.
+    if (LONG offset = GetExperienceToggleButtonMediumExtentOffset();
+        offset && !isAugmentedEntryPoint) {
         double* mediumExtent = (double*)((BYTE*)pThis + offset);
         if (*mediumExtent >= 1 && *mediumExtent < 10000) {
             *mediumExtent = g_unloading ? 44 : g_settings.taskbarButtonWidth;
@@ -2428,9 +2477,6 @@ void WINAPI ExperienceToggleButton_UpdateButtonPadding_Hook(void* pThis) {
         SetExperienceToggleButtonIconHeight(pThis, *prevIconHeight);
     }
 
-    FrameworkElement toggleButtonElement = nullptr;
-    ((IUnknown**)pThis)[1]->QueryInterface(winrt::guid_of<FrameworkElement>(),
-                                           winrt::put_abi(toggleButtonElement));
     if (!toggleButtonElement) {
         return;
     }
@@ -2444,9 +2490,7 @@ void WINAPI ExperienceToggleButton_UpdateButtonPadding_Hook(void* pThis) {
 
     auto className = winrt::get_class_name(toggleButtonElement);
 
-    // AugmentedEntryPointButton::UpdateButtonPadding has no exit of its own,
-    // it tail calls this one, so the widgets button arrives here as well.
-    if (className == L"Taskbar.AugmentedEntryPointButton") {
+    if (isAugmentedEntryPoint) {
         UpdateAugmentedEntryPointContent(panelElement);
         return;
     }
@@ -3058,6 +3102,7 @@ bool HookTaskbarViewDllSymbols(HMODULE module,
                 {LR"(public: static double __cdecl winrt::Taskbar::implementation::TaskbarConfiguration::GetIconHeightInViewPixels(enum winrt::WindowsUdk::UI::Shell::TaskbarSize))"},
                 &TaskbarConfiguration_GetIconHeightInViewPixels_taskbarSizeEnum_Original,
                 TaskbarConfiguration_GetIconHeightInViewPixels_taskbarSizeEnum_Hook,
+                true,  // Gone in KB5137282 (Taskbar.View.dll 2611.17000.0.0).
             },
             {
                 // Pre-DynamicIconScaling.
