@@ -81,6 +81,14 @@ have them calculated manually. Since calculating folder sizes can be slow, it's
 not enabled by default, and there's an option to enable it only while holding
 the Shift key.
 
+### Calculated on click
+
+With this option, folders show a small "calculate" icon in the Size column
+instead of a size. Clicking the icon calculates the size of that folder in the
+background. While calculating, a spinner is shown along with the size counted
+so far, which keeps growing until the calculation is done. Calculated sizes are
+remembered until Explorer is restarted.
+
 ## Mix files and folders when sorting by size
 
 When sorting by size, files end up in one separate chunk, and folders in
@@ -120,11 +128,20 @@ KiB?](https://devblogs.microsoft.com/oldnewthing/20090611-00/?p=17933).
     the list is loaded or refreshed. For example, select a folder, hold Shift
     and press Enter to navigate to it. Another example: hold Shift and click
     refresh, back or forward.
+
+    With the "on click" option, folders show an icon in the Size column, and
+    clicking it calculates the size of that folder in the background.
   $options:
   - disabled: Disabled
   - everything: Enabled via "Everything" integration
   - always: Enabled, calculated manually (can be slow)
   - withShiftKey: Enabled, calculated manually while holding the Shift key
+  - onClick: Enabled, calculated manually when clicking the size cell
+- onClickIcon: "↻"
+  $name: Icon for folders with no calculated size
+  $description: >-
+    Only used with the "on click" option. The text shown in the Size column of
+    folders whose size wasn't calculated yet
 - sortSizesMixFolders: true
   $name: Mix files and folders when sorting by size
   $description: >-
@@ -155,6 +172,7 @@ KiB?](https://devblogs.microsoft.com/oldnewthing/20090611-00/?p=17933).
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 using namespace std::string_view_literals;
@@ -167,6 +185,8 @@ using namespace std::string_view_literals;
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <shtypes.h>
+#include <uiautomation.h>
+#include <windowsx.h>
 #include <winrt/base.h>
 
 enum class CalculateFolderSizes {
@@ -174,6 +194,7 @@ enum class CalculateFolderSizes {
     everything,
     withShiftKey,
     always,
+    onClick,
 };
 
 enum class FileSizeUnits {
@@ -187,6 +208,7 @@ struct {
     bool sortSizesMixFolders;
     FileSizeUnits fileSizeUnits;
     bool useIecTerms;
+    std::wstring onClickIcon;
 } g_settings;
 
 bool g_isEverything;
@@ -1942,6 +1964,833 @@ std::wstring GetFolderPathFromIShellFolder(IShellFolder2* shellFolder) {
     return path;
 }
 
+#pragma region on_click
+
+// The "calculate on click" option. Folders with no calculated size get a
+// special size value, which is shown as an icon when formatted for display.
+// Clicking the size cell of a folder calculates its size in a background
+// thread, and the item is refreshed periodically to show the progress.
+namespace OnClick {
+
+// Special values returned to the items view instead of a real size. Real sizes
+// never reach 2^63, so these values can't be confused with real sizes.
+constexpr ULONGLONG kNotCalculated = 0xFFFFFFFFFFFFFFFEull;
+// In progress: bit 63 set, bits 58-62 clear, bits 56-57 hold the spinner frame
+// and bits 0-55 hold the size calculated so far.
+constexpr ULONGLONG kProgressFlag = 1ull << 63;
+constexpr int kProgressFrameShift = 56;
+constexpr ULONGLONG kProgressSizeMask = (1ull << kProgressFrameShift) - 1;
+constexpr ULONGLONG kProgressReservedMask = 0x1Full << 58;
+
+constexpr WCHAR kSpinnerFrames[] = L"◐◓◑◒";
+constexpr DWORD kRefreshIntervalMs = 250;
+
+bool IsProgressValue(ULONGLONG value) {
+    return (value & kProgressFlag) && !(value & kProgressReservedMask);
+}
+
+bool IsSpecialValue(ULONGLONG value) {
+    return value == kNotCalculated || IsProgressValue(value);
+}
+
+ULONGLONG MakeProgressValue(ULONGLONG size, unsigned frame) {
+    return kProgressFlag | ((ULONGLONG)(frame % 4) << kProgressFrameShift) |
+           std::min(size, kProgressSizeMask);
+}
+
+bool IsSpecialSizeVariant(const PROPERTYKEY& key, const PROPVARIANT& propvar) {
+    return g_settings.calculateFolderSizes == CalculateFolderSizes::onClick &&
+           IsEqualPropertyKey(key, kPKEY_Size) && propvar.vt == VT_UI8 &&
+           IsSpecialValue(propvar.uhVal.QuadPart);
+}
+
+// Builds the display text of a special value. formatSize formats a regular
+// size, and is used for the size calculated so far.
+template <typename FormatSize>
+std::wstring FormatSpecialValue(ULONGLONG value, FormatSize formatSize) {
+    if (value == kNotCalculated) {
+        return g_settings.onClickIcon;
+    }
+
+    std::wstring text(1, kSpinnerFrames[(value >> kProgressFrameShift) & 3]);
+    text += L' ';
+    text += formatSize(value & kProgressSizeMask);
+    return text;
+}
+
+struct Entry {
+    std::atomic<ULONGLONG> size{0};
+    std::atomic<unsigned> frame{0};
+    std::atomic<bool> done{false};
+};
+
+std::mutex g_entriesMutex;
+std::unordered_map<std::wstring, std::shared_ptr<Entry>> g_entries;
+
+std::mutex g_threadsMutex;
+std::vector<HANDLE> g_calculationThreads;
+std::atomic<bool> g_stopping;
+
+std::wstring NormalizePath(std::wstring_view path) {
+    std::wstring result(path);
+    while (result.size() > 3 && result.back() == L'\\') {
+        result.pop_back();
+    }
+
+    CharLowerBuffW(result.data(), (DWORD)result.size());
+    return result;
+}
+
+bool IsFileSystemPath(std::wstring_view path) {
+    return (path.size() >= 3 && path[1] == L':' && path[2] == L'\\') ||
+           path.starts_with(L"\\\\");
+}
+
+std::wstring ToLongPath(const std::wstring& path) {
+    if (path.starts_with(L"\\\\?\\")) {
+        return path;
+    }
+
+    if (path.starts_with(L"\\\\")) {
+        return L"\\\\?\\UNC\\" + path.substr(2);
+    }
+
+    return L"\\\\?\\" + path;
+}
+
+void NotifyItemChanged(const std::wstring& path) {
+    SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
+                   path.c_str(), nullptr);
+}
+
+// The value to report for a folder, or nullopt to report no size. Special
+// values are only reported to the items view, other callers (sorting,
+// infotips, the status bar) only get final sizes.
+std::optional<ULONGLONG> GetValue(const std::wstring& path,
+                                  bool forItemsView) {
+    std::shared_ptr<Entry> entry;
+    {
+        std::lock_guard lock(g_entriesMutex);
+        auto it = g_entries.find(NormalizePath(path));
+        if (it != g_entries.end()) {
+            entry = it->second;
+        }
+    }
+
+    if (!entry) {
+        return forItemsView ? std::optional(kNotCalculated) : std::nullopt;
+    }
+
+    if (entry->done) {
+        return entry->size.load();
+    }
+
+    if (!forItemsView) {
+        return std::nullopt;
+    }
+
+    return MakeProgressValue(entry->size, entry->frame);
+}
+
+HRESULT GetSize(void* pCFSFolder,
+                const ITEMID_CHILD* itemidChild,
+                PROPVARIANT* propVariant) {
+    winrt::com_ptr<IShellFolder2> shellFolder2;
+    HRESULT hr =
+        ((IUnknown*)pCFSFolder)
+            ->QueryInterface(IID_IShellFolder2, shellFolder2.put_void());
+    if (FAILED(hr) || !shellFolder2) {
+        return S_OK;
+    }
+
+    STRRET strret;
+    hr = shellFolder2->GetDisplayNameOf(itemidChild, SHGDN_FORPARSING, &strret);
+    if (FAILED(hr)) {
+        return S_OK;
+    }
+
+    if (strret.uType != STRRET_WSTR) {
+        return S_OK;
+    }
+
+    std::wstring path = strret.pOleStr;
+    CoTaskMemFree(strret.pOleStr);
+
+    if (!IsFileSystemPath(path)) {
+        return S_OK;
+    }
+
+    auto value = GetValue(path, g_inCDefCollection_Item_GetValue_Size);
+    if (value) {
+        propVariant->uhVal.QuadPart = *value;
+        propVariant->vt = VT_UI8;
+    }
+
+    return S_OK;
+}
+
+struct CalculationParams {
+    std::wstring path;
+    std::shared_ptr<Entry> entry;
+};
+
+DWORD WINAPI CalculationThreadProc(LPVOID parameter) {
+    std::unique_ptr<CalculationParams> params(
+        static_cast<CalculationParams*>(parameter));
+    Entry& entry = *params->entry;
+
+    ULONGLONG total = 0;
+    ULONGLONG lastRefresh = GetTickCount64();
+
+    auto refreshIfNeeded = [&]() {
+        ULONGLONG now = GetTickCount64();
+        if (now - lastRefresh >= kRefreshIntervalMs) {
+            entry.size = total;
+            entry.frame++;
+            NotifyItemChanged(params->path);
+            lastRefresh = now;
+        }
+    };
+
+    std::vector<std::wstring> folders{ToLongPath(params->path)};
+    WIN32_FIND_DATAW findData;
+
+    while (!folders.empty() && !g_stopping) {
+        std::wstring folder = std::move(folders.back());
+        folders.pop_back();
+
+        if (folder.back() != L'\\') {
+            folder += L'\\';
+        }
+
+        HANDLE findHandle = FindFirstFileExW(
+            (folder + L'*').c_str(), FindExInfoBasic, &findData,
+            FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+        if (findHandle == INVALID_HANDLE_VALUE) {
+            continue;
+        }
+
+        do {
+            if (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                // Skip "." and "..", and don't follow junctions and symbolic
+                // links, similarly to the "calculated manually" option.
+                if (wcscmp(findData.cFileName, L".") != 0 &&
+                    wcscmp(findData.cFileName, L"..") != 0 &&
+                    !(findData.dwFileAttributes &
+                      FILE_ATTRIBUTE_REPARSE_POINT)) {
+                    folders.push_back(folder + findData.cFileName);
+                }
+            } else {
+                total += ((ULONGLONG)findData.nFileSizeHigh << 32) |
+                         findData.nFileSizeLow;
+            }
+
+            refreshIfNeeded();
+        } while (!g_stopping && FindNextFileW(findHandle, &findData));
+
+        FindClose(findHandle);
+    }
+
+    if (g_stopping) {
+        return 0;
+    }
+
+    entry.size = total;
+    entry.done = true;
+    NotifyItemChanged(params->path);
+
+    Wh_Log(L"Calculated %s: %I64u", params->path.c_str(), total);
+
+    return 0;
+}
+
+void StartCalculation(const std::wstring& path) {
+    std::wstring key = NormalizePath(path);
+    auto entry = std::make_shared<Entry>();
+
+    {
+        std::lock_guard lock(g_entriesMutex);
+        auto [it, inserted] = g_entries.try_emplace(key, entry);
+        if (!inserted) {
+            if (!it->second->done) {
+                // Already in progress.
+                return;
+            }
+
+            // Already calculated, calculate again to refresh the size.
+            it->second = entry;
+        }
+    }
+
+    Wh_Log(L"Calculating %s", path.c_str());
+
+    auto* params = new CalculationParams{path, entry};
+    HANDLE thread =
+        CreateThread(nullptr, 0, CalculationThreadProc, params, 0, nullptr);
+    if (!thread) {
+        delete params;
+        std::lock_guard lock(g_entriesMutex);
+        auto it = g_entries.find(key);
+        if (it != g_entries.end() && it->second == entry) {
+            g_entries.erase(it);
+        }
+        return;
+    }
+
+    {
+        std::lock_guard lock(g_threadsMutex);
+        // Clean up threads which already finished.
+        std::erase_if(g_calculationThreads, [](HANDLE h) {
+            if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) {
+                CloseHandle(h);
+                return true;
+            }
+            return false;
+        });
+        g_calculationThreads.push_back(thread);
+    }
+
+    NotifyItemChanged(path);
+}
+
+void StopCalculations() {
+    g_stopping = true;
+
+    std::vector<HANDLE> threads;
+    {
+        std::lock_guard lock(g_threadsMutex);
+        threads = std::move(g_calculationThreads);
+        g_calculationThreads.clear();
+    }
+
+    for (HANDLE thread : threads) {
+        WaitForSingleObject(thread, INFINITE);
+        CloseHandle(thread);
+    }
+}
+
+// Click handling. The items view is a DirectUI window with no child windows
+// for the columns, so UI Automation is used to find the clicked cell. UI
+// Automation calls are made from a dedicated thread, since they must not be
+// made from the thread of the window being queried.
+
+struct HitTestResult {
+    int index;
+    std::wstring name;
+};
+
+UINT g_calcRequestMsg;
+
+std::mutex g_hitTestThreadMutex;
+HANDLE g_hitTestThread;
+DWORD g_hitTestThreadId;
+
+// Message hooks of the threads of items view windows. Window subclassing can't
+// be used, since DirectUI replaces the window procedure after the window is
+// created.
+struct ThreadHook {
+    HHOOK hook;
+    HANDLE thread;
+};
+
+std::mutex g_threadHooksMutex;
+std::unordered_map<DWORD, ThreadHook> g_threadHooks;
+
+std::wstring GetElementString(
+    IUIAutomationElement* element,
+    HRESULT (STDMETHODCALLTYPE IUIAutomationElement::*getter)(BSTR*)) {
+    BSTR value = nullptr;
+    if (FAILED((element->*getter)(&value)) || !value) {
+        return {};
+    }
+
+    std::wstring result(value, SysStringLen(value));
+    SysFreeString(value);
+    return result;
+}
+
+void HitTest(IUIAutomation* automation, HWND hWnd, POINT pt) {
+    winrt::com_ptr<IUIAutomationElement> element;
+    HRESULT hr = automation->ElementFromPoint(pt, element.put());
+    if (FAILED(hr) || !element) {
+        Wh_Log(L"ElementFromPoint failed: %08X", hr);
+        return;
+    }
+
+    auto className = [](IUIAutomationElement* e) {
+        return GetElementString(e, &IUIAutomationElement::get_CurrentClassName);
+    };
+    auto automationId = [](IUIAutomationElement* e) {
+        return GetElementString(e,
+                                &IUIAutomationElement::get_CurrentAutomationId);
+    };
+
+    winrt::com_ptr<IUIAutomationTreeWalker> walker;
+    if (FAILED(automation->get_ControlViewWalker(walker.put())) || !walker) {
+        return;
+    }
+
+    winrt::com_ptr<IUIAutomationElement> row;
+
+    // In details view, each row is a "UIItem" element, and each cell is a
+    // "UIProperty" element with the property canonical name as its automation
+    // id.
+    std::wstring elementClass = className(element.get());
+    if (elementClass == L"UIProperty") {
+        if (automationId(element.get()) != L"System.Size") {
+            return;
+        }
+
+        walker->GetParentElement(element.get(), row.put());
+    } else if (elementClass == L"UIItem") {
+        // The point might be resolved to the row, check whether it's inside
+        // the row's size cell.
+        winrt::com_ptr<IUIAutomationElement> child;
+        walker->GetFirstChildElement(element.get(), child.put());
+        while (child) {
+            if (automationId(child.get()) == L"System.Size") {
+                RECT rect;
+                if (SUCCEEDED(child->get_CurrentBoundingRectangle(&rect)) &&
+                    pt.x >= rect.left && pt.x < rect.right) {
+                    row = element;
+                }
+                break;
+            }
+
+            winrt::com_ptr<IUIAutomationElement> next;
+            walker->GetNextSiblingElement(child.get(), next.put());
+            child = std::move(next);
+        }
+    }
+
+    if (!row || className(row.get()) != L"UIItem") {
+        Wh_Log(L"Not a size cell: class=%s, id=%s", elementClass.c_str(),
+               automationId(element.get()).c_str());
+        return;
+    }
+
+    // The row's automation id is the item index in the view.
+    std::wstring rowId = GetElementString(
+        row.get(), &IUIAutomationElement::get_CurrentAutomationId);
+    int index = -1;
+    if (!rowId.empty()) {
+        WCHAR* end;
+        long value = wcstol(rowId.c_str(), &end, 10);
+        if (*end == L'\0' && value >= 0) {
+            index = (int)value;
+        }
+    }
+
+    auto* result = new HitTestResult{
+        index,
+        GetElementString(row.get(), &IUIAutomationElement::get_CurrentName),
+    };
+
+    Wh_Log(L"Size cell clicked: index=%d, name=%s", result->index,
+           result->name.c_str());
+
+    if (!PostMessage(hWnd, g_calcRequestMsg, 0, (LPARAM)result)) {
+        delete result;
+    }
+}
+
+DWORD WINAPI HitTestThreadProc(LPVOID parameter) {
+    HRESULT hrCoInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+    // Create the message queue before signaling that the thread is ready.
+    MSG msg;
+    PeekMessage(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+    SetEvent((HANDLE)parameter);
+
+    winrt::com_ptr<IUIAutomation> automation;
+    HRESULT hr = CoCreateInstance(CLSID_CUIAutomation, nullptr,
+                                  CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(automation.put()));
+    if (FAILED(hr)) {
+        Wh_Log(L"Failed to create IUIAutomation: %08X", hr);
+    }
+
+    while (GetMessage(&msg, nullptr, 0, 0) > 0) {
+        if (msg.message == WM_APP && automation) {
+            POINT pt{GET_X_LPARAM(msg.lParam), GET_Y_LPARAM(msg.lParam)};
+            HitTest(automation.get(), (HWND)msg.wParam, pt);
+        }
+    }
+
+    automation = nullptr;
+
+    if (SUCCEEDED(hrCoInit)) {
+        CoUninitialize();
+    }
+
+    return 0;
+}
+
+void PostHitTest(HWND hWnd, POINT pt) {
+    std::lock_guard lock(g_hitTestThreadMutex);
+
+    if (!g_hitTestThread) {
+        HANDLE readyEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+        if (!readyEvent) {
+            return;
+        }
+
+        g_hitTestThread = CreateThread(nullptr, 0, HitTestThreadProc,
+                                       readyEvent, 0, &g_hitTestThreadId);
+        if (g_hitTestThread) {
+            WaitForSingleObject(readyEvent, INFINITE);
+        }
+
+        CloseHandle(readyEvent);
+
+        if (!g_hitTestThread) {
+            return;
+        }
+    }
+
+    PostThreadMessage(g_hitTestThreadId, WM_APP, (WPARAM)hWnd,
+                      MAKELPARAM(pt.x, pt.y));
+}
+
+void StopHitTestThread() {
+    std::lock_guard lock(g_hitTestThreadMutex);
+
+    if (g_hitTestThread) {
+        PostThreadMessage(g_hitTestThreadId, WM_QUIT, 0, 0);
+        WaitForSingleObject(g_hitTestThread, INFINITE);
+        CloseHandle(g_hitTestThread);
+        g_hitTestThread = nullptr;
+    }
+}
+
+IShellBrowser* GetShellBrowser(HWND hWnd) {
+    for (HWND ancestor = GetParent(hWnd); ancestor;
+         ancestor = GetParent(ancestor)) {
+        WCHAR className[64];
+        if (!GetClassName(ancestor, className, ARRAYSIZE(className))) {
+            continue;
+        }
+
+        if (wcscmp(className, L"ShellTabWindowClass") == 0 ||
+            wcscmp(className, L"CabinetWClass") == 0 ||
+            wcscmp(className, L"#32770") == 0) {
+            // CWM_GETISHELLBROWSER, returns a non-AddRef'd pointer.
+            auto* shellBrowser =
+                (IShellBrowser*)SendMessage(ancestor, WM_USER + 7, 0, 0);
+            if (shellBrowser) {
+                return shellBrowser;
+            }
+        }
+    }
+
+    return nullptr;
+}
+
+winrt::com_ptr<IShellItem> FindViewItem(IFolderView2* folderView,
+                                        const HitTestResult& hitTest) {
+    auto nameMatches = [&](IShellItem* item) {
+        PWSTR name;
+        if (FAILED(item->GetDisplayName(SIGDN_NORMALDISPLAY, &name))) {
+            return false;
+        }
+
+        bool matches = hitTest.name == name;
+        CoTaskMemFree(name);
+        return matches;
+    };
+
+    winrt::com_ptr<IShellItem> item;
+    if (hitTest.index >= 0 &&
+        SUCCEEDED(folderView->GetItem(hitTest.index,
+                                      IID_PPV_ARGS(item.put()))) &&
+        item && nameMatches(item.get())) {
+        return item;
+    }
+
+    // The index didn't match, look for a unique item with the same name.
+    int count;
+    if (FAILED(folderView->ItemCount(SVGIO_ALLVIEW, &count))) {
+        return nullptr;
+    }
+
+    winrt::com_ptr<IShellItem> found;
+    for (int i = 0; i < count; i++) {
+        winrt::com_ptr<IShellItem> candidate;
+        if (SUCCEEDED(
+                folderView->GetItem(i, IID_PPV_ARGS(candidate.put()))) &&
+            candidate && nameMatches(candidate.get())) {
+            if (found) {
+                return nullptr;
+            }
+
+            found = std::move(candidate);
+        }
+    }
+
+    return found;
+}
+
+void OnCalcRequest(HWND hWnd, const HitTestResult& hitTest) {
+    IShellBrowser* shellBrowser = GetShellBrowser(hWnd);
+    if (!shellBrowser) {
+        Wh_Log(L"No shell browser");
+        return;
+    }
+
+    winrt::com_ptr<IShellView> shellView;
+    if (FAILED(shellBrowser->QueryActiveShellView(shellView.put())) ||
+        !shellView) {
+        return;
+    }
+
+    // Make sure that the active view is the one that was clicked.
+    HWND shellViewWnd;
+    if (FAILED(shellView->GetWindow(&shellViewWnd)) ||
+        shellViewWnd != GetParent(hWnd)) {
+        Wh_Log(L"Not the active view");
+        return;
+    }
+
+    auto folderView = shellView.try_as<IFolderView2>();
+    if (!folderView) {
+        return;
+    }
+
+    auto item = FindViewItem(folderView.get(), hitTest);
+    if (!item) {
+        Wh_Log(L"Item not found");
+        return;
+    }
+
+    SFGAOF attributes;
+    if (FAILED(item->GetAttributes(SFGAO_FOLDER | SFGAO_FILESYSTEM |
+                                       SFGAO_STREAM,
+                                   &attributes)) ||
+        (attributes & (SFGAO_FOLDER | SFGAO_FILESYSTEM | SFGAO_STREAM)) !=
+            (SFGAO_FOLDER | SFGAO_FILESYSTEM)) {
+        return;
+    }
+
+    PWSTR path;
+    if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+        return;
+    }
+
+    StartCalculation(path);
+    CoTaskMemFree(path);
+}
+
+// Screen coordinates of the last primary button press.
+thread_local POINT t_buttonDownPoint;
+thread_local bool t_buttonDownValid;
+
+void OnPrimaryButtonDown(POINT screenPt, bool modifiersPressed) {
+    t_buttonDownValid = !modifiersPressed;
+    t_buttonDownPoint = screenPt;
+}
+
+void OnPrimaryButtonUp(HWND hWnd, POINT screenPt) {
+    if (!t_buttonDownValid) {
+        return;
+    }
+
+    t_buttonDownValid = false;
+
+    if (abs(screenPt.x - t_buttonDownPoint.x) >
+            GetSystemMetrics(SM_CXDRAG) ||
+        abs(screenPt.y - t_buttonDownPoint.y) > GetSystemMetrics(SM_CYDRAG)) {
+        return;
+    }
+
+    PostHitTest(hWnd, screenPt);
+}
+
+bool IsModifierKeyPressed() {
+    return GetKeyState(VK_SHIFT) < 0 || GetKeyState(VK_CONTROL) < 0 ||
+           GetKeyState(VK_MENU) < 0;
+}
+
+bool IsItemsViewWindow(HWND hWnd);
+
+void HandleThreadMessage(MSG* msg) {
+    HWND hWnd = msg->hwnd;
+
+    switch (msg->message) {
+        // Mouse input can arrive either as legacy mouse messages or as pointer
+        // messages, depending on whether mouse in pointer is enabled.
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONUP: {
+            if (!IsItemsViewWindow(hWnd)) {
+                return;
+            }
+
+            POINT pt{GET_X_LPARAM(msg->lParam), GET_Y_LPARAM(msg->lParam)};
+            ClientToScreen(hWnd, &pt);
+            if (msg->message == WM_LBUTTONDOWN) {
+                OnPrimaryButtonDown(pt, IsModifierKeyPressed());
+            } else {
+                OnPrimaryButtonUp(hWnd, pt);
+            }
+            return;
+        }
+
+        case WM_POINTERDOWN:
+        case WM_POINTERUP: {
+            if (!IsItemsViewWindow(hWnd)) {
+                return;
+            }
+
+            POINT pt{GET_X_LPARAM(msg->lParam), GET_Y_LPARAM(msg->lParam)};
+            if (msg->message == WM_POINTERDOWN) {
+                if (IS_POINTER_FIRSTBUTTON_WPARAM(msg->wParam)) {
+                    OnPrimaryButtonDown(pt, IsModifierKeyPressed());
+                }
+            } else {
+                // The button flag of the released button is already cleared,
+                // so rely on the button down state.
+                OnPrimaryButtonUp(hWnd, pt);
+            }
+            return;
+        }
+    }
+
+    if (msg->message == g_calcRequestMsg && g_calcRequestMsg) {
+        std::unique_ptr<HitTestResult> hitTest((HitTestResult*)msg->lParam);
+        // Don't let the window see the message.
+        msg->message = WM_NULL;
+        OnCalcRequest(hWnd, *hitTest);
+    }
+}
+
+LRESULT CALLBACK GetMessageHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    if (nCode == HC_ACTION && wParam == PM_REMOVE) {
+        HandleThreadMessage((MSG*)lParam);
+    }
+
+    return CallNextHookEx(nullptr, nCode, wParam, lParam);
+}
+
+bool IsItemsViewWindow(HWND hWnd) {
+    WCHAR className[64];
+    if (!GetClassName(hWnd, className, ARRAYSIZE(className)) ||
+        wcscmp(className, L"DirectUIHWND") != 0) {
+        return false;
+    }
+
+    HWND parent = GetParent(hWnd);
+    return parent &&
+           GetClassName(parent, className, ARRAYSIZE(className)) &&
+           wcscmp(className, L"SHELLDLL_DefView") == 0;
+}
+
+void HookItemsViewThread(HWND hWnd) {
+    DWORD threadId = GetWindowThreadProcessId(hWnd, nullptr);
+    if (!threadId) {
+        return;
+    }
+
+    std::lock_guard lock(g_threadHooksMutex);
+
+    auto it = g_threadHooks.find(threadId);
+    if (it != g_threadHooks.end()) {
+        // Thread ids can be reused, make sure the hooked thread is still
+        // alive.
+        if (WaitForSingleObject(it->second.thread, 0) != WAIT_OBJECT_0) {
+            return;
+        }
+
+        UnhookWindowsHookEx(it->second.hook);
+        CloseHandle(it->second.thread);
+        g_threadHooks.erase(it);
+    }
+
+    HANDLE thread = OpenThread(SYNCHRONIZE, FALSE, threadId);
+    if (!thread) {
+        return;
+    }
+
+    HHOOK hook = SetWindowsHookEx(WH_GETMESSAGE, GetMessageHookProc, nullptr,
+                                  threadId);
+    if (!hook) {
+        Wh_Log(L"SetWindowsHookEx failed: %u", GetLastError());
+        CloseHandle(thread);
+        return;
+    }
+
+    g_threadHooks[threadId] = {hook, thread};
+    Wh_Log(L"Hooked items view thread %u", threadId);
+}
+
+using CreateWindowExW_t = decltype(&CreateWindowExW);
+CreateWindowExW_t CreateWindowExW_Original;
+HWND WINAPI CreateWindowExW_Hook(DWORD dwExStyle,
+                                 LPCWSTR lpClassName,
+                                 LPCWSTR lpWindowName,
+                                 DWORD dwStyle,
+                                 int X,
+                                 int Y,
+                                 int nWidth,
+                                 int nHeight,
+                                 HWND hWndParent,
+                                 HMENU hMenu,
+                                 HINSTANCE hInstance,
+                                 LPVOID lpParam) {
+    HWND hWnd = CreateWindowExW_Original(dwExStyle, lpClassName, lpWindowName,
+                                         dwStyle, X, Y, nWidth, nHeight,
+                                         hWndParent, hMenu, hInstance, lpParam);
+    if (hWnd && hWndParent && IsItemsViewWindow(hWnd)) {
+        HookItemsViewThread(hWnd);
+    }
+
+    return hWnd;
+}
+
+BOOL CALLBACK HookExistingChildWindowsProc(HWND hWnd, LPARAM lParam) {
+    if (IsItemsViewWindow(hWnd)) {
+        HookItemsViewThread(hWnd);
+    }
+    return TRUE;
+}
+
+BOOL CALLBACK HookExistingWindowsProc(HWND hWnd, LPARAM lParam) {
+    DWORD processId;
+    if (GetWindowThreadProcessId(hWnd, &processId) &&
+        processId == GetCurrentProcessId()) {
+        EnumChildWindows(hWnd, HookExistingChildWindowsProc, 0);
+    }
+    return TRUE;
+}
+
+void HookExistingWindows() {
+    EnumWindows(HookExistingWindowsProc, 0);
+}
+
+void Init() {
+    g_calcRequestMsg =
+        RegisterWindowMessage(L"Windhawk_CalcRequest_" WH_MOD_ID);
+
+    WindhawkUtils::SetFunctionHook(CreateWindowExW, CreateWindowExW_Hook,
+                                   &CreateWindowExW_Original);
+}
+
+void Uninit() {
+    {
+        std::lock_guard lock(g_threadHooksMutex);
+        for (auto& [threadId, threadHook] : g_threadHooks) {
+            UnhookWindowsHookEx(threadHook.hook);
+            CloseHandle(threadHook.thread);
+        }
+        g_threadHooks.clear();
+    }
+
+    StopHitTestThread();
+    StopCalculations();
+}
+
+}  // namespace OnClick
+
+#pragma endregion  // on_click
+
 using CFSFolder__GetSize_t = HRESULT(WINAPI*)(void* pCFSFolder,
                                               const ITEMID_CHILD* itemidChild,
                                               const void* idFolder,
@@ -1976,6 +2825,9 @@ HRESULT WINAPI CFSFolder__GetSize_Hook(void* pCFSFolder,
         case CalculateFolderSizes::everything:
         case CalculateFolderSizes::always:
             break;
+
+        case CalculateFolderSizes::onClick:
+            return OnClick::GetSize(pCFSFolder, itemidChild, propVariant);
     }
 
     Wh_Log(L">");
@@ -2802,6 +3654,42 @@ HRESULT WINAPI PSFormatForDisplayAlloc_Hook(const PROPERTYKEY& key,
                                                 ppszDisplay);
     };
 
+    if (OnClick::IsSpecialSizeVariant(key, propvar)) {
+        PROPDESC_FORMAT_FLAGS pdffSize = pdff;
+        if (g_settings.fileSizeUnits == FileSizeUnits::mbGbForLargeFiles) {
+            pdffSize &= ~PDFF_ALWAYSKB;
+        }
+
+        std::wstring text = OnClick::FormatSpecialValue(
+            propvar.uhVal.QuadPart, [&](ULONGLONG size) {
+                PROPVARIANT sizeVariant{};
+                sizeVariant.vt = VT_UI8;
+                sizeVariant.uhVal.QuadPart = size;
+                PWSTR sizeText = nullptr;
+                std::wstring result;
+                if (SUCCEEDED(PSFormatForDisplayAlloc_Original(
+                        key, sizeVariant, pdffSize, &sizeText)) &&
+                    sizeText) {
+                    result = sizeText;
+                    CoTaskMemFree(sizeText);
+                }
+                return result;
+            });
+
+        size_t bytes = (text.size() + 1) * sizeof(WCHAR);
+        *ppszDisplay = (PWSTR)CoTaskMemAlloc(bytes);
+        if (!*ppszDisplay) {
+            return E_OUTOFMEMORY;
+        }
+
+        memcpy(*ppszDisplay, text.c_str(), bytes);
+        return S_OK;
+    }
+
+    if (g_settings.fileSizeUnits != FileSizeUnits::mbGbForLargeFiles) {
+        return original();
+    }
+
     PROPDESC_FORMAT_FLAGS pdffNew = pdff & ~PDFF_ALWAYSKB;
     if (pdffNew == pdff) {
         return original();
@@ -2829,6 +3717,35 @@ HRESULT WINAPI PSFormatForDisplay_Hook(const PROPERTYKEY& propkey,
                                            cchText);
     };
 
+    if (OnClick::IsSpecialSizeVariant(propkey, propvar) && pwszText &&
+        cchText > 0) {
+        PROPDESC_FORMAT_FLAGS pdfFlagsSize = pdfFlags;
+        if (g_settings.fileSizeUnits == FileSizeUnits::mbGbForLargeFiles) {
+            pdfFlagsSize &= ~PDFF_ALWAYSKB;
+        }
+
+        std::wstring text = OnClick::FormatSpecialValue(
+            propvar.uhVal.QuadPart, [&](ULONGLONG size) {
+                PROPVARIANT sizeVariant{};
+                sizeVariant.vt = VT_UI8;
+                sizeVariant.uhVal.QuadPart = size;
+                WCHAR sizeText[64];
+                if (FAILED(PSFormatForDisplay_Original(
+                        propkey, sizeVariant, pdfFlagsSize, sizeText,
+                        ARRAYSIZE(sizeText)))) {
+                    return std::wstring();
+                }
+                return std::wstring(sizeText);
+            });
+
+        lstrcpyn(pwszText, text.c_str(), cchText);
+        return S_OK;
+    }
+
+    if (g_settings.fileSizeUnits != FileSizeUnits::mbGbForLargeFiles) {
+        return original();
+    }
+
     PROPDESC_FORMAT_FLAGS pdfFlagsNew = pdfFlags & ~PDFF_ALWAYSKB;
     if (pdfFlagsNew == pdfFlags) {
         return original();
@@ -2851,11 +3768,21 @@ PSStrFormatByteSizeW_t PSStrFormatByteSizeW_Original;
 void* WINAPI PSStrFormatByteSizeW_Hook(ULONGLONG size,
                                        LPWSTR pwszText,
                                        DWORD cchText) {
-    Wh_Log(L">");
+    if (g_settings.calculateFolderSizes == CalculateFolderSizes::onClick &&
+        OnClick::IsSpecialValue(size) && pwszText && cchText > 0) {
+        void* ret = nullptr;
+        std::wstring text =
+            OnClick::FormatSpecialValue(size, [&](ULONGLONG partialSize) {
+                ret = PSStrFormatByteSizeW_Hook(partialSize, pwszText, cchText);
+                return std::wstring(pwszText);
+            });
+        lstrcpyn(pwszText, text.c_str(), cchText);
+        return ret;
+    }
 
     void* ret = PSStrFormatByteSizeW_Original(size, pwszText, cchText);
 
-    if (!pwszText || cchText == 0) {
+    if (!g_settings.useIecTerms || !pwszText || cchText == 0) {
         return ret;
     }
 
@@ -2890,11 +3817,21 @@ PSStrFormatKBSizeW_t PSStrFormatKBSizeW_Original;
 void* WINAPI PSStrFormatKBSizeW_Hook(ULONGLONG size,
                                      LPWSTR pwszText,
                                      DWORD cchText) {
-    Wh_Log(L">");
+    if (g_settings.calculateFolderSizes == CalculateFolderSizes::onClick &&
+        OnClick::IsSpecialValue(size) && pwszText && cchText > 0) {
+        void* ret = nullptr;
+        std::wstring text =
+            OnClick::FormatSpecialValue(size, [&](ULONGLONG partialSize) {
+                ret = PSStrFormatKBSizeW_Hook(partialSize, pwszText, cchText);
+                return std::wstring(pwszText);
+            });
+        lstrcpyn(pwszText, text.c_str(), cchText);
+        return ret;
+    }
 
     void* ret = PSStrFormatKBSizeW_Original(size, pwszText, cchText);
 
-    if (!pwszText || cchText == 0) {
+    if (!g_settings.useIecTerms || !pwszText || cchText == 0) {
         return ret;
     }
 
@@ -3337,8 +4274,14 @@ void LoadSettings() {
         g_settings.calculateFolderSizes = CalculateFolderSizes::withShiftKey;
     } else if (wcscmp(calculateFolderSizes, L"always") == 0) {
         g_settings.calculateFolderSizes = CalculateFolderSizes::always;
+    } else if (wcscmp(calculateFolderSizes, L"onClick") == 0) {
+        g_settings.calculateFolderSizes = CalculateFolderSizes::onClick;
     }
     Wh_FreeStringSetting(calculateFolderSizes);
+
+    PCWSTR onClickIcon = Wh_GetStringSetting(L"onClickIcon");
+    g_settings.onClickIcon = *onClickIcon ? onClickIcon : L"↻";
+    Wh_FreeStringSetting(onClickIcon);
 
     g_settings.sortSizesMixFolders = Wh_GetIntSetting(L"sortSizesMixFolders");
 
@@ -3414,7 +4357,15 @@ BOOL Wh_ModInit() {
         }
     }
 
-    if (g_settings.fileSizeUnits == FileSizeUnits::mbGbForLargeFiles) {
+    bool onClick =
+        g_settings.calculateFolderSizes == CalculateFolderSizes::onClick;
+
+    if (onClick) {
+        OnClick::Init();
+    }
+
+    if (g_settings.fileSizeUnits == FileSizeUnits::mbGbForLargeFiles ||
+        onClick) {
         WindhawkUtils::SetFunctionHook(PSFormatForDisplayAlloc,
                                        PSFormatForDisplayAlloc_Hook,
                                        &PSFormatForDisplayAlloc_Original);
@@ -3425,14 +4376,12 @@ BOOL Wh_ModInit() {
                                        &PSFormatForDisplay_Original);
     }
 
-    if (g_settings.useIecTerms) {
+    if (g_settings.useIecTerms || onClick) {
         HMODULE propsysModule = GetModuleHandle(L"propsys.dll");
         if (!propsysModule) {
             Wh_Log(L"Failed getting propsys.dll");
             return FALSE;
         }
-
-        g_propsysModule = propsysModule;
 
         auto pPSStrFormatByteSizeW =
             (PSStrFormatByteSizeW_t)GetProcAddress(propsysModule, (PCSTR)421);
@@ -3445,6 +4394,10 @@ BOOL Wh_ModInit() {
         WindhawkUtils::SetFunctionHook(pPSStrFormatKBSizeW,
                                        PSStrFormatKBSizeW_Hook,
                                        &PSStrFormatKBSizeW_Original);
+    }
+
+    if (g_settings.useIecTerms) {
+        g_propsysModule = GetModuleHandle(L"propsys.dll");
 
         HMODULE kernelBaseModule = GetModuleHandle(L"kernelbase.dll");
         HMODULE kernel32Module = GetModuleHandle(L"kernel32.dll");
@@ -3473,8 +4426,20 @@ BOOL Wh_ModInit() {
     return TRUE;
 }
 
+void Wh_ModAfterInit() {
+    Wh_Log(L">");
+
+    if (g_settings.calculateFolderSizes == CalculateFolderSizes::onClick) {
+        OnClick::HookExistingWindows();
+    }
+}
+
 void Wh_ModUninit() {
     Wh_Log(L">");
+
+    if (g_settings.calculateFolderSizes == CalculateFolderSizes::onClick) {
+        OnClick::Uninit();
+    }
 
     while (g_hookRefCount > 0) {
         Sleep(200);
