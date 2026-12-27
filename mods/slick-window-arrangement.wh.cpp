@@ -51,6 +51,17 @@ sliding animation and window snapping.
 - SlidingAnimationSlowdown: 15
   $name: Sliding animation slowdown
   $description: Set a smaller value for a sliding animation that lasts longer (between 1 and 99)
+- SnapWindowsWhenResizing: true
+  $name: Snap windows when resizing
+- SlidingAnimationWhenResizing: true
+  $name: Sliding animation when resizing
+- SnapWindowsWhenResizing: true
+  $name: Snap windows when resizing
+- SnapWindowsToAlignedEdges: true
+  $name: Snap to aligned edges
+  $description: Align matching edges (e.g. top-to-top, left-to-left) with other windows on the same monitor
+- SlidingAnimationWhenResizing: true
+  $name: Sliding animation when resizing
 */
 // ==/WindhawkModSettings==
 
@@ -60,7 +71,11 @@ sliding animation and window snapping.
 #include <tlhelp32.h>
 #include <windowsx.h>
 
+#include <algorithm>
 #include <atomic>
+#include <climits>
+#include <cmath>
+#include <cwchar>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -72,11 +87,14 @@ sliding animation and window snapping.
 
 struct {
     bool snapWindowsWhenDragging;
+    bool snapWindowsWhenResizing;
+    bool snapWindowsToAlignedEdges;
     int snapWindowsDistance;
     bool keysToDisableSnappingCtrl;
     bool keysToDisableSnappingAlt;
     bool keysToDisableSnappingShift;
     bool slidingAnimation;
+    bool slidingAnimationWhenResizing;
     bool snapWindowsWhenSliding;
     int slidingAnimationSlowdown;
 } g_settings;
@@ -167,7 +185,7 @@ public:
         EnumWindows(InitialWndEnumProc, (LPARAM)&enumParam);
 
         for (auto it = enumParam.windowRects.rbegin(); it != enumParam.windowRects.rend(); ++it) {
-            const auto& rc = *it;
+            const auto& rc = it->rc;
 
             RemoveOverlappedTargets(magnetTargetsLeft, rc.left, rc.right, rc.top, rc.bottom);
             RemoveOverlappedTargets(magnetTargetsTop, rc.top, rc.bottom, rc.left, rc.right);
@@ -178,6 +196,18 @@ public:
             magnetTargetsTop.emplace(rc.top, rc.left, rc.right);
             magnetTargetsRight.emplace(rc.right, rc.top, rc.bottom);
             magnetTargetsBottom.emplace(rc.bottom, rc.left, rc.right);
+
+            RemoveOverlappedTargets(alignedTargetsLeft, rc.left, rc.right, rc.top, rc.bottom);
+            RemoveOverlappedTargets(alignedTargetsTop, rc.top, rc.bottom, rc.left, rc.right);
+            RemoveOverlappedTargets(alignedTargetsRight, rc.left, rc.right, rc.top, rc.bottom);
+            RemoveOverlappedTargets(alignedTargetsBottom, rc.top, rc.bottom, rc.left, rc.right);
+
+            if (it->includeInAligned) {
+                alignedTargetsLeft.emplace(rc.left, rc.top, rc.bottom);
+                alignedTargetsTop.emplace(rc.top, rc.left, rc.right);
+                alignedTargetsRight.emplace(rc.right, rc.top, rc.bottom);
+                alignedTargetsBottom.emplace(rc.bottom, rc.left, rc.right);
+            }
         }
 
         EnumDisplayMonitors(nullptr, nullptr, InitialMonitorEnumProc, (LPARAM)this);
@@ -200,20 +230,42 @@ public:
         int newX = *x;
         int newY = *y;
 
+        MONITORINFO mi = { sizeof(mi) };
+        bool hasMonitor = g_settings.snapWindowsToAlignedEdges &&
+            GetMonitorInfo(MonitorFromRect(&sourceRect, MONITOR_DEFAULTTONEAREST), &mi);
+
         long targetLeft = FindClosestTarget(magnetTargetsLeft,
             sourceRect.right, sourceRect.top, sourceRect.bottom, magnetPixels);
         long targetRight = FindClosestTarget(magnetTargetsRight,
             sourceRect.left, sourceRect.top, sourceRect.bottom, magnetPixels);
 
-        if (targetLeft != LONG_MAX && targetRight != LONG_MAX &&
-            std::abs(targetLeft - sourceRect.right) < std::abs(targetRight - sourceRect.left)) {
-            newX = targetLeft - *cx + windowBorderRect.right;
+        long bestDeltaX = LONG_MAX;
+        auto considerDeltaX = [&](long delta) {
+            if (bestDeltaX == LONG_MAX || std::abs(delta) < std::abs(bestDeltaX)) {
+                bestDeltaX = delta;
+            }
+        };
+
+        if (targetLeft != LONG_MAX) {
+            considerDeltaX(targetLeft - sourceRect.right);
         }
-        else if (targetRight != LONG_MAX) {
-            newX = targetRight - windowBorderRect.left;
+        if (targetRight != LONG_MAX) {
+            considerDeltaX(targetRight - sourceRect.left);
         }
-        else if (targetLeft != LONG_MAX) {
-            newX = targetLeft - *cx + windowBorderRect.right;
+        if (hasMonitor) {
+            long alignLeft = FindClosestAlignedTarget(alignedTargetsLeft,
+                sourceRect.left, mi.rcMonitor, true, magnetPixels);
+            long alignRight = FindClosestAlignedTarget(alignedTargetsRight,
+                sourceRect.right, mi.rcMonitor, true, magnetPixels);
+            if (alignLeft != LONG_MAX) {
+                considerDeltaX(alignLeft - sourceRect.left);
+            }
+            if (alignRight != LONG_MAX) {
+                considerDeltaX(alignRight - sourceRect.right);
+            }
+        }
+        if (bestDeltaX != LONG_MAX) {
+            newX = *x + bestDeltaX;
         }
 
         long targetTop = FindClosestTarget(magnetTargetsTop,
@@ -221,15 +273,33 @@ public:
         long targetBottom = FindClosestTarget(magnetTargetsBottom,
             sourceRect.top, sourceRect.left, sourceRect.right, magnetPixels);
 
-        if (targetTop != LONG_MAX && targetBottom != LONG_MAX &&
-            std::abs(targetTop - sourceRect.bottom) < std::abs(targetBottom - sourceRect.top)) {
-            newY = targetTop - *cy + windowBorderRect.bottom;
+        long bestDeltaY = LONG_MAX;
+        auto considerDeltaY = [&](long delta) {
+            if (bestDeltaY == LONG_MAX || std::abs(delta) < std::abs(bestDeltaY)) {
+                bestDeltaY = delta;
+            }
+        };
+
+        if (targetTop != LONG_MAX) {
+            considerDeltaY(targetTop - sourceRect.bottom);
         }
-        else if (targetBottom != LONG_MAX) {
-            newY = targetBottom - windowBorderRect.top;
+        if (targetBottom != LONG_MAX) {
+            considerDeltaY(targetBottom - sourceRect.top);
         }
-        else if (targetTop != LONG_MAX) {
-            newY = targetTop - *cy + windowBorderRect.bottom;
+        if (hasMonitor) {
+            long alignTop = FindClosestAlignedTarget(alignedTargetsTop,
+                sourceRect.top, mi.rcMonitor, false, magnetPixels);
+            long alignBottom = FindClosestAlignedTarget(alignedTargetsBottom,
+                sourceRect.bottom, mi.rcMonitor, false, magnetPixels);
+            if (alignTop != LONG_MAX) {
+                considerDeltaY(alignTop - sourceRect.top);
+            }
+            if (alignBottom != LONG_MAX) {
+                considerDeltaY(alignBottom - sourceRect.bottom);
+            }
+        }
+        if (bestDeltaY != LONG_MAX) {
+            newY = *y + bestDeltaY;
         }
 
         if (newX != *x || newY != *y) {
@@ -249,16 +319,168 @@ public:
         }
     }
 
+    void MagnetResize(HWND hSourceWnd, WPARAM sizingEdge, RECT* rect,
+        bool* snappedX = nullptr, bool* snappedY = nullptr) {
+        if (snappedX) {
+            *snappedX = false;
+        }
+        if (snappedY) {
+            *snappedY = false;
+        }
+
+        if (IsSnappingTemporarilyDisabled()) {
+            return;
+        }
+
+        CalculateMetrics(hSourceWnd);
+
+        bool dragLeft = sizingEdge == WMSZ_LEFT || sizingEdge == WMSZ_TOPLEFT || sizingEdge == WMSZ_BOTTOMLEFT;
+        bool dragRight = sizingEdge == WMSZ_RIGHT || sizingEdge == WMSZ_TOPRIGHT || sizingEdge == WMSZ_BOTTOMRIGHT;
+        bool dragTop = sizingEdge == WMSZ_TOP || sizingEdge == WMSZ_TOPLEFT || sizingEdge == WMSZ_TOPRIGHT;
+        bool dragBottom = sizingEdge == WMSZ_BOTTOM || sizingEdge == WMSZ_BOTTOMLEFT || sizingEdge == WMSZ_BOTTOMRIGHT;
+
+        if (!dragLeft && !dragRight && !dragTop && !dragBottom) {
+            return;
+        }
+
+        RECT sourceRect = {
+            rect->left + windowBorderRect.left,
+            rect->top + windowBorderRect.top,
+            rect->right - windowBorderRect.right,
+            rect->bottom - windowBorderRect.bottom
+        };
+
+        MONITORINFO mi = { sizeof(mi) };
+        bool hasMonitor = g_settings.snapWindowsToAlignedEdges &&
+            GetMonitorInfo(MonitorFromRect(&sourceRect, MONITOR_DEFAULTTONEAREST), &mi);
+
+        RECT newRect = *rect;
+
+        auto pickCloser = [](long source, long candA, long candB) {
+            if (candA == LONG_MAX) return candB;
+            if (candB == LONG_MAX) return candA;
+            return (std::abs(source - candA) <= std::abs(source - candB)) ? candA : candB;
+        };
+
+        if (dragLeft) {
+            long targetRight = FindClosestTarget(magnetTargetsRight,
+                sourceRect.left, sourceRect.top, sourceRect.bottom, magnetPixels);
+            long alignLeft = hasMonitor
+                ? FindClosestAlignedTarget(alignedTargetsLeft, sourceRect.left, mi.rcMonitor, true, magnetPixels)
+                : LONG_MAX;
+            long bestTarget = pickCloser(sourceRect.left, targetRight, alignLeft);
+            if (bestTarget != LONG_MAX) {
+                long candidateLeft = bestTarget - windowBorderRect.left;
+                long newWidth = rect->right - candidateLeft;
+                if (newWidth >= windowMinMaxInfo.ptMinTrackSize.x &&
+                    newWidth <= windowMinMaxInfo.ptMaxTrackSize.x) {
+                    newRect.left = candidateLeft;
+                    if (snappedX) {
+                        *snappedX = true;
+                    }
+                }
+            }
+        }
+        else if (dragRight) {
+            long targetLeft = FindClosestTarget(magnetTargetsLeft,
+                sourceRect.right, sourceRect.top, sourceRect.bottom, magnetPixels);
+            long alignRight = hasMonitor
+                ? FindClosestAlignedTarget(alignedTargetsRight, sourceRect.right, mi.rcMonitor, true, magnetPixels)
+                : LONG_MAX;
+            long bestTarget = pickCloser(sourceRect.right, targetLeft, alignRight);
+            if (bestTarget != LONG_MAX) {
+                long candidateRight = bestTarget + windowBorderRect.right;
+                long newWidth = candidateRight - rect->left;
+                if (newWidth >= windowMinMaxInfo.ptMinTrackSize.x &&
+                    newWidth <= windowMinMaxInfo.ptMaxTrackSize.x) {
+                    newRect.right = candidateRight;
+                    if (snappedX) {
+                        *snappedX = true;
+                    }
+                }
+            }
+        }
+
+        if (dragTop) {
+            long targetBottom = FindClosestTarget(magnetTargetsBottom,
+                sourceRect.top, sourceRect.left, sourceRect.right, magnetPixels);
+            long alignTop = hasMonitor
+                ? FindClosestAlignedTarget(alignedTargetsTop, sourceRect.top, mi.rcMonitor, false, magnetPixels)
+                : LONG_MAX;
+            long bestTarget = pickCloser(sourceRect.top, targetBottom, alignTop);
+            if (bestTarget != LONG_MAX) {
+                long candidateTop = bestTarget - windowBorderRect.top;
+                long newHeight = rect->bottom - candidateTop;
+                if (newHeight >= windowMinMaxInfo.ptMinTrackSize.y &&
+                    newHeight <= windowMinMaxInfo.ptMaxTrackSize.y) {
+                    newRect.top = candidateTop;
+                    if (snappedY) {
+                        *snappedY = true;
+                    }
+                }
+            }
+        }
+        else if (dragBottom) {
+            long targetTop = FindClosestTarget(magnetTargetsTop,
+                sourceRect.bottom, sourceRect.left, sourceRect.right, magnetPixels);
+            long alignBottom = hasMonitor
+                ? FindClosestAlignedTarget(alignedTargetsBottom, sourceRect.bottom, mi.rcMonitor, false, magnetPixels)
+                : LONG_MAX;
+            long bestTarget = pickCloser(sourceRect.bottom, targetTop, alignBottom);
+            if (bestTarget != LONG_MAX) {
+                long candidateBottom = bestTarget + windowBorderRect.bottom;
+                long newHeight = candidateBottom - rect->top;
+                if (newHeight >= windowMinMaxInfo.ptMinTrackSize.y &&
+                    newHeight <= windowMinMaxInfo.ptMaxTrackSize.y) {
+                    newRect.bottom = candidateBottom;
+                    if (snappedY) {
+                        *snappedY = true;
+                    }
+                }
+            }
+        }
+
+        if (!EqualRect(&newRect, rect)) {
+            if (dragTop) {
+                // Make sure the title bar stays within a work area, otherwise
+                // the window might become undraggable.
+                RECT titleRect = {
+                    newRect.left + windowBorderRect.left,
+                    newRect.top + windowBorderRect.top,
+                    newRect.right - windowBorderRect.right,
+                    newRect.top + windowBorderRect.top + 1
+                };
+                if (!IsRectInWorkArea(titleRect)) {
+                    newRect.top = rect->top;
+                    if (snappedY) {
+                        *snappedY = false;
+                    }
+                }
+            }
+
+            *rect = newRect;
+        }
+    }
+
+    const MINMAXINFO& GetMinMaxInfo() const {
+        return windowMinMaxInfo;
+    }
+
 private:
     UINT windowDpi = -1;
     bool windowMaximized = false;
     RECT windowBorderRect{};
+    MINMAXINFO windowMinMaxInfo{};
 
     int magnetPixels;
     std::set<std::tuple<long, long, long>> magnetTargetsLeft;
     std::set<std::tuple<long, long, long>> magnetTargetsTop;
     std::set<std::tuple<long, long, long>> magnetTargetsRight;
     std::set<std::tuple<long, long, long>> magnetTargetsBottom;
+    std::set<std::tuple<long, long, long>> alignedTargetsLeft;
+    std::set<std::tuple<long, long, long>> alignedTargetsTop;
+    std::set<std::tuple<long, long, long>> alignedTargetsRight;
+    std::set<std::tuple<long, long, long>> alignedTargetsBottom;
 
     void CalculateMetrics(HWND hTargetWnd) {
         UINT prevWindowDpi = windowDpi;
@@ -279,15 +501,39 @@ private:
             windowBorderRect.bottom = rect.bottom - frame.bottom;
         }
 
+        windowMinMaxInfo = {};
+        windowMinMaxInfo.ptMinTrackSize.x = GetSystemMetrics(SM_CXMINTRACK);
+        windowMinMaxInfo.ptMinTrackSize.y = GetSystemMetrics(SM_CYMINTRACK);
+        windowMinMaxInfo.ptMaxTrackSize.x = GetSystemMetrics(SM_CXMAXTRACK);
+        windowMinMaxInfo.ptMaxTrackSize.y = GetSystemMetrics(SM_CYMAXTRACK);
+        SendMessage(hTargetWnd, WM_GETMINMAXINFO, 0, (LPARAM)&windowMinMaxInfo);
+        if (windowMinMaxInfo.ptMinTrackSize.x < 1) {
+            windowMinMaxInfo.ptMinTrackSize.x = 1;
+        }
+        if (windowMinMaxInfo.ptMinTrackSize.y < 1) {
+            windowMinMaxInfo.ptMinTrackSize.y = 1;
+        }
+        if (windowMinMaxInfo.ptMaxTrackSize.x <= 0) {
+            windowMinMaxInfo.ptMaxTrackSize.x = LONG_MAX;
+        }
+        if (windowMinMaxInfo.ptMaxTrackSize.y <= 0) {
+            windowMinMaxInfo.ptMaxTrackSize.y = LONG_MAX;
+        }
+
         magnetPixels = g_settings.snapWindowsDistance;
         if (windowDpi) {
             magnetPixels = MulDiv(magnetPixels, windowDpi, 96);
         }
     }
 
+    struct TargetRect {
+        RECT rc;
+        bool includeInAligned;
+    };
+
     struct InitialWndEnumProcParam {
         HWND hTargetWnd = nullptr;
-        std::vector<RECT> windowRects;
+        std::vector<TargetRect> windowRects;
     };
 
     static BOOL CALLBACK InitialWndEnumProc(HWND hWnd, LPARAM lParam) {
@@ -314,7 +560,30 @@ private:
             return TRUE;
         }
 
-        param.windowRects.push_back(rc);
+        bool includeInAligned = (rc.right - rc.left) >= 16 && (rc.bottom - rc.top) >= 16;
+        if (includeInAligned) {
+            WCHAR className[64] = {};
+            if (GetClassNameW(hWnd, className, ARRAYSIZE(className)) > 0) {
+                static constexpr const WCHAR* kIgnoredAlignedClasses[] = {
+                    L"Progman",
+                    L"WorkerW",
+                    L"Shell_TrayWnd",
+                    L"Shell_SecondaryTrayWnd",
+                    L"Windows.UI.Core.CoreWindow",
+                    L"MultitaskingViewFrame",
+                    L"ForegroundStaging",
+                    L"ApplicationManager_DesktopShellWindow",
+                };
+                for (const WCHAR* ignored : kIgnoredAlignedClasses) {
+                    if (wcscmp(className, ignored) == 0) {
+                        includeInAligned = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        param.windowRects.push_back({ rc, includeInAligned });
 
         return TRUE;
     }
@@ -393,6 +662,38 @@ private:
             }
 
             if (otherAxisStart < c && otherAxisEnd > b) {
+                target = a;
+            }
+        }
+
+        return target;
+    }
+
+    static long FindClosestAlignedTarget(const std::set<std::tuple<long, long, long>>& alignedTargets,
+        long source, const RECT& monitorRect, bool isVerticalEdge, int magnetPixels) {
+        long target = LONG_MAX;
+
+        long iterStart = source - magnetPixels;
+        long iterEnd = source + magnetPixels;
+
+        for (auto it = alignedTargets.lower_bound({ iterStart, LONG_MIN, LONG_MIN });
+            it != alignedTargets.end();
+            ++it) {
+            auto a = std::get<0>(*it);
+            auto b = std::get<1>(*it);
+            auto c = std::get<2>(*it);
+
+            if (a > iterEnd) {
+                break;
+            }
+
+            bool onMonitor = isVerticalEdge
+                ? (a >= monitorRect.left && a <= monitorRect.right &&
+                   b < monitorRect.bottom && c > monitorRect.top)
+                : (a >= monitorRect.top && a <= monitorRect.bottom &&
+                   b < monitorRect.right && c > monitorRect.left);
+
+            if (onMonitor && (target == LONG_MAX || std::abs(source - a) < std::abs(source - target))) {
                 target = a;
             }
         }
@@ -481,6 +782,11 @@ public:
         windowMagnet.MagnetMove(hTargetWnd, x, y, cx, cy);
     }
 
+    void MagnetResize(HWND hSourceWnd, WPARAM sizingEdge, RECT* rect,
+        bool* snappedX = nullptr, bool* snappedY = nullptr) {
+        windowMagnet.MagnetResize(hSourceWnd, sizingEdge, rect, snappedX, snappedY);
+    }
+
     void ForgetLastPos() {
         lastState.reset();
     }
@@ -520,12 +826,115 @@ public:
 
     void Reset() {
         lastState.reset();
+        sizingEdge.reset();
+        snappedX = false;
+        snappedY = false;
         for (auto& snapshotItem : snapshot) {
             snapshotItem = nullptr;
         }
     }
 
+    void SetResizeSnapState(bool newSnappedX, bool newSnappedY) {
+        snappedX = newSnappedX;
+        snappedY = newSnappedY;
+    }
+
     void UpdateWithNewPos(HWND hTargetWnd, int x, int y) {
+        if (sizingEdge) {
+            Reset();
+        }
+        UpdateSnapshot(hTargetWnd, std::nullopt, RECT{ x, y, x, y });
+    }
+
+    void UpdateWithNewResize(HWND hTargetWnd, WPARAM edge, int x, int y, int cx, int cy) {
+        if (!sizingEdge || *sizingEdge != edge) {
+            Reset();
+        }
+        UpdateSnapshot(hTargetWnd, edge, RECT{ x, y, x + cx, y + cy });
+    }
+
+    bool CompleteMove(int* x, int* y, double* velocityX, double* velocityY) {
+        if (sizingEdge || !snapshot[0] || !snapshot[1]) {
+            return false;
+        }
+
+        if (GetTickCount() - snapshot[0]->tickCount >= 100) {
+            return false;
+        }
+
+        auto* winMoveLast = snapshot[0];
+        auto* winMovePrev = snapshot[2] ? snapshot[2] : snapshot[1];
+
+        int tickCountDiff = winMoveLast->tickCount - winMovePrev->tickCount;
+        if (tickCountDiff <= 0) {
+            return false;
+        }
+
+        *x = winMoveLast->rect.left;
+        *y = winMoveLast->rect.top;
+
+        // Velocity in client coordinates per second.
+        *velocityX = 1000.0 * (winMoveLast->rect.left - winMovePrev->rect.left) / tickCountDiff;
+        *velocityY = 1000.0 * (winMoveLast->rect.top - winMovePrev->rect.top) / tickCountDiff;
+
+        return true;
+    }
+
+    bool CompleteResize(WPARAM* edge, RECT* rect,
+        double* velLeft, double* velTop, double* velRight, double* velBottom) {
+        if (!sizingEdge || !snapshot[0] || !snapshot[1]) {
+            return false;
+        }
+
+        if (GetTickCount() - snapshot[0]->tickCount >= 100) {
+            return false;
+        }
+
+        auto* winMoveLast = snapshot[0];
+        auto* winMovePrev = snapshot[2] ? snapshot[2] : snapshot[1];
+
+        int tickCountDiff = winMoveLast->tickCount - winMovePrev->tickCount;
+        if (tickCountDiff <= 0) {
+            return false;
+        }
+
+        *edge = *sizingEdge;
+        *rect = winMoveLast->rect;
+
+        bool dragLeft = *edge == WMSZ_LEFT || *edge == WMSZ_TOPLEFT || *edge == WMSZ_BOTTOMLEFT;
+        bool dragRight = *edge == WMSZ_RIGHT || *edge == WMSZ_TOPRIGHT || *edge == WMSZ_BOTTOMRIGHT;
+        bool dragTop = *edge == WMSZ_TOP || *edge == WMSZ_TOPLEFT || *edge == WMSZ_TOPRIGHT;
+        bool dragBottom = *edge == WMSZ_BOTTOM || *edge == WMSZ_BOTTOMLEFT || *edge == WMSZ_BOTTOMRIGHT;
+
+        *velLeft = (dragLeft && !snappedX)
+            ? 1000.0 * (winMoveLast->rect.left - winMovePrev->rect.left) / tickCountDiff
+            : 0.0;
+        *velRight = (dragRight && !snappedX)
+            ? 1000.0 * (winMoveLast->rect.right - winMovePrev->rect.right) / tickCountDiff
+            : 0.0;
+        *velTop = (dragTop && !snappedY)
+            ? 1000.0 * (winMoveLast->rect.top - winMovePrev->rect.top) / tickCountDiff
+            : 0.0;
+        *velBottom = (dragBottom && !snappedY)
+            ? 1000.0 * (winMoveLast->rect.bottom - winMovePrev->rect.bottom) / tickCountDiff
+            : 0.0;
+
+        return *velLeft != 0.0 || *velTop != 0.0 || *velRight != 0.0 || *velBottom != 0.0;
+    }
+
+private:
+    struct WindowState {
+        bool isMinimized;
+        bool isMaximized;
+        bool isArranged;
+    };
+
+    struct MoveSnapshot {
+        DWORD tickCount;
+        RECT rect;
+    };
+
+    void UpdateSnapshot(HWND hTargetWnd, std::optional<WPARAM> edge, const RECT& rect) {
         DWORD tickCount = GetTickCount();
 
         if (snapshot[0] && tickCount - snapshot[0]->tickCount >= 100) {
@@ -542,6 +951,7 @@ public:
         }
 
         lastState = state;
+        sizingEdge = edge;
 
         if (!snapshot[0]) {
             snapshot[0] = &snapshotStorage[0];
@@ -563,48 +973,8 @@ public:
         }
 
         snapshot[0]->tickCount = tickCount;
-        snapshot[0]->x = x;
-        snapshot[0]->y = y;
+        snapshot[0]->rect = rect;
     }
-
-    bool CompleteMove(int* x, int* y, double* velocityX, double* velocityY) {
-        if (!snapshot[0] || !snapshot[1]) {
-            return false;
-        }
-
-        if (GetTickCount() - snapshot[0]->tickCount >= 100) {
-            return false;
-        }
-
-        auto* winMoveLast = snapshot[0];
-        auto* winMovePrev = snapshot[2] ? snapshot[2] : snapshot[1];
-
-        int tickCountDiff = winMoveLast->tickCount - winMovePrev->tickCount;
-        if (tickCountDiff <= 0) {
-            return false;
-        }
-
-        *x = winMoveLast->x;
-        *y = winMoveLast->y;
-
-        // Velocity in client coordinates per second.
-        *velocityX = 1000.0 * (winMoveLast->x - winMovePrev->x) / tickCountDiff;
-        *velocityY = 1000.0 * (winMoveLast->y - winMovePrev->y) / tickCountDiff;
-
-        return true;
-    }
-
-private:
-    struct WindowState {
-        bool isMinimized;
-        bool isMaximized;
-        bool isArranged;
-    };
-
-    struct MoveSnapshot {
-        DWORD tickCount;
-        int x, y;
-    };
 
     static WindowState GetWindowState(HWND hTargetWnd) {
         return WindowState{
@@ -615,17 +985,40 @@ private:
     }
 
     std::optional<WindowState> lastState;
+    std::optional<WPARAM> sizingEdge;
+    bool snappedX = false;
+    bool snappedY = false;
     MoveSnapshot snapshotStorage[3];
     MoveSnapshot* snapshot[3]{};
 };
 
 struct WindowSlideTimer {
 public:
-    WindowSlideTimer(TIMERPROC proc, int cursorX, int cursorY, int x, int y, double velocityX, double velocityY, std::optional<WindowMagnet> windowMagnet) :
-        cursorPoint{ cursorX, cursorY }, x((double)x), y((double)y), velocityX(velocityX), velocityY(velocityY), windowMagnet(std::move(windowMagnet)) {
+    WindowSlideTimer(TIMERPROC proc, int cursorX, int cursorY, int x, int y,
+        double velocityX, double velocityY, std::optional<WindowMagnet> windowMagnet) :
+        isSizing(false), cursorPoint{ cursorX, cursorY },
+        x((double)x), y((double)y), velocityX(velocityX), velocityY(velocityY),
+        windowMagnet(std::move(windowMagnet)) {
         timerId = SetTimer(nullptr, 0, 10, proc);
 
         HMONITOR monitor = MonitorFromPoint(cursorPoint, MONITOR_DEFAULTTONEAREST);
+
+        MONITORINFO monitorInfo = { sizeof(monitorInfo) };
+        GetMonitorInfo(monitor, &monitorInfo);
+        CopyRect(&workArea, &monitorInfo.rcWork);
+    }
+
+    WindowSlideTimer(TIMERPROC proc, WPARAM sizingEdge, RECT rect,
+        double velLeft, double velTop, double velRight, double velBottom,
+        std::optional<WindowMagnet> windowMagnet) :
+        isSizing(true), sizingEdge(sizingEdge),
+        left((double)rect.left), top((double)rect.top),
+        right((double)rect.right), bottom((double)rect.bottom),
+        velLeft(velLeft), velTop(velTop), velRight(velRight), velBottom(velBottom),
+        windowMagnet(std::move(windowMagnet)) {
+        timerId = SetTimer(nullptr, 0, 10, proc);
+
+        HMONITOR monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
 
         MONITORINFO monitorInfo = { sizeof(monitorInfo) };
         GetMonitorInfo(monitor, &monitorInfo);
@@ -646,6 +1039,10 @@ public:
     }
 
     bool SlideNextFrame(HWND hWnd) {
+        if (isSizing) {
+            return SlideNextResizeFrame(hWnd);
+        }
+
         RECT rect;
         GetWindowRect(hWnd, &rect);
         if (frame != 0) {
@@ -712,15 +1109,7 @@ public:
             }
         }
 
-        int slidingAnimationSlowdown = g_settings.slidingAnimationSlowdown;
-        if (slidingAnimationSlowdown < 1) {
-            slidingAnimationSlowdown = 1;
-        }
-        else if (slidingAnimationSlowdown > 99) {
-            slidingAnimationSlowdown = 99;
-        }
-
-        double slowdownMultiplier = (100 - g_settings.slidingAnimationSlowdown) / 100.0;
+        double slowdownMultiplier = GetSlowdownMultiplier();
 
         velocityX *= slowdownMultiplier;
         velocityY *= slowdownMultiplier;
@@ -758,13 +1147,173 @@ public:
     }
 
 private:
+    static double GetSlowdownMultiplier() {
+        int slidingAnimationSlowdown = g_settings.slidingAnimationSlowdown;
+        if (slidingAnimationSlowdown < 1) {
+            slidingAnimationSlowdown = 1;
+        }
+        else if (slidingAnimationSlowdown > 99) {
+            slidingAnimationSlowdown = 99;
+        }
+        return (100 - slidingAnimationSlowdown) / 100.0;
+    }
+
+    bool SlideNextResizeFrame(HWND hWnd) {
+        RECT rect;
+        GetWindowRect(hWnd, &rect);
+        if (frame != 0) {
+            // If the window's position or size changed externally, stop timer.
+            if (
+                lastX != rect.left ||
+                lastY != rect.top ||
+                lastCx != rect.right - rect.left ||
+                lastCy != rect.bottom - rect.top
+            ) {
+                return false;
+            }
+        }
+
+        bool dragLeft = sizingEdge == WMSZ_LEFT || sizingEdge == WMSZ_TOPLEFT || sizingEdge == WMSZ_BOTTOMLEFT;
+        bool dragRight = sizingEdge == WMSZ_RIGHT || sizingEdge == WMSZ_TOPRIGHT || sizingEdge == WMSZ_BOTTOMRIGHT;
+        bool dragTop = sizingEdge == WMSZ_TOP || sizingEdge == WMSZ_TOPLEFT || sizingEdge == WMSZ_TOPRIGHT;
+        bool dragBottom = sizingEdge == WMSZ_BOTTOM || sizingEdge == WMSZ_BOTTOMLEFT || sizingEdge == WMSZ_BOTTOMRIGHT;
+
+        long prevLeft = std::lround(left);
+        long prevTop = std::lround(top);
+        long prevRight = std::lround(right);
+        long prevBottom = std::lround(bottom);
+
+        // The default timer resolution on Windows is 15.6 ms.
+        constexpr double ticksPerSec = 1000.0 / 15.6;
+        if (dragLeft) {
+            left += velLeft / ticksPerSec;
+        }
+        if (dragTop) {
+            top += velTop / ticksPerSec;
+        }
+        if (dragRight) {
+            right += velRight / ticksPerSec;
+        }
+        if (dragBottom) {
+            bottom += velBottom / ticksPerSec;
+        }
+
+        RECT targetRect = {
+            std::lround(left),
+            std::lround(top),
+            std::lround(right),
+            std::lround(bottom)
+        };
+
+        if (targetRect.left == prevLeft && targetRect.top == prevTop &&
+            targetRect.right == prevRight && targetRect.bottom == prevBottom) {
+            return false;
+        }
+
+        double slowdownMultiplier = GetSlowdownMultiplier();
+        velLeft *= slowdownMultiplier;
+        velTop *= slowdownMultiplier;
+        velRight *= slowdownMultiplier;
+        velBottom *= slowdownMultiplier;
+
+        long minW = GetSystemMetrics(SM_CXMINTRACK);
+        long minH = GetSystemMetrics(SM_CYMINTRACK);
+        long maxW = LONG_MAX;
+        long maxH = LONG_MAX;
+        if (windowMagnet) {
+            const auto& mmi = windowMagnet->GetMinMaxInfo();
+            minW = mmi.ptMinTrackSize.x;
+            minH = mmi.ptMinTrackSize.y;
+            maxW = mmi.ptMaxTrackSize.x;
+            maxH = mmi.ptMaxTrackSize.y;
+        }
+
+        if (dragLeft) {
+            long clampedW = std::clamp(targetRect.right - targetRect.left, minW, maxW);
+            targetRect.left = targetRect.right - clampedW;
+        }
+        if (dragRight) {
+            long clampedW = std::clamp(targetRect.right - targetRect.left, minW, maxW);
+            targetRect.right = targetRect.left + clampedW;
+        }
+        if (dragTop) {
+            long clampedH = std::clamp(targetRect.bottom - targetRect.top, minH, maxH);
+            targetRect.top = targetRect.bottom - clampedH;
+        }
+        if (dragBottom) {
+            long clampedH = std::clamp(targetRect.bottom - targetRect.top, minH, maxH);
+            targetRect.bottom = targetRect.top + clampedH;
+        }
+
+        if (windowMagnet) {
+            bool snappedX = false;
+            bool snappedY = false;
+            windowMagnet->MagnetResize(hWnd, sizingEdge, &targetRect, &snappedX, &snappedY);
+
+            if (snappedX) {
+                left = (double)targetRect.left;
+                right = (double)targetRect.right;
+                velLeft = 0.0;
+                velRight = 0.0;
+            }
+            if (snappedY) {
+                top = (double)targetRect.top;
+                bottom = (double)targetRect.bottom;
+                velTop = 0.0;
+                velBottom = 0.0;
+            }
+        }
+
+        SetWindowPos(hWnd, nullptr,
+            targetRect.left,
+            targetRect.top,
+            targetRect.right - targetRect.left,
+            targetRect.bottom - targetRect.top,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+
+        RECT actualRect;
+        if (!GetWindowRect(hWnd, &actualRect)) {
+            return false;
+        }
+
+        if (dragLeft && actualRect.left != targetRect.left) {
+            left = (double)actualRect.left;
+            velLeft = 0.0;
+        }
+        if (dragTop && actualRect.top != targetRect.top) {
+            top = (double)actualRect.top;
+            velTop = 0.0;
+        }
+        if (dragRight && actualRect.right != targetRect.right) {
+            right = (double)actualRect.right;
+            velRight = 0.0;
+        }
+        if (dragBottom && actualRect.bottom != targetRect.bottom) {
+            bottom = (double)actualRect.bottom;
+            velBottom = 0.0;
+        }
+
+        lastX = actualRect.left;
+        lastY = actualRect.top;
+        lastCx = actualRect.right - actualRect.left;
+        lastCy = actualRect.bottom - actualRect.top;
+
+        frame++;
+        return frame < 50 &&
+            (velLeft != 0.0 || velTop != 0.0 || velRight != 0.0 || velBottom != 0.0);
+    }
+
     UINT_PTR timerId;
     int frame = 0;
-    POINT cursorPoint;
-    RECT workArea;
-    double x, y;
-    double velocityX, velocityY;
-    int lastX, lastY, lastCx, lastCy;
+    bool isSizing = false;
+    WPARAM sizingEdge = 0;
+    POINT cursorPoint{};
+    RECT workArea{};
+    double x = 0.0, y = 0.0;
+    double velocityX = 0.0, velocityY = 0.0;
+    double left = 0.0, top = 0.0, right = 0.0, bottom = 0.0;
+    double velLeft = 0.0, velTop = 0.0, velRight = 0.0, velBottom = 0.0;
+    int lastX = 0, lastY = 0, lastCx = 0, lastCy = 0;
     std::optional<WindowMagnet> windowMagnet;
 };
 
@@ -772,6 +1321,7 @@ std::atomic<bool> g_uninitializing;
 std::atomic<int> g_hookRefCount;
 thread_local std::unordered_map<HWND, WindowMoving> g_winMoving;
 thread_local std::unordered_map<HWND, WindowMove> g_winMove;
+thread_local std::unordered_map<HWND, WPARAM> g_winSizingEdge;
 thread_local std::unordered_map<HWND, WindowSlideTimer> g_winSlideTimers;
 
 UINT g_unsubclassRegisteredMessage = RegisterWindowMessage(
@@ -842,19 +1392,40 @@ void CALLBACK WindowSlideTimerProc(HWND hWnd, UINT uMsg, UINT_PTR idTimer, DWORD
 void OnEnterSizeMove(HWND hWnd)
 {
     KillWindowSlideTimer(hWnd);
+    g_winSizingEdge.erase(hWnd);
 
     if (g_settings.snapWindowsWhenDragging) {
         g_winMoving.try_emplace(hWnd, hWnd);
     }
 
-    if (g_settings.slidingAnimation) {
+    if (g_settings.slidingAnimation || g_settings.slidingAnimationWhenResizing) {
         g_winMove.try_emplace(hWnd);
+    }
+}
+
+void OnSizing(HWND hWnd, WPARAM sizingEdge, RECT* rect)
+{
+    g_winSizingEdge[hWnd] = sizingEdge;
+
+    bool snappedX = false;
+    bool snappedY = false;
+
+    if (g_settings.snapWindowsWhenResizing) {
+        auto [winMovingIt, _] = g_winMoving.try_emplace(hWnd, hWnd);
+        winMovingIt->second.MagnetResize(hWnd, sizingEdge, rect, &snappedX, &snappedY);
+    }
+
+    auto winMoveIt = g_winMove.find(hWnd);
+    if (winMoveIt != g_winMove.end()) {
+        winMoveIt->second.SetResizeSnapState(snappedX, snappedY);
     }
 }
 
 void OnExitSizeMove(HWND hWnd)
 {
     bool unsubclass = true;
+    g_winSizingEdge.erase(hWnd);
+
     auto winMovingIt = g_winMoving.find(hWnd);
     auto winMoveIt = g_winMove.find(hWnd);
 
@@ -863,7 +1434,11 @@ void OnExitSizeMove(HWND hWnd)
 
         int x, y;
         double velocityX, velocityY;
-        if (windowMove.CompleteMove(&x, &y, &velocityX, &velocityY)) {
+        WPARAM sizingEdge;
+        RECT resizeRect;
+        double velLeft, velTop, velRight, velBottom;
+
+        if (g_settings.slidingAnimation && windowMove.CompleteMove(&x, &y, &velocityX, &velocityY)) {
             DWORD messagePos = GetMessagePos();
 
             g_winSlideTimers.try_emplace(hWnd,
@@ -874,6 +1449,24 @@ void OnExitSizeMove(HWND hWnd)
                 y,
                 velocityX,
                 velocityY,
+                !g_settings.snapWindowsWhenSliding
+                    ? std::nullopt
+                    : std::optional(winMovingIt != g_winMoving.end()
+                        ? std::move(winMovingIt->second.GetWindowMagnet())
+                        : WindowMagnet(hWnd)));
+
+            unsubclass = false;
+        }
+        else if (g_settings.slidingAnimationWhenResizing &&
+            windowMove.CompleteResize(&sizingEdge, &resizeRect, &velLeft, &velTop, &velRight, &velBottom)) {
+            g_winSlideTimers.try_emplace(hWnd,
+                WindowSlideTimerProc,
+                sizingEdge,
+                resizeRect,
+                velLeft,
+                velTop,
+                velRight,
+                velBottom,
                 !g_settings.snapWindowsWhenSliding
                     ? std::nullopt
                     : std::optional(winMovingIt != g_winMoving.end()
@@ -924,7 +1517,7 @@ void OnWindowPosChanging(HWND hWnd, WINDOWPOS* windowPos)
     }
 
     auto& windowMoving = it->second;
-    if (posChanged && !sizeChanged) {
+    if (posChanged && !sizeChanged && g_settings.snapWindowsWhenDragging) {
         windowMoving.PreProcessPos(hWnd, &x, &y, &cx, &cy);
 
         if (!(windowPos->flags & SWP_NOMOVE)) {
@@ -938,7 +1531,6 @@ void OnWindowPosChanging(HWND hWnd, WINDOWPOS* windowPos)
         }
     }
     else {
-        // Maybe support resize one day...
         windowMoving.ForgetLastPos();
     }
 }
@@ -960,6 +1552,36 @@ void OnWindowPosChanged(HWND hWnd, const WINDOWPOS* windowPos)
     }
 
     auto& windowMove = it->second;
+
+    auto sizingEdgeIt = g_winSizingEdge.find(hWnd);
+    if (sizingEdgeIt != g_winSizingEdge.end()) {
+        if ((windowPos->flags & SWP_NOMOVE) && (windowPos->flags & SWP_NOSIZE)) {
+            return;
+        }
+
+        int x = windowPos->x;
+        int y = windowPos->y;
+        int cx = windowPos->cx;
+        int cy = windowPos->cy;
+        if ((windowPos->flags & SWP_NOMOVE) || (windowPos->flags & SWP_NOSIZE)) {
+            RECT rc;
+            if (!GetWindowRect(hWnd, &rc)) {
+                windowMove.Reset();
+                return;
+            }
+            if (windowPos->flags & SWP_NOMOVE) {
+                x = rc.left;
+                y = rc.top;
+            }
+            if (windowPos->flags & SWP_NOSIZE) {
+                cx = rc.right - rc.left;
+                cy = rc.bottom - rc.top;
+            }
+        }
+
+        windowMove.UpdateWithNewResize(hWnd, sizingEdgeIt->second, x, y, cx, cy);
+        return;
+    }
 
     if ((windowPos->flags & SWP_NOMOVE) || !(windowPos->flags & SWP_NOSIZE)) {
         // Somethings that's not a move happened, reset.
@@ -992,6 +1614,7 @@ void OnSysCommand(HWND hWnd, WPARAM command)
 
 void OnNcDestroy(HWND hWnd)
 {
+    g_winSizingEdge.erase(hWnd);
     KillWindowSlideTimer(hWnd);
     UnsubclassWindow(hWnd);
 }
@@ -1003,6 +1626,12 @@ LRESULT CALLBACK SubclassWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPa
     switch (uMsg) {
     case WM_ENTERSIZEMOVE:
         OnEnterSizeMove(hWnd);
+        break;
+
+    case WM_SIZING:
+        if (lParam) {
+            OnSizing(hWnd, wParam, (RECT*)lParam);
+        }
         break;
 
     case WM_EXITSIZEMOVE:
@@ -1027,6 +1656,7 @@ LRESULT CALLBACK SubclassWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPa
 
     default:
         if (uMsg == g_unsubclassRegisteredMessage) {
+            g_winSizingEdge.erase(hWnd);
             KillWindowSlideTimer(hWnd);
             RemoveWindowSubclass(hWnd, SubclassWndProc, 0);
         }
@@ -1166,11 +1796,14 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved)
 void LoadSettings()
 {
     g_settings.snapWindowsWhenDragging = Wh_GetIntSetting(L"SnapWindowsWhenDragging");
+    g_settings.snapWindowsWhenResizing = Wh_GetIntSetting(L"SnapWindowsWhenResizing");
+    g_settings.snapWindowsToAlignedEdges = Wh_GetIntSetting(L"SnapWindowsToAlignedEdges");
     g_settings.snapWindowsDistance = Wh_GetIntSetting(L"SnapWindowsDistance");
     g_settings.keysToDisableSnappingCtrl = Wh_GetIntSetting(L"KeysToDisableSnapping.Ctrl");
     g_settings.keysToDisableSnappingAlt = Wh_GetIntSetting(L"KeysToDisableSnapping.Alt");
     g_settings.keysToDisableSnappingShift = Wh_GetIntSetting(L"KeysToDisableSnapping.Shift");
     g_settings.slidingAnimation = Wh_GetIntSetting(L"SlidingAnimation");
+    g_settings.slidingAnimationWhenResizing = Wh_GetIntSetting(L"SlidingAnimationWhenResizing");
     g_settings.snapWindowsWhenSliding = Wh_GetIntSetting(L"SnapWindowsWhenSliding");
     g_settings.slidingAnimationSlowdown = Wh_GetIntSetting(L"SlidingAnimationSlowdown");
 }
@@ -1181,7 +1814,7 @@ BOOL Wh_ModInit()
 
     LoadSettings();
 
-    HMODULE hUser32 = LoadLibraryEx(L"user32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE hUser32 = LoadLibrary(L"user32.dll");
     if (hUser32) {
         pGetThreadDpiAwarenessContext = (GetThreadDpiAwarenessContext_t)GetProcAddress(hUser32, "GetThreadDpiAwarenessContext");
         pSetThreadDpiAwarenessContext = (SetThreadDpiAwarenessContext_t)GetProcAddress(hUser32, "SetThreadDpiAwarenessContext");
@@ -1191,7 +1824,7 @@ BOOL Wh_ModInit()
         pIsWindowArranged = (IsWindowArranged_t)GetProcAddress(hUser32, "IsWindowArranged");
     }
 
-    HMODULE hShcore = LoadLibraryEx(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE hShcore = LoadLibrary(L"shcore.dll");
     if (hShcore) {
         pGetDpiForMonitor = (GetDpiForMonitor_t)GetProcAddress(hShcore, "GetDpiForMonitor");
     }
