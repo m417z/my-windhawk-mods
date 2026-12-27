@@ -338,6 +338,12 @@ bool IsVerticalSystemTray(FrameworkElement systemTrayFrameGrid) {
                                 L"VerticalOrientation");
 }
 
+// The layout of a vertical tray when the taskbar doesn't show labels.
+bool IsCompactSystemTray(FrameworkElement systemTrayFrameGrid) {
+    return IsCurrentVisualState(systemTrayFrameGrid, L"LayoutStates",
+                                L"VerticalCompactLayout");
+}
+
 // The size of tray icon images, and the font size of system icon glyphs.
 constexpr int kDefaultIconSize = 16;
 
@@ -800,8 +806,7 @@ bool ApplyNotifyIconsCompactLayoutPanel(
     FrameworkElement systemTrayFrameGrid,
     Controls::ItemsControl notificationAreaIcons,
     int rows) {
-    if (!IsCurrentVisualState(systemTrayFrameGrid, L"LayoutStates",
-                              L"VerticalCompactLayout")) {
+    if (!IsCompactSystemTray(systemTrayFrameGrid)) {
         return false;
     }
 
@@ -880,8 +885,14 @@ bool ApplyNotifyIconsStyle(FrameworkElement notificationAreaIcons,
             notificationAreaIcons.try_as<Controls::ItemsControl>();
         if (itemsControl &&
             ApplyNotifyIconsWrapGridColumns(itemsControl, rows, width, size)) {
-            ApplyNotifyIconsWrapGridEdgePadding(itemsControl,
-                                                itemsControl.Items().Size());
+            // The icons of the compact layout have no edge padding.
+            auto systemTrayFrameGrid =
+                FindParentByName(itemsControl, L"SystemTrayFrameGrid");
+            if (!systemTrayFrameGrid ||
+                !IsCompactSystemTray(systemTrayFrameGrid)) {
+                ApplyNotifyIconsWrapGridEdgePadding(
+                    itemsControl, itemsControl.Items().Size());
+            }
         }
     }
 
@@ -1409,34 +1420,6 @@ void WINAPI SystemTrayFrame_ApplyPositionAwareHorizontalPadding_Hook(
                                                                  itemCount);
 }
 
-// The compact layout resets the padding of the icons, which are in a single
-// column. A grid of icons is padded like in the detailed layout instead.
-using SystemTrayFrame_ResetIconViewLocalPadding_t =
-    void(WINAPI*)(void* itemsControl);
-SystemTrayFrame_ResetIconViewLocalPadding_t
-    SystemTrayFrame_ResetIconViewLocalPadding_Original;
-void WINAPI SystemTrayFrame_ResetIconViewLocalPadding_Hook(void* itemsControl) {
-    Wh_Log(L">");
-
-    if (!g_unloading && g_settings.notificationIconRows > 1) {
-        try {
-            Controls::ItemsControl itemsControlObject = nullptr;
-            winrt::copy_from_abi(itemsControlObject, *(void**)itemsControl);
-            if (itemsControlObject &&
-                itemsControlObject.Name() == L"NotificationAreaIcons" &&
-                ApplyNotifyIconsWrapGridEdgePadding(
-                    itemsControlObject, itemsControlObject.Items().Size())) {
-                return;
-            }
-        } catch (...) {
-            HRESULT hr = winrt::to_hresult();
-            Wh_Log(L"Error %08X", hr);
-        }
-    }
-
-    SystemTrayFrame_ResetIconViewLocalPadding_Original(itemsControl);
-}
-
 void ApplyOverflowStyle(FrameworkElement overflowRootGrid) {
     Controls::WrapGrid wrapGrid = nullptr;
 
@@ -1804,12 +1787,6 @@ bool HookSystemTraySymbols(HMODULE module) {
             {LR"(private: static void __cdecl winrt::SystemTray::implementation::SystemTrayFrame::ApplyPositionAwareHorizontalPadding(struct winrt::Windows::UI::Xaml::Controls::ItemsControl const &,unsigned int))"},
             &SystemTrayFrame_ApplyPositionAwareHorizontalPadding_Original,
             SystemTrayFrame_ApplyPositionAwareHorizontalPadding_Hook,
-            true,  // Only used with the native vertical taskbar.
-        },
-        {
-            {LR"(private: static void __cdecl winrt::SystemTray::implementation::SystemTrayFrame::ResetIconViewLocalPadding(struct winrt::Windows::UI::Xaml::Controls::ItemsControl const &))"},
-            &SystemTrayFrame_ResetIconViewLocalPadding_Original,
-            SystemTrayFrame_ResetIconViewLocalPadding_Hook,
             true,  // Only used with the native vertical taskbar.
         },
     };
