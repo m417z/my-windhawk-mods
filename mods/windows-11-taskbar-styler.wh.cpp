@@ -20634,6 +20634,31 @@ struct Styler {
                _wcsicmp(className, L"Shell_SecondaryTrayWnd") == 0;
     }
 
+    // Whether most of the taskbar is outside its monitor, as when it's
+    // auto-hidden, which leaves only a thin strip at the screen edge.
+    static bool IsTaskbarMostlyOffMonitor(HWND hTaskbarWnd,
+                                          RECT const& taskbarRect) {
+        // MonitorFromWindow returns the adjacent monitor if the taskbar hides
+        // into it.
+        HMONITOR monitor = (HMONITOR)GetProp(hTaskbarWnd, L"TaskbarMonitor");
+        if (!monitor) {
+            monitor = MonitorFromWindow(hTaskbarWnd, MONITOR_DEFAULTTONEAREST);
+        }
+
+        MONITORINFO monitorInfo{.cbSize = sizeof(monitorInfo)};
+        if (!GetMonitorInfo(monitor, &monitorInfo)) {
+            return false;
+        }
+
+        auto area = [](RECT const& rect) {
+            return (rect.right - rect.left) * (rect.bottom - rect.top);
+        };
+
+        RECT visibleRect;
+        IntersectRect(&visibleRect, &taskbarRect, &monitorInfo.rcMonitor);
+        return area(visibleRect) < area(taskbarRect) / 4;
+    }
+
     // The repeater item that holds the system tray. On some builds, the tray is
     // an item of a repeater inside the taskbar frame. Null when the tray isn't
     // inside the frame.
@@ -21115,6 +21140,23 @@ struct Styler {
                        (DWORD)(ULONG_PTR)topLevelWnd);
                 return;
             }
+        }
+
+        // Hovering the strip that an auto-hidden taskbar leaves at the screen
+        // edge reveals it, so keep the whole strip hoverable. The region is
+        // applied again when the taskbar slides back.
+        if (IsTaskbarMostlyOffMonitor(topLevelWnd, tlRect)) {
+            if (rgnIsOurs) {
+                Wh_Log(L"Removing region from hidden %08X",
+                       (DWORD)(ULONG_PTR)topLevelWnd);
+                g_applyingClickThroughRegion = true;
+                BOOL removed = SetWindowRgn(topLevelWnd, nullptr, TRUE);
+                g_applyingClickThroughRegion = false;
+                if (removed) {
+                    g_clickThroughAppliedRgnBoxes.erase(topLevelWnd);
+                }
+            }
+            return;
         }
 
         // Skip the redundant SetWindowRgn (and the redraw it forces) only when
