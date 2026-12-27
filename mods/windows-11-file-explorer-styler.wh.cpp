@@ -13150,6 +13150,13 @@ BackgroundTranslucentEffect GetEffectiveBackgroundTranslucentEffect() {
         g_themeBackgroundTranslucentEffect);
 }
 
+bool IsEntireWindowEffectConfigured() {
+    return g_settings.backgroundTranslucentEffectRegion ==
+               BackgroundTranslucentEffectRegion::kEntireWindow &&
+           GetEffectiveBackgroundTranslucentEffect() !=
+               BackgroundTranslucentEffect::kDefault;
+}
+
 using DwmSetWindowAttribute_t = decltype(&DwmSetWindowAttribute);
 DwmSetWindowAttribute_t DwmSetWindowAttribute_Original;
 HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND hWnd,
@@ -13249,14 +13256,15 @@ struct DCWnd {
 thread_local DCWnd g_paintingWndsForThread[8];
 thread_local size_t g_paintingWndCountForThread;
 
-// Memory DCs created by comctl32 for double buffering, with the window of the
-// DC they're compatible with. They're also drawn to outside of painting, e.g.
-// by the scroll bar fade animation.
+// Memory DCs with the window of the DC they're compatible with. They're also
+// drawn to outside of painting: comctl32 double buffers, e.g. by the scroll bar
+// fade animation, and the DC each item view keeps for its animation snapshots,
+// e.g. of expanding a group.
 struct DoubleBufferDC {
     HDC hdc;
     DCWnd wnd;
 };
-thread_local DoubleBufferDC g_doubleBufferDCsForThread[8];
+thread_local DoubleBufferDC g_doubleBufferDCsForThread[32];
 thread_local size_t g_doubleBufferDCCountForThread;
 
 // Memory DCs have no window. They're attributed to the window of their double
@@ -13624,9 +13632,10 @@ using CreateCompatibleDC_t = decltype(&CreateCompatibleDC);
 CreateCompatibleDC_t CreateCompatibleDC_Original;
 HDC WINAPI CreateCompatibleDC_Hook(HDC hdc) {
     HDC memDC = CreateCompatibleDC_Original(hdc);
-    if (!memDC || !hdc || !g_entireWindowEffectWndForThread ||
-        g_doubleBufferDCCountForThread >=
-            ARRAYSIZE(g_doubleBufferDCsForThread)) {
+
+    // The settings are checked since the first item view of a window is created
+    // before the effect is applied to the window.
+    if (!memDC || !hdc || !IsEntireWindowEffectConfigured()) {
         return memDC;
     }
 
@@ -13635,15 +13644,25 @@ HDC WINAPI CreateCompatibleDC_Hook(HDC hdc) {
         return memDC;
     }
 
-    // uxtheme reuses its buffered paint DCs for other targets, so only comctl32
-    // DCs, which are created for each use, are tracked.
-    if (!IsHookCallerFromModule(__builtin_return_address(0), L"comctl32.dll",
-                                /*logMismatches=*/false)) {
+    // uxtheme reuses its buffered paint DCs for other targets, so only callers
+    // which use the DC for a single window are tracked.
+    void* retAddress = __builtin_return_address(0);
+    bool fileExplorer = IsFileExplorerWindowPart(hWnd);
+    size_t maxCount = ARRAYSIZE(g_doubleBufferDCsForThread);
+    if (fileExplorer && IsHookCallerFromModule(retAddress, L"ExplorerFrame.dll",
+                                               /*logMismatches=*/false)) {
+        // Each open tab holds an item view DC, leave room for comctl32.
+        maxCount -= 8;
+    } else if (!IsHookCallerFromModule(retAddress, L"comctl32.dll",
+                                       /*logMismatches=*/false)) {
         return memDC;
     }
 
-    g_doubleBufferDCsForThread[g_doubleBufferDCCountForThread++] = {
-        memDC, {hWnd, IsFileExplorerWindowPart(hWnd)}};
+    if (g_doubleBufferDCCountForThread < maxCount) {
+        g_doubleBufferDCsForThread[g_doubleBufferDCCountForThread++] = {
+            memDC, {hWnd, fileExplorer}};
+    }
+
     return memDC;
 }
 
@@ -14638,6 +14657,23 @@ void TriggerWindowCompositionUpdate(HWND hWnd) {
     };
     SendMessage(hWnd, WM_WINDOWPOSCHANGED, 0, (LPARAM)&windowPos);
     SendMessage(hWnd, WM_DWMCOMPOSITIONCHANGED, 0, 0);
+
+    // Have the item views recreate their animation DC, which is identified by
+    // the CreateCompatibleDC hook.
+    if (g_entireWindowEffectWndForThread) {
+        EnumChildWindows(
+            hWnd,
+            [](HWND hChildWnd, LPARAM) -> BOOL {
+                WCHAR className[16];
+                if (GetClassName(hChildWnd, className, ARRAYSIZE(className)) &&
+                    _wcsicmp(className, L"DirectUIHWND") == 0) {
+                    SendMessage(hChildWnd, WM_SETTINGCHANGE,
+                                SPI_SETCLIENTAREAANIMATION, 0);
+                }
+                return TRUE;
+            },
+            0);
+    }
 
     // Repaint the content, which is rendered differently with the effect
     // extended to the entire window.
