@@ -950,7 +950,7 @@ void OnWindowPosChanged(HWND hWnd, const WINDOWPOS* windowPos)
         // SWP_STATECHANGED is set when the state changes, e.g. the window is
         // maximized.
         // 0x00300000 is set when the window is snapped, e.g. with Win+left.
-        if ((windowPos->flags & SWP_STATECHANGED) || (windowPos->flags & 0x00300000)) {
+        if (windowPos->flags & (SWP_STATECHANGED | 0x00300000)) {
             if (KillWindowSlideTimer(hWnd)) {
                 UnsubclassWindow(hWnd);
             }
