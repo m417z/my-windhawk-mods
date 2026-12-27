@@ -35,6 +35,8 @@ Features:
   custom regions along the taskbar.
 * **Scroll anywhere**: Hold a configurable combination of modifier keys to
   control the volume by scrolling anywhere on screen.
+* **Screen edge scrolling**: Optionally scroll along any outer screen edge
+  (top, bottom, left, or right) to control the volume.
 * **Full screen scrolling**: Scroll at the taskbar position to control the
   volume even when a full screen window covers the taskbar.
 * **Middle click to mute**: Middle click the volume tray icon to toggle mute.
@@ -109,6 +111,21 @@ issue](https://tweaker.userecho.com/topics/826-scroll-on-trackpadtouchpad-doesnt
     volume by scrolling the mouse wheel anywhere on the screen. Note that
     scrolling won't work when the foreground window is of an elevated process
     (such as Windhawk or Task Manager).
+- screenEdgeScrolling:
+  - top: false
+  - bottom: false
+  - left: false
+  - right: false
+  - edgeThickness: 4
+    $name: Edge thickness (px)
+  - disableInFullscreen: true
+    $name: Disable in fullscreen apps
+  $name: Screen edge scrolling
+  $description: >-
+    Control the system volume by scrolling the mouse wheel along any enabled
+    outer screen edge (multi-monitor aware; inner edges shared between monitors
+    are ignored). Note that scrolling won't work when the cursor is over an
+    elevated window.
 - fullScreenScrolling: disabled
   $name: Full screen scrolling
   $description: >-
@@ -202,6 +219,14 @@ struct {
         bool alt;
         bool win;
     } scrollAnywhereKeys;
+    struct {
+        bool top;
+        bool bottom;
+        bool left;
+        bool right;
+        int edgeThickness;
+        bool disableInFullscreen;
+    } screenEdgeScrolling;
     FullScreenScrolling fullScreenScrolling;
     bool noAutomaticMuteToggle;
     int volumeChangeStep;
@@ -2394,6 +2419,18 @@ void LoadSettings() {
         Wh_GetIntSetting(L"scrollAnywhereKeys.alt");
     g_settings.scrollAnywhereKeys.win =
         Wh_GetIntSetting(L"scrollAnywhereKeys.win");
+    g_settings.screenEdgeScrolling.top =
+        Wh_GetIntSetting(L"screenEdgeScrolling.top");
+    g_settings.screenEdgeScrolling.bottom =
+        Wh_GetIntSetting(L"screenEdgeScrolling.bottom");
+    g_settings.screenEdgeScrolling.left =
+        Wh_GetIntSetting(L"screenEdgeScrolling.left");
+    g_settings.screenEdgeScrolling.right =
+        Wh_GetIntSetting(L"screenEdgeScrolling.right");
+    g_settings.screenEdgeScrolling.edgeThickness = std::clamp(
+        Wh_GetIntSetting(L"screenEdgeScrolling.edgeThickness"), 1, 64);
+    g_settings.screenEdgeScrolling.disableInFullscreen =
+        Wh_GetIntSetting(L"screenEdgeScrolling.disableInFullscreen");
 
     PCWSTR fullScreenScrolling = Wh_GetStringSetting(L"fullScreenScrolling");
     g_settings.fullScreenScrolling = FullScreenScrolling::disabled;
@@ -2582,8 +2619,91 @@ bool IsScrollAnywhereEnabled() {
            g_settings.scrollAnywhereKeys.win;
 }
 
+bool IsScreenEdgeScrollingEnabled() {
+    return g_settings.screenEdgeScrolling.top ||
+           g_settings.screenEdgeScrolling.bottom ||
+           g_settings.screenEdgeScrolling.left ||
+           g_settings.screenEdgeScrolling.right;
+}
+
+bool IsFullscreenOnMonitor(HMONITOR hMon, RECT const& monRect) {
+    HWND hFg = GetForegroundWindow();
+    if (!hFg || IsZoomed(hFg)) {
+        return false;
+    }
+
+    WCHAR szClassName[64];
+    if (GetClassName(hFg, szClassName, ARRAYSIZE(szClassName))) {
+        if (_wcsicmp(szClassName, L"Progman") == 0 ||
+            _wcsicmp(szClassName, L"WorkerW") == 0 ||
+            IsTaskbarWindow(hFg)) {
+            return false;
+        }
+    }
+
+    if (MonitorFromWindow(hFg, MONITOR_DEFAULTTONEAREST) != hMon) {
+        return false;
+    }
+
+    RECT fgRect;
+    if (!GetWindowRect(hFg, &fgRect)) {
+        return false;
+    }
+
+    return fgRect.left <= monRect.left && fgRect.top <= monRect.top &&
+           fgRect.right >= monRect.right && fgRect.bottom >= monRect.bottom;
+}
+
+bool IsPointInScreenEdgeScrollArea(POINT pt) {
+    // Let normal taskbar scrolling handle points over the taskbar.
+    if (HWND hPointWnd = WindowFromPoint(pt)) {
+        HWND hRootWnd = GetAncestor(hPointWnd, GA_ROOT);
+        if (hRootWnd && IsTaskbarWindow(hRootWnd)) {
+            return false;
+        }
+    }
+
+    HMONITOR hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    if (!hMon) {
+        return false;
+    }
+
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfo(hMon, &mi)) {
+        return false;
+    }
+
+    int thickness = g_settings.screenEdgeScrolling.edgeThickness;
+    RECT const& r = mi.rcMonitor;
+
+    bool hitOuterEdge =
+        (g_settings.screenEdgeScrolling.top && pt.y >= r.top &&
+         pt.y < r.top + thickness &&
+         !MonitorFromPoint({pt.x, r.top - 1}, MONITOR_DEFAULTTONULL)) ||
+        (g_settings.screenEdgeScrolling.bottom && pt.y <= r.bottom &&
+         pt.y >= r.bottom - thickness &&
+         !MonitorFromPoint({pt.x, r.bottom + 1}, MONITOR_DEFAULTTONULL)) ||
+        (g_settings.screenEdgeScrolling.left && pt.x >= r.left &&
+         pt.x < r.left + thickness &&
+         !MonitorFromPoint({r.left - 1, pt.y}, MONITOR_DEFAULTTONULL)) ||
+        (g_settings.screenEdgeScrolling.right && pt.x <= r.right &&
+         pt.x >= r.right - thickness &&
+         !MonitorFromPoint({r.right + 1, pt.y}, MONITOR_DEFAULTTONULL));
+    if (!hitOuterEdge) {
+        return false;
+    }
+
+    if (g_settings.screenEdgeScrolling.disableInFullscreen &&
+        IsFullscreenOnMonitor(hMon, r)) {
+        return false;
+    }
+
+    return true;
+}
+
 bool IsMouseHookNeeded() {
-    return IsScrollAnywhereEnabled() ||
+    return IsScrollAnywhereEnabled() || IsScreenEdgeScrollingEnabled() ||
            g_settings.fullScreenScrolling != FullScreenScrolling::disabled;
 }
 
@@ -2738,6 +2858,15 @@ LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
         if (g_settings.scrollAnywhereKeys.alt) {
             g_altMaskState.usedForScroll = true;
         }
+        PostMessage(hTaskbarWnd, g_scrollAnywhereMsg,
+                    MAKEWPARAM(0, HIWORD(pMouseStruct->mouseData)),
+                    MAKELPARAM(pMouseStruct->pt.x, pMouseStruct->pt.y));
+        return 1;
+    }
+
+    // Screen edge scrolling: cursor along an enabled outer screen edge.
+    if (IsScreenEdgeScrollingEnabled() &&
+        IsPointInScreenEdgeScrollArea(pMouseStruct->pt)) {
         PostMessage(hTaskbarWnd, g_scrollAnywhereMsg,
                     MAKEWPARAM(0, HIWORD(pMouseStruct->mouseData)),
                     MAKELPARAM(pMouseStruct->pt.x, pMouseStruct->pt.y));
