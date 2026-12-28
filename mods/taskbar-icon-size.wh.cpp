@@ -819,6 +819,10 @@ TaskbarConfiguration_GetIconHeightInViewPixels_double_Hook(double baseHeight) {
 thread_local bool g_inTaskbarFrame_GetMetrics;
 thread_local std::optional<double> g_TaskbarFrame_GetMetrics_iconHeight;
 
+// The layout compares the icon height against the stock 16 and 24 to decide
+// whether the icons can be shrunk or expanded, so it gets the stock height.
+thread_local bool g_inUpdateTaskbarItemsLayout;
+
 using TaskbarConfiguration_GetIconHeightInViewPixels_method_t =
     double(WINAPI*)(void* pThis);
 TaskbarConfiguration_GetIconHeightInViewPixels_method_t
@@ -843,11 +847,71 @@ TaskbarConfiguration_GetIconHeightInViewPixels_method_Hook(void* pThis) {
         return iconSize;
     }
 
-    if (!g_unloading) {
+    if (!g_unloading && !g_inUpdateTaskbarItemsLayout) {
         return iconSize <= 16 ? g_settings.iconSizeSmall : g_settings.iconSize;
     }
 
     return iconSize;
+}
+
+using TaskbarConfiguration_SetDynamicIconSize_t = bool(WINAPI*)(void* pThis,
+                                                                double size);
+TaskbarConfiguration_SetDynamicIconSize_t
+    TaskbarConfiguration_SetDynamicIconSize_Original;
+bool WINAPI TaskbarConfiguration_SetDynamicIconSize_Hook(void* pThis,
+                                                         double size) {
+    Wh_Log(L"> size=%f", size);
+
+    if (g_unloading ||
+        !TaskbarConfiguration_GetIconHeightInViewPixels_method_Original) {
+        return TaskbarConfiguration_SetDynamicIconSize_Original(pThis, size);
+    }
+
+    double prevSize =
+        TaskbarConfiguration_GetIconHeightInViewPixels_method_Original(pThis);
+
+    // The buttons are updated from here, and they get the customized height.
+    bool prevInLayout = g_inUpdateTaskbarItemsLayout;
+    g_inUpdateTaskbarItemsLayout = false;
+    TaskbarConfiguration_SetDynamicIconSize_Original(pThis, size);
+    g_inUpdateTaskbarItemsLayout = prevInLayout;
+
+    // The original returns whether the height changed to the requested one,
+    // which a customized height never matches. The layout only measures the
+    // buttons again if it did.
+    double newSize =
+        TaskbarConfiguration_GetIconHeightInViewPixels_method_Original(pThis);
+    return newSize == size && newSize != prevSize;
+}
+
+using TaskbarCollapsibleLayout_UpdateTaskbarItems_t =
+    float(WINAPI*)(void* pThis, void* context, float extent, float maxExtent);
+
+TaskbarCollapsibleLayout_UpdateTaskbarItems_t
+    TaskbarCollapsibleLayout_CollapseTaskbarItems_Original;
+float WINAPI
+TaskbarCollapsibleLayout_CollapseTaskbarItems_Hook(void* pThis,
+                                                   void* context,
+                                                   float extent,
+                                                   float maxExtent) {
+    g_inUpdateTaskbarItemsLayout = true;
+    float ret = TaskbarCollapsibleLayout_CollapseTaskbarItems_Original(
+        pThis, context, extent, maxExtent);
+    g_inUpdateTaskbarItemsLayout = false;
+    return ret;
+}
+
+TaskbarCollapsibleLayout_UpdateTaskbarItems_t
+    TaskbarCollapsibleLayout_ExpandTaskbarItems_Original;
+float WINAPI TaskbarCollapsibleLayout_ExpandTaskbarItems_Hook(void* pThis,
+                                                              void* context,
+                                                              float extent,
+                                                              float maxExtent) {
+    g_inUpdateTaskbarItemsLayout = true;
+    float ret = TaskbarCollapsibleLayout_ExpandTaskbarItems_Original(
+        pThis, context, extent, maxExtent);
+    g_inUpdateTaskbarItemsLayout = false;
+    return ret;
 }
 
 using TaskListButton_IconHeight_t = void(WINAPI*)(void* pThis, double height);
@@ -3071,6 +3135,25 @@ bool HookTaskbarViewDllSymbols(HMODULE module,
                 &TaskbarConfiguration_GetIconHeightInViewPixels_method_Original,
                 TaskbarConfiguration_GetIconHeightInViewPixels_method_Hook,
                 true,  // From KB5044384 (October 2024).
+            },
+            {
+                {LR"(public: bool __cdecl winrt::Taskbar::implementation::TaskbarConfiguration::SetDynamicIconSize(double))"},
+                &TaskbarConfiguration_SetDynamicIconSize_Original,
+                TaskbarConfiguration_SetDynamicIconSize_Hook,
+                true,  // From KB5044380 (Taskbar.View.dll 2124.25410.30.0).
+            },
+            {
+                {LR"(protected: float __cdecl winrt::Taskbar::implementation::TaskbarCollapsibleLayoutBase<struct winrt::Taskbar::implementation::TaskbarCollapsibleLayoutXamlTraits>::CollapseTaskbarItems(struct winrt::Taskbar::implementation::TaskbarCollapsibleLayoutBase<struct winrt::Taskbar::implementation::TaskbarCollapsibleLayoutXamlTraits>::LayoutContext &,float,float))"},
+                &TaskbarCollapsibleLayout_CollapseTaskbarItems_Original,
+                TaskbarCollapsibleLayout_CollapseTaskbarItems_Hook,
+                true,  // From KB5034848 (Taskbar.View.dll 624.3800.20.0),
+                       // missing in 24H2 builds before KB5040529.
+            },
+            {
+                {LR"(protected: float __cdecl winrt::Taskbar::implementation::TaskbarCollapsibleLayoutBase<struct winrt::Taskbar::implementation::TaskbarCollapsibleLayoutXamlTraits>::ExpandTaskbarItems(struct winrt::Taskbar::implementation::TaskbarCollapsibleLayoutBase<struct winrt::Taskbar::implementation::TaskbarCollapsibleLayoutXamlTraits>::LayoutContext &,float,float))"},
+                &TaskbarCollapsibleLayout_ExpandTaskbarItems_Original,
+                TaskbarCollapsibleLayout_ExpandTaskbarItems_Hook,
+                true,  // From KB5034848 (Taskbar.View.dll 624.3800.20.0).
             },
             {
                 {LR"(public: void __cdecl winrt::Taskbar::implementation::TaskListButton::IconHeight(double))"},
