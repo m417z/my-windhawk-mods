@@ -3005,8 +3005,8 @@ using D3DKMTCloseAdapter_t = NTSTATUS(WINAPI*)(const D3DKMT_CLOSEADAPTER*);
 D3DKMTCloseAdapter_t pD3DKMTCloseAdapter;
 
 // GPU adapter info from DXGI. This is static hardware capacity, independent of
-// the PDH sampling session: it is queried lazily and cached, keyed by the
-// configured adapter name so that changing the selection re-queries.
+// the PDH sampling session: it is queried lazily and cached until the
+// configured adapter name or the system's adapter list changes.
 struct DxgiAdapterInfo {
     std::wstring description;
     std::wstring luid;
@@ -3016,20 +3016,22 @@ struct DxgiAdapterInfo {
     UINT vendorId;
 };
 
+[[clang::no_destroy]] winrt::com_ptr<IDXGIFactory1> g_dxgiFactory;
 std::optional<std::wstring> g_dxgiAdapterInfoGpuName;
 std::optional<DxgiAdapterInfo> g_dxgiAdapterInfo;
 
 std::optional<DxgiAdapterInfo> GetDxgiAdapterInfo(PCWSTR gpu_name, bool quiet) {
     std::wstring gpu_name_key = gpu_name ? gpu_name : L"";
-    if (g_dxgiAdapterInfoGpuName == gpu_name_key) {
+    if (g_dxgiAdapterInfoGpuName == gpu_name_key && g_dxgiFactory &&
+        g_dxgiFactory->IsCurrent()) {
         return g_dxgiAdapterInfo;
     }
 
     g_dxgiAdapterInfoGpuName = gpu_name_key;
     g_dxgiAdapterInfo.reset();
 
-    winrt::com_ptr<IDXGIFactory> factory;
-    if (FAILED(CreateDXGIFactory(IID_PPV_ARGS(factory.put())))) {
+    g_dxgiFactory = nullptr;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(g_dxgiFactory.put())))) {
         return std::nullopt;
     }
 
@@ -3038,7 +3040,7 @@ std::optional<DxgiAdapterInfo> GetDxgiAdapterInfo(PCWSTR gpu_name, bool quiet) {
 
     for (UINT i = 0;; i++) {
         winrt::com_ptr<IDXGIAdapter> adapter;
-        if (factory->EnumAdapters(i, adapter.put()) == DXGI_ERROR_NOT_FOUND) {
+        if (FAILED(g_dxgiFactory->EnumAdapters(i, adapter.put()))) {
             break;
         }
 
@@ -3090,7 +3092,7 @@ std::optional<DxgiAdapterInfo> GetDxgiAdapterInfo(PCWSTR gpu_name, bool quiet) {
 // Makes the next GetDxgiAdapterInfo call enumerate the adapters again. A driver
 // update or a GPU reset assigns the adapter a new LUID.
 void InvalidateDxgiAdapterInfo() {
-    g_dxgiAdapterInfoGpuName.reset();
+    g_dxgiFactory = nullptr;
 }
 
 // The Windows GPU Engine counters can stay idle during CUDA workloads. Read
@@ -3100,10 +3102,16 @@ void InvalidateDxgiAdapterInfo() {
 class NvidiaGpuUsage {
    public:
     std::optional<double> Read(LUID luid) {
+        // DXGI can list a re-enabled GPU before the NVIDIA driver is ready, so
+        // retry a failed bind.
+        constexpr ULONGLONG kBindRetryMs = 5000;
+        ULONGLONG now = GetTickCount64();
         if (!luid_ || luid_->LowPart != luid.LowPart ||
-            luid_->HighPart != luid.HighPart) {
+            luid_->HighPart != luid.HighPart ||
+            (!gpu_ && now - lastBindTime_ >= kBindRetryMs)) {
             Reset();
             luid_ = luid;
+            lastBindTime_ = now;
             Bind(luid);
         }
         if (!gpu_) {
@@ -3207,6 +3215,7 @@ class NvidiaGpuUsage {
     }
 
     std::optional<LUID> luid_;
+    ULONGLONG lastBindTime_ = 0;
     HMODULE module_ = nullptr;
     int (*unload_)() = nullptr;
     int (*getPstates_)(void*, DynamicPstates*) = nullptr;
@@ -4163,6 +4172,7 @@ void DataCollectionSessionInit() {
 
 void DataCollectionSessionUninit() {
     g_nvidiaGpuUsage.Reset();
+    InvalidateDxgiAdapterInfo();
     g_dataCollectionSession.reset();
     g_dataCollectionLastFormatIndex = 0;
     g_dataCollectionPatternUsed = false;
