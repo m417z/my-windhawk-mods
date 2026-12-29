@@ -75,6 +75,10 @@ devices twice.
   setting to stop querying it. Hiding a device in the menu only hides it from
   the display.
 - Drawing tablets are never queried for a standard HID battery level.
+- SMAILWOLF, MCHOSE, AJAZZ, EWEADN and other brands share a receiver with the
+  hardware ID A8A5:2255. One version of it reports the battery level, e.g. for
+  the SMAILWOLF RS7 and the MCHOSE G7. The other one, e.g. of the SMAILWOLF RS6
+  and M3, always reports 100%, so mice that use it aren't shown.
 - Bluetooth PlayStation controllers are only read after another app (e.g. Steam)
   has switched them to full reports. The mod doesn't do that itself, because it
   breaks DirectInput for other apps until the controller is turned off and on.
@@ -254,7 +258,7 @@ The dedicated host follows the official Windhawk "Mods as tools" example.
 //      headsetcontrol (external tool);
 //    - not reviewed yet: beitong, chimera, darkrim, eweadn, fantech, flydigi, gamesir_sapjoy,
 //      maono, moondrop, niceboy, nuphy, nuphy_halo96, pressplay_icarus, redragon_evision, royal_kludge,
-//      scyrox, semico, sinowealth_receiver, vgn, zenith; in misc_mice the AJ139, Delux M800 and ARDOR Fury V2;
+//      scyrox, semico, sinowealth_receiver, vgn, zenith; in misc_mice the Delux M800 and ARDOR Fury V2;
 //    - other: logitech_g435_jieli (an estimate from Bluetooth and audio activity), zebronics (only run on
 //      Linux upstream), unsupported (devices without a battery reading, listed in the menu).
 //  * Left out of included drivers: the Rongyuan mouse model read (it reroutes the receiver to the mouse),
@@ -550,7 +554,7 @@ void PollMchoseModern(PollContext& ctx);      // MCHOSE K7 V2 Ultra+ and other N
 void PollMchoseHeadset(PollContext& ctx);     // MCHOSE V9 Pro 2 headset
 void PollMchoseV9Pro(PollContext& ctx);       // MCHOSE V9 / V9 PRO / S9 PRO / G9 PRO headsets (291D:385D)
 void PollMchoseKeyboard(PollContext& ctx);    // MCHOSE keyboards on the 3837:3033 / 300D receivers
-void PollMiscMice(PollContext& ctx);          // Motospeed X6, Xenta receivers, Ajazz AJ179 and AJ159/AJ-series
+void PollMiscMice(PollContext& ctx);          // Motospeed X6, Xenta and YJX receivers, Ajazz AJ179 and AJ159/AJ-series
 void PollRazerHeadsets(PollContext& ctx);     // Razer BlackShark V3 / V2 Pro (2020), Barracuda X (2021) / X Chroma, Nari
 void PollRazerKrakenV3Pro(PollContext& ctx);  // Razer Kraken V3 Pro (dongle's virtual COM port)
 void PollHyperX(PollContext& ctx);
@@ -9376,6 +9380,14 @@ namespace wb_driver_misc_mice {
 //    0xF7, zero payload) brings the 2.4 GHz telemetry link up; ~30 ms later GET_FEATURE report 0x05
 //    carries the charge in byte 3 (0..100). A frame with a non-zero byte 1 or 2 is transient reconnect
 //    garbage and is rejected. From github.com/Aiacos/ajazz-control-center (docs/protocols/mouse/aj_series.md).
+//  * YJX-CHIP mice (receiver A8A5:2255, cable A8A4:2255), sold by many brands: SMAILWOLF RS7, MCHOSE G7,
+//    AJAZZ AJ139 V2 MC, ... Collection FF01:0010, unnumbered 64-byte reports: request [55][30][A5]..., reply
+//    [AA][30]..., [8] percent, [9] non-zero on USB power. A sleeping mouse doesn't answer.
+//    From github.com/ryan-mant/AreYouLowBattery (docs/protocol-yjx-a8a5.md, read on an RS7),
+//    github.com/werquess/ajazz-aj139-macos (PROTOCOL.md) and HaloBattery issue #8 (read on a G7).
+//    Receivers that number these reports F0 (SMAILWOLF RS6, EWEADN E9, E11 and X23 SE) answer a constant 100%,
+//    also while charging (ferloom/Wireless-Device-Battery-Monitor PR #816, BatteryHub issue #5116), so they
+//    aren't asked. The SMAILWOLF M3 series has the same collections.
 namespace {
 
 template <class Match>
@@ -9597,6 +9609,58 @@ void PollAjazzAjSeries(PollContext& ctx) {
     }
 }
 
+bool ReadYjx(const HidColl& c, int& percent, bool& charging) {
+    HidDev d;
+    if (!d.Open(c)) return false;
+    d.Flush();
+    std::vector<BYTE> r;
+    auto ask = [&](std::initializer_list<BYTE> request) {
+        return d.Write(request) && ReadUntil(d, r, 700, [](const std::vector<BYTE>& r) {
+            return r.size() > 9 && r[0] == 0xAA && r[1] == 0x30 && r[8] <= 100;
+        });
+    };
+    // The first form was answered by an RS7 and a G7, the second one by an RS7 and an AJ139 V2 MC.
+    if (!ask({ 0x00, 0x55, 0x30, 0xA5, 0x0B, 0x2E, 0x01, 0x01, 0x01 }) && !ask({ 0x00, 0x55, 0x30, 0xA5, 0x2E, 0x2E })) return false;
+    percent = r[8];
+    charging = r[9] != 0;
+    return true;
+}
+
+void PollYjx(PollContext& ctx) {
+    constexpr USHORT kReceiverVid = 0xA8A5, kCableVid = 0xA8A4, kPid = 0x2255;
+    auto find = [&ctx](USHORT vid) {
+        return ctx.Find(vid, kPid, [](const HidColl& c) {
+            // 65 = unnumbered reports; the F0 ones are 64 bytes long.
+            return c.page() == 0xFF01 && c.usage() == 0x0010 && c.outLen() == 65 && c.inLen() == 65;
+        });
+    };
+    // The receiver goes first: an AJ139 can report 100% as soon as its cable is plugged in.
+    std::vector<const HidColl*> colls = find(kReceiverVid);
+    const std::vector<const HidColl*> cables = find(kCableVid);
+    colls.insert(colls.end(), cables.begin(), cables.end());
+    for (const HidColl* c : colls) {
+        const bool receiver = c->vid == kReceiverVid;
+        int percent;
+        bool charging;
+        if (!ReadYjx(*c, percent, charging)) continue;
+        const bool off = receiver && percent == 0;
+        if (off && !cables.empty()) continue;
+        DeviceStatus s;
+        s.key = L"yjx:" + Hex4(kPid);  // one entry for the receiver and the cable
+        s.name = HidProduct(*c);
+        if (s.name.empty() || _wcsicmp(s.name.c_str(), L"USB Receiver") == 0 || _wcsicmp(s.name.c_str(), L"USB Mouse") == 0)
+            s.name = L"Wireless mouse";
+        s.kind = DeviceKind::Mouse;
+        s.via = receiver ? L"2.4 GHz receiver" : L"USB cable";
+        s.graceSec = 1800;
+        s.connected = !off;
+        if (s.connected) s.percent = percent;
+        s.charging = charging || !cables.empty();
+        ctx.Add(s, c->vid, c->pid);
+        break;
+    }
+}
+
 }  // namespace
 
 void PollMiscMice(PollContext& ctx) {
@@ -9604,6 +9668,7 @@ void PollMiscMice(PollContext& ctx) {
     PollXenta(ctx);
     PollAjazz(ctx);
     PollAjazzAjSeries(ctx);
+    PollYjx(ctx);
 }
 
 }
