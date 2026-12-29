@@ -712,6 +712,19 @@ bool WINAPI WilFeatureImpl_61970341_IsEnabled_Hook(void* pThis) {
     return WilFeatureImpl_61970341_IsEnabled_Original(pThis);
 }
 
+// The counterpart of the feature above in newer builds, with the opposite
+// meaning: while it's disabled, the native primary taskbar doesn't auto-hide
+// when it's not on the bottom.
+using WilFeatureImpl_62234959_IsEnabled_t = bool(WINAPI*)(void* pThis);
+WilFeatureImpl_62234959_IsEnabled_t WilFeatureImpl_62234959_IsEnabled_Original;
+bool WINAPI WilFeatureImpl_62234959_IsEnabled_Hook(void* pThis) {
+    if (g_hasNativeVerticalTaskbar && !g_unloading) {
+        return true;
+    }
+
+    return WilFeatureImpl_62234959_IsEnabled_Original(pThis);
+}
+
 using TrayUI_MakeStuckRect_t = void(WINAPI*)(void* pThis,
                                              RECT* rect,
                                              RECT* param2,
@@ -7666,6 +7679,13 @@ bool HookTaskbarDllSymbols() {
                 {LR"(public: bool __cdecl wil::details::FeatureImpl<struct __WilFeatureTraits_Feature_61970341>::__private_IsEnabled(void))"},
                 &WilFeatureImpl_61970341_IsEnabled_Original,
                 WilFeatureImpl_61970341_IsEnabled_Hook,
+                true,  // Only needed for auto-hide with the native vertical
+                       // taskbar.
+            },
+            {
+                {LR"(public: bool __cdecl wil::details::FeatureImpl<struct __WilFeatureTraits_Feature_62234959>::__private_IsEnabled(void))"},
+                &WilFeatureImpl_62234959_IsEnabled_Original,
+                WilFeatureImpl_62234959_IsEnabled_Hook,
                 true,  // Only needed for auto-hide with the native vertical
                        // taskbar.
             },
