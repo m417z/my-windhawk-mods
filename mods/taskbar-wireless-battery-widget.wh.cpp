@@ -7113,6 +7113,8 @@ namespace wb_driver_kysona {
 // Ergo (BatteryHub issue #112), F503 (VGN, issue #3218), F527 (Zaopin, upstream's docs/zaopin_8k_receiver.md),
 // the SCYROX 8K dongle F5F7 and V6 cable F5F6 (BatteryHub PR #145; a VARO V1 on F5F7 reads as asleep, issue
 // #2929) and MADLIONS' 373B:1040 ("MAD 8K DONGLE", issues #85 and #205).
+// Teevolution Terra: 1K receiver 3554:F520 and cable F522 (checked on the mouse in windhawk-mods#9426), and the
+// "RapidSync" 8K receiver F523 (HaloBattery issue #300), on FF02:0002.
 // HECATE (Edifier) mice: dongle 35BB:D3FB, mouse over cable D3FA / D3FC / D3FD (HECATE Connect's
 // Config.ini). HECATE headsets on 35BB speak something else and are never sent these frames.
 // Reference: Linux drivers/hid/hid-kysona.c (Lode Willems) and the hid-pulsar patch discussion;
@@ -7132,6 +7134,7 @@ bool IsKnown(USHORT vid, USHORT pid) {
                 case 0xFB43: case 0xFB44:               // Attack Shark R11 Ultra
                 case 0xF512: case 0xF503: case 0xF527:  // Chimera V2 / Talan Aero / Nova Ergo, VGN, Zaopin
                 case 0xF5F7: case 0xF5F6:               // SCYROX 8K dongle, V6 cable
+                case 0xF520: case 0xF522: case 0xF523:  // Teevolution Terra
                     return true;
                 default:
                     return false;
@@ -7192,8 +7195,12 @@ bool IsVxeR1(USHORT vid, USHORT pid) {
 // Attack Shark R11 Ultra (PR #3297): receiver 3554:FB44 and cable 3554:FB43, same protocol; one entry.
 bool IsR11Ultra(USHORT vid, USHORT pid) { return vid == 0x3554 && (pid == 0xFB43 || pid == 0xFB44); }
 
+// Teevolution Terra: 1K receiver 3554:F520, 8K receiver F523 and cable F522; one entry.
+bool IsTerra(USHORT vid, USHORT pid) { return vid == 0x3554 && (pid == 0xF520 || pid == 0xF522 || pid == 0xF523); }
+
 std::pair<USHORT, USHORT> KeyIds(USHORT vid, USHORT pid) {
     if (IsR11Ultra(vid, pid)) return { 0x3554, 0xFB44 };
+    if (IsTerra(vid, pid)) return { 0x3554, 0xF520 };
     for (const auto& l : kR1Links)
         if ((vid == l.rxVid && pid == l.rxPid) || (vid == l.txVid && pid == l.txPid)) return { l.rxVid, l.rxPid };
     return { vid, pid };
@@ -7210,7 +7217,7 @@ bool IsCable(USHORT vid, USHORT pid) {
     // (pid lists in bbb.pulsar.gg/cMouse/cfg.json; 3510 = X2N CrazyLight verified).
     bool pulsar_cable = vid == 0x3710 && (pid >> 12) != 5;
     return (vid == 0x33E4 && GWolvesIsCable(pid)) || (vid == 0x35BB && (pid == 0xD3FA || pid == 0xD3FC || pid == 0xD3FD)) ||
-           pulsar_cable || (vid == 0x3554 && (pid == 0xF55E || pid == 0xF507 || pid == 0xF57D || pid == 0xFB43 || pid == 0xF5F6)) ||
+           pulsar_cable || (vid == 0x3554 && (pid == 0xF55E || pid == 0xF507 || pid == 0xF57D || pid == 0xFB43 || pid == 0xF5F6 || pid == 0xF522)) ||
            (vid == 0x373B && pid == 0x11E4) || IsVxeCable(vid, pid);
 }
 
@@ -7241,6 +7248,7 @@ std::wstring CleanName(std::wstring n, USHORT vid, USHORT pid) {
     if (IsRedragon(vid, pid)) return L"Redragon wireless mouse";  // shared by several models
     if (IsVxeR1(vid, pid)) return L"VXE Dragonfly R1";  // the receivers call themselves "VXE NordicMouse 1K Dongle" etc.
     if (IsR11Ultra(vid, pid)) return L"Attack Shark R11 Ultra";
+    if (IsTerra(vid, pid)) return L"Teevo Terra Pro";  // F520 and F522 call themselves this, F523 "RapidSync"
     // Shared receivers that only call themselves "2.4G Wireless Receiver" / "Compx 2.4G Wireless 8K Receiver".
     if (vid == 0x3554 && (pid == 0xF512 || pid == 0xF527)) return L"Wireless mouse";
     if (vid == 0x373B && pid == 0x1040) return L"MADLIONS mouse";  // "MAD 8K DONGLE"
