@@ -78,6 +78,27 @@ void* CTaskBtnGroup_ITaskBtnGroup_vftable;
 using CTaskBtnGroup_GetGroup_t = void*(WINAPI*)(void* pThis);
 CTaskBtnGroup_GetGroup_t CTaskBtnGroup_GetGroup;
 
+using CTaskGroup_GetFlags_t = DWORD(WINAPI*)(void* pThis);
+CTaskGroup_GetFlags_t CTaskGroup_GetFlags;
+
+void* CTaskListWnd_ITaskListUI_vftable;
+
+using CTaskListWnd_IsOnPrimaryTaskband_t = BOOL(WINAPI*)(void* pThis);
+CTaskListWnd_IsOnPrimaryTaskband_t CTaskListWnd_IsOnPrimaryTaskband;
+
+using CTaskListWnd__MoveTaskBtnGroup_t = HRESULT(WINAPI*)(void* pThis,
+                                                          int indexFrom,
+                                                          int indexTo);
+CTaskListWnd__MoveTaskBtnGroup_t CTaskListWnd__MoveTaskBtnGroup_Original;
+
+void* QueryViaVtable(void* object, void* vtable) {
+    void* ptr = object;
+    while (*(void**)ptr != vtable) {
+        ptr = (void**)ptr + 1;
+    }
+    return ptr;
+}
+
 bool IsButtonGroup(void* p) {
     return p && *(void**)p == CTaskBtnGroup_ITaskBtnGroup_vftable;
 }
@@ -92,6 +113,10 @@ bool IsButtonGroupOf(void* p, void* taskGroup) {
 // IVirtualDesktop pointer. The keys and the task groups are only compared.
 std::map<std::pair<HDPA, void*>, std::vector<void*>> g_desktopArrangements;
 
+// The DPA of the button groups of each CTaskListWnd, known once the taskbar
+// creates a button group.
+std::map<void*, HDPA> g_buttonGroupsDpas;
+
 // The desktop for which the taskbar last updated its buttons, null until the
 // first update or switch since the mod was loaded.
 void* g_currentDesktop;
@@ -100,6 +125,8 @@ struct DesktopSwitch {
     void* oldDesktop;
     void* newDesktop;
     std::vector<HDPA> savedDpas;
+    // The task groups with windows which the switch included, per CTaskListWnd.
+    std::map<void*, std::vector<void*>> includedTaskGroups;
 };
 
 // Set while the taskbar updates its buttons for a virtual desktop switch.
@@ -115,7 +142,7 @@ std::vector<void*> GetButtonGroupsOrder(HDPA hdpa) {
 }
 
 // Saves the arrangement of the old desktop the first time the switch changes
-// the taskbar's buttons.
+// the taskbar's buttons or their windows.
 void SaveArrangementBeforeSwitchChange(HDPA hdpa) {
     std::vector<HDPA>& savedDpas = g_desktopSwitch->savedDpas;
     if (std::ranges::find(savedDpas, hdpa) != savedDpas.end()) {
@@ -156,6 +183,78 @@ int GetDesktopArrangementIndex(HDPA hdpa, void* taskGroup) {
     return INT_MAX;
 }
 
+// Pinned groups on the primary taskbar are there on all desktops, and their
+// order is shared by all desktops.
+bool HasSharedPosition(void* taskListWnd, void* taskGroup) {
+    if (!(CTaskGroup_GetFlags(taskGroup) & 1)) {
+        return false;
+    }
+
+    return !CTaskListWnd_IsOnPrimaryTaskband ||
+           CTaskListWnd_IsOnPrimaryTaskband(
+               QueryViaVtable(taskListWnd, CTaskListWnd_ITaskListUI_vftable));
+}
+
+// Moves the included task groups which aren't in the order of the new desktop's
+// arrangement. A group can already have a button when its windows are included,
+// e.g. if it's flashing or has windows on both desktops, and a new button can
+// be positioned next to buttons which the switch removes or moves later.
+void RestoreDesktopArrangement(void* taskListWnd,
+                               const std::vector<void*>& includedTaskGroups) {
+    auto dpaIt = g_buttonGroupsDpas.find(taskListWnd);
+    if (dpaIt == g_buttonGroupsDpas.end()) {
+        return;
+    }
+
+    HDPA hdpa = dpaIt->second;
+
+    auto it = g_desktopArrangements.find({hdpa, g_desktopSwitch->newDesktop});
+    if (it == g_desktopArrangements.end()) {
+        return;
+    }
+
+    const std::vector<void*>& arrangement = it->second;
+
+    // Each group is positioned by the ones which follow it, so start from the
+    // last one.
+    for (auto position = arrangement.end(); position != arrangement.begin();) {
+        void* taskGroup = *--position;
+        if (std::ranges::find(includedTaskGroups, taskGroup) ==
+            includedTaskGroups.end()) {
+            continue;
+        }
+
+        std::vector<void*> order = GetButtonGroupsOrder(hdpa);
+        auto current = std::ranges::find(order, taskGroup);
+        if (current == order.end() ||
+            HasSharedPosition(taskListWnd, taskGroup)) {
+            continue;
+        }
+
+        int indexFrom = current - order.begin();
+        int indexTo = std::min(GetDesktopArrangementIndex(hdpa, taskGroup),
+                               (int)order.size());
+        if (indexTo > indexFrom) {
+            // Removing the group shifts the ones after it.
+            indexTo--;
+
+            bool precededInArrangement = std::any_of(
+                current + 1, order.begin() + indexTo + 1, [&](void* other) {
+                    return std::find(arrangement.begin(), position, other) !=
+                           position;
+                });
+            if (!precededInArrangement) {
+                continue;
+            }
+        }
+
+        Wh_Log(L"Moving button group of %p from %d to %d", taskGroup, indexFrom,
+               indexTo);
+        CTaskListWnd__MoveTaskBtnGroup_Original(taskListWnd, indexFrom,
+                                                indexTo);
+    }
+}
+
 template <typename Function>
 HRESULT HandleDesktopSwitch(void* oldDesktop,
                             void* newDesktop,
@@ -169,9 +268,13 @@ HRESULT HandleDesktopSwitch(void* oldDesktop,
     // The notification's desktops are stale if it's handled after a later
     // switch, see HandleVirtualDesktopInclusionUpdate.
     DesktopSwitch desktopSwitch{
-        g_currentDesktop ? g_currentDesktop : oldDesktop, newDesktop, {}};
+        g_currentDesktop ? g_currentDesktop : oldDesktop, newDesktop, {}, {}};
     g_desktopSwitch = &desktopSwitch;
     HRESULT hr = original();
+    for (const auto& [taskListWnd, taskGroups] :
+         desktopSwitch.includedTaskGroups) {
+        RestoreDesktopArrangement(taskListWnd, taskGroups);
+    }
     g_desktopSwitch = nullptr;
 
     if (!g_currentDesktop) {
@@ -283,6 +386,7 @@ CTaskBand_CurrentVirtualDesktopChangedAnimated_Hook(void* pThis,
     });
 }
 
+thread_local void* g_createTBGroup_taskListWnd;
 thread_local void* g_createTBGroup_taskGroup;
 
 using CTaskListWnd__CreateTBGroup_t =
@@ -293,13 +397,39 @@ CTaskListWnd__CreateTBGroup_t CTaskListWnd__CreateTBGroup_Original;
 void* WINAPI CTaskListWnd__CreateTBGroup_Hook(void* pThis,
                                               void* taskGroup,
                                               int index) {
+    g_createTBGroup_taskListWnd = pThis;
     g_createTBGroup_taskGroup = taskGroup;
 
     void* ret = CTaskListWnd__CreateTBGroup_Original(pThis, taskGroup, index);
 
+    g_createTBGroup_taskListWnd = nullptr;
     g_createTBGroup_taskGroup = nullptr;
 
     return ret;
+}
+
+using CTaskListWnd__TaskCreated_t = HRESULT(WINAPI*)(void* pThis,
+                                                     void* taskGroup,
+                                                     void* taskItem,
+                                                     int param3);
+CTaskListWnd__TaskCreated_t CTaskListWnd__TaskCreated_Original;
+HRESULT WINAPI CTaskListWnd__TaskCreated_Hook(void* pThis,
+                                              void* taskGroup,  // ITaskGroup*
+                                              void* taskItem,   // ITaskItem*
+                                              int param3) {
+    if (g_desktopSwitch) {
+        g_desktopSwitch->includedTaskGroups[pThis].push_back(taskGroup);
+
+        // The switch might add and remove windows of existing button groups
+        // only, without changing the DPA.
+        auto it = g_buttonGroupsDpas.find(pThis);
+        if (it != g_buttonGroupsDpas.end()) {
+            SaveArrangementBeforeSwitchChange(it->second);
+        }
+    }
+
+    return CTaskListWnd__TaskCreated_Original(pThis, taskGroup, taskItem,
+                                              param3);
 }
 
 thread_local void* g_taskDestroyedFinal_buttonGroup;
@@ -339,10 +469,6 @@ bool WINAPI CTaskListWnd_TryMoveGroup_Hook(void* pThis,
     return ret;
 }
 
-using CTaskListWnd__MoveTaskBtnGroup_t = HRESULT(WINAPI*)(void* pThis,
-                                                         int indexFrom,
-                                                         int indexTo);
-CTaskListWnd__MoveTaskBtnGroup_t CTaskListWnd__MoveTaskBtnGroup_Original;
 HRESULT WINAPI CTaskListWnd__MoveTaskBtnGroup_Hook(void* pThis,
                                                    int indexFrom,
                                                    int indexTo) {
@@ -359,11 +485,16 @@ HRESULT WINAPI CTaskListWnd__MoveTaskBtnGroup_Hook(void* pThis,
 using DPA_InsertPtr_t = decltype(&DPA_InsertPtr);
 DPA_InsertPtr_t DPA_InsertPtr_Original;
 int WINAPI DPA_InsertPtr_Hook(HDPA hdpa, int i, void* p) {
-    if (g_desktopSwitch && IsButtonGroupOf(p, g_createTBGroup_taskGroup)) {
-        SaveArrangementBeforeSwitchChange(hdpa);
-        if (i == INT_MAX) {
-            i = GetDesktopArrangementIndex(hdpa, g_createTBGroup_taskGroup);
-            Wh_Log(L"Inserting button group %p at %d", p, i);
+    if (IsButtonGroupOf(p, g_createTBGroup_taskGroup) &&
+        GetCurrentThreadId() == g_taskbarThreadId) {
+        g_buttonGroupsDpas[g_createTBGroup_taskListWnd] = hdpa;
+
+        if (g_desktopSwitch) {
+            SaveArrangementBeforeSwitchChange(hdpa);
+            if (i == INT_MAX) {
+                i = GetDesktopArrangementIndex(hdpa, g_createTBGroup_taskGroup);
+                Wh_Log(L"Inserting button group %p at %d", p, i);
+            }
         }
     }
 
@@ -536,12 +667,19 @@ bool HookExplorerPatcherSymbols(HMODULE explorerPatcherModule) {
          &CTaskBtnGroup_ITaskBtnGroup_vftable},
         {R"(?GetGroup@CTaskBtnGroup@@UEAAPEAUITaskGroup@@XZ)",
          &CTaskBtnGroup_GetGroup},
+        {R"(?GetFlags@CTaskGroup@@UEBAKXZ)", &CTaskGroup_GetFlags},
+        {R"(??_7CTaskListWnd@@6BITaskListUI@@@)",
+         &CTaskListWnd_ITaskListUI_vftable},
+        {R"(?IsOnPrimaryTaskband@CTaskListWnd@@UEAAHXZ)",
+         &CTaskListWnd_IsOnPrimaryTaskband},
         {R"(?_MoveTaskBtnGroup@CTaskListWnd@@IEAAJHH@Z)",
          &CTaskListWnd__MoveTaskBtnGroup_Original,
          CTaskListWnd__MoveTaskBtnGroup_Hook},
         {R"(?_CreateTBGroup@CTaskListWnd@@IEAAPEAUITaskBtnGroup@@PEAUITaskGroup@@H@Z)",
          &CTaskListWnd__CreateTBGroup_Original,
          CTaskListWnd__CreateTBGroup_Hook},
+        {R"(?_TaskCreated@CTaskListWnd@@IEAAJPEAUITaskGroup@@PEAUITaskItem@@H@Z)",
+         &CTaskListWnd__TaskCreated_Original, CTaskListWnd__TaskCreated_Hook},
         {R"(?_TaskDestroyedFinal@CTaskListWnd@@IEAAXPEAUITaskBtnGroup@@H@Z)",
          &CTaskListWnd__TaskDestroyedFinal_Original,
          CTaskListWnd__TaskDestroyedFinal_Hook},
@@ -673,6 +811,20 @@ bool HookTaskbarSymbols() {
             &CTaskBtnGroup_GetGroup,
         },
         {
+            {LR"(public: virtual unsigned long __cdecl CTaskGroup::GetFlags(void)const )"},
+            &CTaskGroup_GetFlags,
+        },
+        {
+            {LR"(const CTaskListWnd::`vftable'{for `ITaskListUI'})"},
+            &CTaskListWnd_ITaskListUI_vftable,
+        },
+        {
+            {LR"(public: virtual int __cdecl CTaskListWnd::IsOnPrimaryTaskband(void))"},
+            &CTaskListWnd_IsOnPrimaryTaskband,
+            nullptr,
+            true,  // Missing in Windows 10 1507 and 1511.
+        },
+        {
             // Windows 11.
             {LR"(public: virtual bool __cdecl CTaskListWnd::TryMoveGroup(struct ITaskGroup *,unsigned int))"},
             &CTaskListWnd_TryMoveGroup_Original,
@@ -688,6 +840,11 @@ bool HookTaskbarSymbols() {
             {LR"(protected: struct ITaskBtnGroup * __cdecl CTaskListWnd::_CreateTBGroup(struct ITaskGroup *,int))"},
             &CTaskListWnd__CreateTBGroup_Original,
             CTaskListWnd__CreateTBGroup_Hook,
+        },
+        {
+            {LR"(protected: long __cdecl CTaskListWnd::_TaskCreated(struct ITaskGroup *,struct ITaskItem *,int))"},
+            &CTaskListWnd__TaskCreated_Original,
+            CTaskListWnd__TaskCreated_Hook,
         },
         {
             {LR"(protected: void __cdecl CTaskListWnd::_TaskDestroyedFinal(struct ITaskBtnGroup *,int))"},
