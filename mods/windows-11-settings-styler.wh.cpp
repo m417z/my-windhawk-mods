@@ -8653,9 +8653,21 @@ struct Styler {
                        !value.try_as<FrameworkTemplate>();
             };
 
+        // The setter of a dynamic or empty value holds an `{x:Null}`
+        // placeholder. Reading it fails with E_INVALIDARG for properties which
+        // can't be null, such as numbers and enums.
+        auto hasPlaceholder = [&valueRules](size_t i) {
+            const auto& rule = valueRules[i];
+            return rule.isDynamic() || (rule.isXamlValue && rule.value.empty());
+        };
+
         try {
             bool hasObjectValues = false;
             for (size_t i = 0; i < valueRules.size() && !hasObjectValues; i++) {
+                if (hasPlaceholder(i)) {
+                    continue;
+                }
+
                 hasObjectValues = isObject(
                     style.Setters().GetAt(i).template as<Setter>().Value());
             }
@@ -8670,7 +8682,7 @@ struct Styler {
             for (size_t i = 0; i < valueRules.size(); i++) {
                 const auto setter =
                     style.Setters().GetAt(i).template as<Setter>();
-                const auto value = setter.Value();
+                const auto value = hasPlaceholder(i) ? nullptr : setter.Value();
                 const auto& visualState = valueRules[i].visualState;
                 auto& setters = result[setter.Property()];
                 if (isObject(value) && styleAgain.Setters()
