@@ -13219,6 +13219,11 @@ HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND hWnd,
                                           &backdropType, sizeof(backdropType));
 }
 
+// Without blur behind, the extended frame is drawn over the accent blur. It must
+// be enabled before the frame is extended: in Windows 11 26H1, once DWM has laid
+// out the extended frame without it, each activation change draws the frame.
+void SetBlurBehind(HWND hWnd, bool enable);
+
 using DwmExtendFrameIntoClientArea_t = decltype(&DwmExtendFrameIntoClientArea);
 DwmExtendFrameIntoClientArea_t DwmExtendFrameIntoClientArea_Original;
 HRESULT WINAPI DwmExtendFrameIntoClientArea_Hook(HWND hWnd,
@@ -13240,6 +13245,10 @@ HRESULT WINAPI DwmExtendFrameIntoClientArea_Hook(HWND hWnd,
     }
 
     Wh_Log(L">");
+
+    if (backgroundTranslucentEffect == BackgroundTranslucentEffect::kBlur) {
+        SetBlurBehind(hWnd, true);
+    }
 
     MARGINS margins = {-1, -1, -1, -1};
     return DwmExtendFrameIntoClientArea_Original(hWnd, &margins);
@@ -14534,8 +14543,7 @@ void WINAPI Element_PaintBorder_Hook(void* pThis,
 }
 
 // Based on the Translucent Windows mod.
-void SetAccentBlurBehind(HWND hWnd, bool enable) {
-    // Without blur behind, the extended frame is drawn over the accent blur.
+void SetBlurBehind(HWND hWnd, bool enable) {
     HRGN hRgn = enable ? CreateRectRgn(0, 0, -1, -1) : nullptr;
     DWM_BLURBEHIND blurBehind = {
         .dwFlags = DWM_BB_ENABLE | (enable ? DWM_BB_BLURREGION : 0u),
@@ -14546,7 +14554,9 @@ void SetAccentBlurBehind(HWND hWnd, bool enable) {
     if (hRgn) {
         DeleteObject(hRgn);
     }
+}
 
+void SetAccentBlur(HWND hWnd, bool enable) {
     if (!enable) {
         // Restore the accent policy set by WinUI when the window is created
         // (ACCENT_ENABLE_HOSTBACKDROP).
@@ -14627,6 +14637,10 @@ void ApplyBackgroundTranslucentEffect(
     Wh_Log(L"Applying background translucent effect %d for %08X",
            static_cast<int>(effect), (DWORD)(ULONG_PTR)hWnd);
 
+    if (effect == BackgroundTranslucentEffect::kBlur) {
+        SetBlurBehind(hWnd, true);
+    }
+
     if (effect != BackgroundTranslucentEffect::kDefault &&
         g_settings.backgroundTranslucentEffectRegion ==
             BackgroundTranslucentEffectRegion::kEntireWindow) {
@@ -14659,7 +14673,11 @@ void ApplyBackgroundTranslucentEffect(
     DwmSetWindowAttribute_Original(hWnd, DWMWA_SYSTEMBACKDROP_TYPE,
                                    &backdropType, sizeof(backdropType));
 
-    SetAccentBlurBehind(hWnd, effect == BackgroundTranslucentEffect::kBlur);
+    SetAccentBlur(hWnd, effect == BackgroundTranslucentEffect::kBlur);
+
+    if (effect != BackgroundTranslucentEffect::kBlur) {
+        SetBlurBehind(hWnd, false);
+    }
 }
 
 void TriggerWindowCompositionUpdate(HWND hWnd) {
