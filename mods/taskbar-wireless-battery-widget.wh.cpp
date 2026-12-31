@@ -1174,6 +1174,13 @@ struct Receiver {
         try {
             watcher = BluetoothLEAdvertisementWatcher();
             watcher.ScanningMode(BluetoothLEScanningMode::Passive);
+            // Matched by the Bluetooth service, so that other advertisements aren't delivered to this
+            // process. The proximity message fills a whole legacy advertisement, so it always comes first.
+            const uint8_t proximityPrefix[] = { 0x07, 0x19, 0x01 };
+            winrt::Windows::Storage::Streams::DataWriter writer;
+            writer.WriteBytes(proximityPrefix);
+            watcher.AdvertisementFilter().Advertisement().ManufacturerData().Append(
+                BluetoothLEManufacturerData(0x004C, writer.DetachBuffer()));
             token = watcher.Received([state = state](const auto&, const BluetoothLEAdvertisementReceivedEventArgs& args) {
                 try {
                     OnReceived(*state, args);
@@ -1249,15 +1256,17 @@ void SetAirPodsRefreshEvent(void* event) {
     std::lock_guard<std::mutex> lock(s->mutex); s->refresh = (HANDLE)event;
 }
 
-void StartAirPods() { GetReceiver().start(); }
+// Receives only while a supported model is paired, since only paired models are shown.
+void StartAirPods() {
+    g_paired = PairedAppleModels();
+    if (g_paired.empty()) GetReceiver().stop(); else GetReceiver().start();
+}
 void StopAirPods() {
     SetAirPodsRefreshEvent(nullptr);
     GetReceiver().stop();
 }
 
-void PollAirPods(PollContext& ctx, bool refreshPaired) {
-    StartAirPods();
-    if (refreshPaired) g_paired = PairedAppleModels();
+void PollAirPods(PollContext& ctx) {
     if (g_paired.empty()) return;
     auto s = GetReceiver().state;
     std::lock_guard<std::mutex> lock(s->mutex);
@@ -1322,13 +1331,13 @@ void RefreshAirPods(std::vector<DeviceStatus>& devices) {
         return s.key.compare(0, 15, L"airpods-nearby:") == 0;
     }), devices.end());
     PollContext ctx;
-    wb_driver_airpods::PollAirPods(ctx, false);
+    wb_driver_airpods::PollAirPods(ctx);
     devices.insert(devices.end(), ctx.out.begin(), ctx.out.end());
 }
 
 }
 
-void PollAirPods(PollContext& ctx) { if (ModConfig::airpodsEnabled) wb_driver_airpods::PollAirPods(ctx, true); }
+void PollAirPods(PollContext& ctx) { if (ModConfig::airpodsEnabled) wb_driver_airpods::PollAirPods(ctx); }
 
 void StartAirPods() {
     if (ModConfig::airpodsEnabled) {
