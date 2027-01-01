@@ -242,12 +242,15 @@ opened by itself.
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <functional>
 #include <future>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace winrt::Windows::UI::Xaml;
@@ -647,6 +650,86 @@ void RestoreSearchMenuToDefault() {
     }
 }
 
+constexpr auto kBoundsQueryTimeout = std::chrono::milliseconds(1000);
+
+// A query which timed out, and whose thread might still be running.
+struct PendingBoundsQuery {
+    std::future<std::optional<RECT>> future;
+    std::thread thread;
+};
+
+std::mutex g_pendingBoundsQueriesMutex;
+[[clang::no_destroy]] std::vector<PendingBoundsQuery> g_pendingBoundsQueries;
+
+// Runs the query on a separate thread to avoid COM deadlock when called from
+// the taskbar thread. If it times out, its thread is left to finish by itself,
+// and no other query is started until it does.
+std::optional<RECT> RunBoundsQuery(std::optional<RECT> (*query)(HWND),
+                                   HWND hTaskbarWnd) {
+    {
+        std::lock_guard lock(g_pendingBoundsQueriesMutex);
+
+        std::erase_if(g_pendingBoundsQueries, [](PendingBoundsQuery& pending) {
+            if (pending.future.wait_for(std::chrono::seconds(0)) ==
+                std::future_status::timeout) {
+                return false;
+            }
+
+            pending.thread.join();
+            return true;
+        });
+
+        if (!g_pendingBoundsQueries.empty()) {
+            Wh_Log(L"A previous query is still pending");
+            return std::nullopt;
+        }
+    }
+
+    std::packaged_task<std::optional<RECT>(HWND)> task(query);
+    auto future = task.get_future();
+    std::thread thread(std::move(task), hTaskbarWnd);
+
+    if (future.wait_for(kBoundsQueryTimeout) == std::future_status::timeout) {
+        Wh_Log(L"Timed out");
+        std::lock_guard lock(g_pendingBoundsQueriesMutex);
+        g_pendingBoundsQueries.push_back(
+            {std::move(future), std::move(thread)});
+        return std::nullopt;
+    }
+
+    thread.join();
+    return future.get();
+}
+
+void WaitForPendingBoundsQueries() {
+    std::lock_guard lock(g_pendingBoundsQueriesMutex);
+    for (auto& pending : g_pendingBoundsQueries) {
+        pending.thread.join();
+    }
+    g_pendingBoundsQueries.clear();
+}
+
+// Unlike CUIAutomation, CUIAutomation8 can limit the time a request waits for
+// an unresponsive window. A call can make several requests, so it can take
+// longer than the limit.
+winrt::com_ptr<IUIAutomation2> CreateUIAutomation() {
+    auto automation =
+        winrt::try_create_instance<IUIAutomation2>(CLSID_CUIAutomation8);
+    if (!automation) {
+        Wh_Log(L"Failed to create IUIAutomation2 instance");
+        return nullptr;
+    }
+
+    constexpr DWORD kTimeoutMs = kBoundsQueryTimeout.count();
+    if (FAILED(automation->put_ConnectionTimeout(kTimeoutMs)) ||
+        FAILED(automation->put_TransactionTimeout(kTimeoutMs))) {
+        Wh_Log(L"Failed to set UI Automation timeouts");
+        return nullptr;
+    }
+
+    return automation;
+}
+
 // Must run on a worker thread to avoid COM deadlock when called from the
 // taskbar thread.
 std::optional<RECT> GetShowDesktopButtonBoundsWorker(HWND hTaskbarWnd) {
@@ -667,10 +750,8 @@ std::optional<RECT> GetShowDesktopButtonBoundsWorker(HWND hTaskbarWnd) {
         }
     } comUninit{hrInit};
 
-    winrt::com_ptr<IUIAutomation> automation =
-        winrt::try_create_instance<IUIAutomation>(CLSID_CUIAutomation);
+    auto automation = CreateUIAutomation();
     if (!automation) {
-        Wh_Log(L"Failed to create IUIAutomation instance");
         return std::nullopt;
     }
 
@@ -809,19 +890,7 @@ std::optional<RECT> GetShowDesktopButtonBoundsWorker(HWND hTaskbarWnd) {
 }
 
 std::optional<RECT> GetShowDesktopButtonBounds(HWND hTaskbarWnd) {
-    // Run on a separate thread to avoid COM deadlock when called from the
-    // taskbar thread.
-    auto future = std::async(std::launch::async,
-                             GetShowDesktopButtonBoundsWorker, hTaskbarWnd);
-
-    // Wait with timeout.
-    if (future.wait_for(std::chrono::milliseconds(1000)) ==
-        std::future_status::timeout) {
-        Wh_Log(L"GetShowDesktopButtonBounds timed out");
-        return std::nullopt;
-    }
-
-    return future.get();
+    return RunBoundsQuery(GetShowDesktopButtonBoundsWorker, hTaskbarWnd);
 }
 
 // Must run on a worker thread to avoid COM deadlock when called from the
@@ -842,10 +911,8 @@ std::optional<RECT> GetStartButtonBoundsWorker(HWND hTaskbarWnd) {
         }
     } comUninit{hrInit};
 
-    winrt::com_ptr<IUIAutomation> automation =
-        winrt::try_create_instance<IUIAutomation>(CLSID_CUIAutomation);
+    auto automation = CreateUIAutomation();
     if (!automation) {
-        Wh_Log(L"Failed to create IUIAutomation instance");
         return std::nullopt;
     }
 
@@ -898,19 +965,7 @@ std::optional<RECT> GetStartButtonBoundsWorker(HWND hTaskbarWnd) {
 }
 
 std::optional<RECT> GetStartButtonBounds(HWND hTaskbarWnd) {
-    // Run on a separate thread to avoid COM deadlock when called from the
-    // taskbar thread.
-    auto future =
-        std::async(std::launch::async, GetStartButtonBoundsWorker, hTaskbarWnd);
-
-    // Wait with timeout.
-    if (future.wait_for(std::chrono::milliseconds(1000)) ==
-        std::future_status::timeout) {
-        Wh_Log(L"GetStartButtonBounds timed out");
-        return std::nullopt;
-    }
-
-    return future.get();
+    return RunBoundsQuery(GetStartButtonBoundsWorker, hTaskbarWnd);
 }
 
 // The primary taskbar keeps a hidden "Start" window at the position of its
@@ -3412,6 +3467,8 @@ void Wh_ModBeforeUninit() {
 
 void Wh_ModUninit() {
     Wh_Log(L">");
+
+    WaitForPendingBoundsQueries();
 }
 
 BOOL Wh_ModSettingsChanged(BOOL* bReload) {
