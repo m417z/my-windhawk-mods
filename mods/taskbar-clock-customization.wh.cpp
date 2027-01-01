@@ -281,6 +281,17 @@ styles, such as the font color and size.
         Pad with a single space, number only (for monospaced fonts)
     - zeroPadding: Pad with zeros, number only
     - noPadding: No padding, number only
+  - CpuUsageMetric: processorTime
+    $name: CPU usage metric
+    $description: >-
+      Processor Time is the percentage of time the CPU is busy, and matches Task
+      Manager in up-to-date Windows 11 versions. Processor Utility also takes
+      the CPU clock speed into account, and matches Task Manager in Windows 10
+      and older Windows 11 versions. It can show high values when the CPU runs
+      above its base clock speed.
+    $options:
+    - processorTime: Processor Time
+    - processorUtility: Processor Utility
   - UpdateInterval: 1
     $name: Update interval
     $description: >-
@@ -640,12 +651,18 @@ enum class PercentageFormat {
     noPadding,
 };
 
+enum class CpuUsageMetric {
+    processorTime,
+    processorUtility,
+};
+
 struct DataCollectionSettings {
     NetworkMetricsFormat networkMetricsFormat;
     int networkMetricsFixedDecimals;
     NetworkMetricsFormat diskMetricsFormat;
     int diskMetricsFixedDecimals;
     PercentageFormat percentageFormat;
+    CpuUsageMetric cpuUsageMetric;
     int updateInterval;
     StringSetting networkAdapterName;
     StringSetting gpuAdapterName;
@@ -3417,8 +3434,16 @@ bool QueryDataCollectionSession::AddMetric(MetricType type) {
             counter_path = L"\\PhysicalDisk(_Total)\\Disk Write Bytes/sec";
             break;
         case MetricType::kCpu:
-            counter_path =
-                L"\\Processor Information(_Total)\\% Processor Utility";
+            switch (g_settings.dataCollection.cpuUsageMetric) {
+                case CpuUsageMetric::processorTime:
+                    counter_path =
+                        L"\\Processor Information(_Total)\\% Processor Time";
+                    break;
+                case CpuUsageMetric::processorUtility:
+                    counter_path =
+                        L"\\Processor Information(_Total)\\% Processor Utility";
+                    break;
+            }
             break;
         case MetricType::kGpuUsage:
             counter_path = L"\\GPU Engine(*)\\Utilization Percentage";
@@ -7012,6 +7037,14 @@ void LoadSettings() {
     } else if (wcscmp(percentageFormat, L"noPadding") == 0) {
         g_settings.dataCollection.percentageFormat =
             PercentageFormat::noPadding;
+    }
+
+    g_settings.dataCollection.cpuUsageMetric = CpuUsageMetric::processorTime;
+    StringSetting cpuUsageMetric =
+        StringSetting::make(L"DataCollection.CpuUsageMetric");
+    if (wcscmp(cpuUsageMetric, L"processorUtility") == 0) {
+        g_settings.dataCollection.cpuUsageMetric =
+            CpuUsageMetric::processorUtility;
     }
 
     g_settings.dataCollection.updateInterval =
