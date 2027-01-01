@@ -60,7 +60,10 @@ sliding animation and window snapping.
 #include <tlhelp32.h>
 #include <windowsx.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cmath>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -619,12 +622,106 @@ private:
     MoveSnapshot* snapshot[3]{};
 };
 
+UINT g_slideFrameRegisteredMessage = RegisterWindowMessage(
+    L"Windhawk_SlideFrame_slick-window-arrangement");
+
+// Posts a message to the window each time the screen is refreshed. SetTimer
+// isn't used since it can't tick faster than about 64 times per second.
+class FrameNotifier {
+public:
+    FrameNotifier(HWND hWnd) : state(std::make_shared<State>(hWnd)) {
+        // The thread isn't waited for, so it holds a reference to the module.
+        HMODULE module;
+        if (!GetModuleHandleEx(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCWSTR)ThreadProc, &module)) {
+            return;
+        }
+
+        auto* param = new ThreadParam{ module, state };
+        HANDLE thread = CreateThread(nullptr, 0, ThreadProc, param, 0, nullptr);
+        if (!thread) {
+            delete param;
+            FreeLibrary(module);
+            return;
+        }
+
+        CloseHandle(thread);
+    }
+
+    ~FrameNotifier() {
+        state->stop = true;
+    }
+
+    FrameNotifier(const FrameNotifier&) = delete;
+    FrameNotifier& operator=(const FrameNotifier&) = delete;
+
+    // The next message is only posted after the previous one was handled, so
+    // that a slow window isn't flooded.
+    void FrameHandled() {
+        state->framePending = false;
+    }
+
+private:
+    struct State {
+        State(HWND hWnd) : hWnd(hWnd) {}
+
+        const HWND hWnd;
+        std::atomic<bool> stop = false;
+        std::atomic<bool> framePending = false;
+    };
+
+    struct ThreadParam {
+        HMODULE module;
+        std::shared_ptr<State> state;
+    };
+
+    static DWORD WINAPI ThreadProc(LPVOID lpParameter) {
+        auto* param = (ThreadParam*)lpParameter;
+        HMODULE module = param->module;
+        State& state = *param->state;
+
+        // Avoid waiting behind normal-priority work when the compositor clock ticks.
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+
+        // Available since Windows 11. DwmFlush also waits for the window's last
+        // move to be shown, which skips every other frame at high refresh rates.
+        using DCompositionWaitForCompositorClock_t = DWORD (WINAPI *)(UINT count, const HANDLE* handles, DWORD timeoutInMs);
+        DCompositionWaitForCompositorClock_t pDCompositionWaitForCompositorClock = nullptr;
+        HMODULE hDcomp = LoadLibraryEx(L"dcomp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (hDcomp) {
+            pDCompositionWaitForCompositorClock = (DCompositionWaitForCompositorClock_t)GetProcAddress(hDcomp, "DCompositionWaitForCompositorClock");
+        }
+
+        while (!state.stop) {
+            // The handles pointer can't be null, or the function fails in 32-bit
+            // processes.
+            HANDLE noHandles[1]{};
+            bool waited = pDCompositionWaitForCompositorClock &&
+                pDCompositionWaitForCompositorClock(0, noHandles, 100) == WAIT_OBJECT_0;
+            if (!waited && FAILED(DwmFlush())) {
+                Sleep(10);
+            }
+
+            if (!state.stop && !state.framePending.exchange(true) &&
+                !PostMessage(state.hWnd, g_slideFrameRegisteredMessage, 0, 0)) {
+                break;
+            }
+        }
+
+        if (hDcomp) {
+            FreeLibrary(hDcomp);
+        }
+
+        delete param;
+        FreeLibraryAndExitThread(module, 0);
+    }
+
+    std::shared_ptr<State> state;
+};
+
 struct WindowSlideTimer {
 public:
-    WindowSlideTimer(TIMERPROC proc, int cursorX, int cursorY, int x, int y, double velocityX, double velocityY, std::optional<WindowMagnet> windowMagnet) :
-        cursorPoint{ cursorX, cursorY }, x((double)x), y((double)y), velocityX(velocityX), velocityY(velocityY), windowMagnet(std::move(windowMagnet)) {
-        timerId = SetTimer(nullptr, 0, 10, proc);
-
+    WindowSlideTimer(HWND hWnd, int cursorX, int cursorY, int x, int y, double velocityX, double velocityY, std::optional<WindowMagnet> windowMagnet) :
+        frameNotifier(hWnd), cursorPoint{ cursorX, cursorY }, x((double)x), y((double)y), velocityX(velocityX), velocityY(velocityY), windowMagnet(std::move(windowMagnet)) {
         HMONITOR monitor = MonitorFromPoint(cursorPoint, MONITOR_DEFAULTTONEAREST);
 
         MONITORINFO monitorInfo = { sizeof(monitorInfo) };
@@ -632,47 +729,113 @@ public:
         CopyRect(&workArea, &monitorInfo.rcWork);
     }
 
-    ~WindowSlideTimer() {
-        KillTimer(nullptr, timerId);
-    }
-
     WindowSlideTimer(const WindowSlideTimer&) = delete;
     WindowSlideTimer(WindowSlideTimer&&) = delete;
     WindowSlideTimer& operator=(const WindowSlideTimer&) = delete;
     WindowSlideTimer& operator=(WindowSlideTimer&&) = delete;
 
-    UINT_PTR GetTimerId() const {
-        return timerId;
+    void FrameHandled() {
+        frameNotifier.FrameHandled();
     }
 
+    // The slide is calculated in steps of a fixed duration, so that it doesn't
+    // depend on the refresh rate. Each frame shows the window on its way from
+    // the previous step to the next one.
     bool SlideNextFrame(HWND hWnd) {
         RECT rect;
         GetWindowRect(hWnd, &rect);
-        if (frame != 0) {
-            // If the window's position or size changed, stop timer.
-            if (
-                lastX != rect.left ||
-                lastY != rect.top ||
-                lastCx != rect.right - rect.left ||
-                lastCy != rect.bottom - rect.top
-            ) {
-                return false;
-            }
+
+        auto now = std::chrono::steady_clock::now();
+        if (step == 0) {
+            startTime = now;
         }
-
-        int prevX = (int)x;
-        int prevY = (int)y;
-
-        // The default timer resolution on Windows is 15.6 ms.
-        x += velocityX / (1000.0 / 15.6);
-        y += velocityY / (1000.0 / 15.6);
-
-        int currentX = (int)x;
-        int currentY = (int)y;
-
-        if (currentX == prevX && currentY == prevY) {
+        // If the window's position or size changed, stop timer.
+        else if (
+            lastX != rect.left ||
+            lastY != rect.top ||
+            lastCx != rect.right - rect.left ||
+            lastCy != rect.bottom - rect.top
+        ) {
             return false;
         }
+
+        double elapsedSteps = std::chrono::duration<double, std::milli>(now - startTime).count() / kStepMs;
+
+        bool sliding = true;
+        while (sliding && stepEnd <= elapsedSteps) {
+            sliding = CalculateNextStep(hWnd, rect);
+        }
+
+        double progress = 1.0;
+        if (sliding) {
+            double t = (elapsedSteps - stepStart) / (stepEnd - stepStart);
+            progress = t * (2.0 - (1.0 - stepSpeedRatio) * t) / (1.0 + stepSpeedRatio);
+        }
+
+        int currentX = (int)(prevX + (x - prevX) * progress);
+        int currentY = (int)(prevY + (y - prevY) * progress);
+
+        // Move both axes at once, when the faster one gets to its next pixel.
+        // Otherwise, the window wobbles when it moves slowly.
+        bool fasterAxisMoved = std::abs(x - prevX) >= std::abs(y - prevY)
+            ? currentX != rect.left
+            : currentY != rect.top;
+        if (!fasterAxisMoved && (sliding || !snapped)) {
+            currentX = rect.left;
+            currentY = rect.top;
+        }
+
+        if (currentX != rect.left || currentY != rect.top) {
+            SetWindowPos(hWnd, nullptr, currentX, currentY, 0, 0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
+
+        lastX = currentX;
+        lastY = currentY;
+        lastCx = rect.right - rect.left;
+        lastCy = rect.bottom - rect.top;
+
+        return sliding;
+    }
+
+private:
+    static constexpr double kStepMs = 15.6;
+    static constexpr int kMaxSteps = 50;
+
+    bool CalculateNextStep(HWND hWnd, const RECT& rect) {
+        int slidingAnimationSlowdown = std::clamp(g_settings.slidingAnimationSlowdown, 1, 99);
+
+        // Slow down evenly until a full stop. Windows can only be placed at
+        // whole pixels, so reducing the speed by a percentage each time ends
+        // with visible single-pixel steps. The duration is chosen so that the
+        // window travels the same distance as with that percentage.
+        double totalSteps = 200.0 / slidingAnimationSlowdown;
+        double remainingSteps = totalSteps - step;
+        if (step >= kMaxSteps || remainingSteps <= 0.0) {
+            return false;
+        }
+
+        double stepDuration = std::min(remainingSteps, 1.0);
+        double slowdownMultiplier = remainingSteps > 1.0 ? (remainingSteps - 1.0) / remainingSteps : 0.0;
+        double stepFactor = 0.5 * (1.0 + slowdownMultiplier) * stepDuration / (1000.0 / kStepMs);
+
+        double nextX = x + velocityX * stepFactor;
+        double nextY = y + velocityY * stepFactor;
+
+        int currentX = (int)nextX;
+        int currentY = (int)nextY;
+
+        bool fasterAxisMoved = std::abs(nextX - x) >= std::abs(nextY - y)
+            ? currentX != (int)x
+            : currentY != (int)y;
+        if (!fasterAxisMoved) {
+            return false;
+        }
+
+        prevX = x;
+        prevY = y;
+        x = nextX;
+        y = nextY;
 
         POINT anchor{ currentX + cursorPoint.x, currentY + cursorPoint.y };
         if (!PtInRect(&workArea, anchor)) {
@@ -712,19 +875,10 @@ public:
             }
         }
 
-        int slidingAnimationSlowdown = g_settings.slidingAnimationSlowdown;
-        if (slidingAnimationSlowdown < 1) {
-            slidingAnimationSlowdown = 1;
-        }
-        else if (slidingAnimationSlowdown > 99) {
-            slidingAnimationSlowdown = 99;
-        }
-
-        double slowdownMultiplier = (100 - g_settings.slidingAnimationSlowdown) / 100.0;
-
         velocityX *= slowdownMultiplier;
         velocityY *= slowdownMultiplier;
 
+        snapped = false;
         if (windowMagnet) {
             int magnetX = currentX;
             int magnetY = currentY;
@@ -734,35 +888,35 @@ public:
 
             if (magnetX != currentX) {
                 x = magnetX;
-                currentX = magnetX;
                 velocityX = 0.0;
+                snapped = true;
             }
 
             if (magnetY != currentY) {
                 y = magnetY;
-                currentY = magnetY;
                 velocityY = 0.0;
+                snapped = true;
             }
         }
 
-        SetWindowPos(hWnd, nullptr, currentX, currentY, 0, 0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-
-        lastX = currentX;
-        lastY = currentY;
-        lastCx = rect.right - rect.left;
-        lastCy = rect.bottom - rect.top;
-
-        frame++;
-        return frame < 50;
+        stepStart = step;
+        stepEnd = step + stepDuration;
+        stepSpeedRatio = slowdownMultiplier;
+        step++;
+        return true;
     }
 
-private:
-    UINT_PTR timerId;
-    int frame = 0;
+    FrameNotifier frameNotifier;
+    std::chrono::steady_clock::time_point startTime;
+    int step = 0;
+    double stepStart = 0.0;
+    double stepEnd = 0.0;
+    double stepSpeedRatio = 1.0;
+    bool snapped = false;
     POINT cursorPoint;
     RECT workArea;
     double x, y;
+    double prevX = 0.0, prevY = 0.0;
     double velocityX, velocityY;
     int lastX, lastY, lastCx, lastCy;
     std::optional<WindowMagnet> windowMagnet;
@@ -816,26 +970,21 @@ bool KillWindowSlideTimer(HWND hWnd)
     return true;
 }
 
-void CALLBACK WindowSlideTimerProc(HWND hWnd, UINT uMsg, UINT_PTR idTimer, DWORD dwTime)
+void OnSlideFrame(HWND hWnd)
 {
-    auto it = g_winSlideTimers.begin();
-    for (; it != g_winSlideTimers.end(); ++it) {
-        auto& timer = it->second;
-        if (timer.GetTimerId() == idTimer) {
-            break;
-        }
-    }
-
+    auto it = g_winSlideTimers.find(hWnd);
     if (it == g_winSlideTimers.end()) {
         return;
     }
 
-    HWND hTargetWnd = it->first;
     auto& timer = it->second;
 
-    if (!timer.SlideNextFrame(hTargetWnd)) {
+    if (timer.SlideNextFrame(hWnd)) {
+        timer.FrameHandled();
+    }
+    else {
         g_winSlideTimers.erase(it);
-        UnsubclassWindow(hTargetWnd);
+        UnsubclassWindow(hWnd);
     }
 }
 
@@ -867,7 +1016,7 @@ void OnExitSizeMove(HWND hWnd)
             DWORD messagePos = GetMessagePos();
 
             g_winSlideTimers.try_emplace(hWnd,
-                WindowSlideTimerProc,
+                hWnd,
                 GET_X_LPARAM(messagePos) - x,
                 GET_Y_LPARAM(messagePos) - y,
                 x,
@@ -1031,6 +1180,11 @@ LRESULT CALLBACK SubclassWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPa
         break;
 
     default:
+        if (uMsg == g_slideFrameRegisteredMessage) {
+            OnSlideFrame(hWnd);
+            return 0;
+        }
+
         if (uMsg == g_unsubclassRegisteredMessage) {
             KillWindowSlideTimer(hWnd);
             RemoveWindowSubclass(hWnd, SubclassWndProc, 0);
