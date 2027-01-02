@@ -2,7 +2,7 @@
 // @id              taskbar-wireless-battery-widget
 // @name            Taskbar Wireless Battery Widget
 // @description     Show wireless device battery levels as part of the taskbar itself, or as tray icons. Based on BatteryHub's device support.
-// @version         1.0
+// @version         1.1
 // @author          m417z
 // @github          https://github.com/m417z
 // @twitter         https://twitter.com/m417z
