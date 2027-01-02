@@ -67,9 +67,11 @@ be used:
     `<m>`, for example, `%date2_tz1%`.
 * `%lunar%` - the lunisolar date according to the lunar calendar and the lunar
   date format configured in settings.
-  * `%lunar_day%` - the lunar day of the month (e.g. `15`).
-  * `%lunar_month%` - the lunar month of the year (e.g. `8`, or with a leap
-    month indicator if applicable).
+  * `%lunar_day%` - the lunar day of the month (e.g. `15` for Vietnamese and in
+    the numeric format, `十五` for Chinese, `15일` for Korean).
+  * `%lunar_month%` - the lunar month of the year (e.g. `8` for Vietnamese and
+    in the numeric format, `八月` for Chinese, `8월` for Korean), with a leap
+    month indicator if applicable.
   * `%lunar_year%` - the cyclical year name (e.g. `Giáp Thìn` for Vietnamese,
     `甲辰` for Chinese, `갑진` for Korean), or the year number in the numeric
     format (e.g. `2024`).
@@ -308,7 +310,8 @@ styles, such as the font color and size.
     $description: >-
       The GPU adapter to use for GPU usage, VRAM, and temperature metrics. Leave
       empty to auto-detect (uses the adapter with the most dedicated VRAM).
-      Partial match is supported. To list adapters, run:
+      %gpu_nvidia% is only available if the adapter is an NVIDIA GPU. Partial
+      match is supported. To list adapters, run:
 
       wmic path win32_videocontroller get Name
   $name: System performance metrics
@@ -3119,13 +3122,16 @@ void InvalidateDxgiAdapterInfo() {
 class NvidiaGpuUsage {
    public:
     std::optional<double> Read(LUID luid) {
-        // DXGI can list a re-enabled GPU before the NVIDIA driver is ready, so
-        // retry a failed bind.
-        constexpr ULONGLONG kBindRetryMs = 5000;
+        bool adapterChanged = !luid_ || luid_->LowPart != luid.LowPart ||
+                              luid_->HighPart != luid.HighPart;
         ULONGLONG now = GetTickCount64();
-        if (!luid_ || luid_->LowPart != luid.LowPart ||
-            luid_->HighPart != luid.HighPart ||
-            (!gpu_ && now - lastBindTime_ >= kBindRetryMs)) {
+        // DXGI can list a re-enabled GPU before the NVIDIA driver is ready, so
+        // retry a failed bind. Back off, since binding is slow and the failure
+        // can be lasting, e.g. for linked GPUs.
+        if (adapterChanged || (!gpu_ && now - lastBindTime_ >= bindRetryMs_)) {
+            bindRetryMs_ = adapterChanged
+                               ? kMinBindRetryMs
+                               : std::min(bindRetryMs_ * 2, kMaxBindRetryMs);
             Reset();
             luid_ = luid;
             lastBindTime_ = now;
@@ -3169,6 +3175,9 @@ class NvidiaGpuUsage {
     }
 
    private:
+    static constexpr ULONGLONG kMinBindRetryMs = 5 * 1000;
+    static constexpr ULONGLONG kMaxBindRetryMs = 5 * 60 * 1000;
+
     struct LogicalGpuData {
         UINT version;
         LUID* osAdapterId;
@@ -3233,6 +3242,7 @@ class NvidiaGpuUsage {
 
     std::optional<LUID> luid_;
     ULONGLONG lastBindTime_ = 0;
+    ULONGLONG bindRetryMs_ = kMinBindRetryMs;
     HMODULE module_ = nullptr;
     int (*unload_)() = nullptr;
     int (*getPstates_)(void*, DynamicPstates*) = nullptr;
