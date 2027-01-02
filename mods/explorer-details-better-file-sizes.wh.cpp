@@ -804,6 +804,31 @@ static BOOL _everything3_wchar_buf_grow_length(_everything3_wchar_buf_t *wcbuf, 
 	return FALSE;
 }
 
+// Bound each pending Everything 1.5 pipe wait without reusing active OVERLAPPED state.
+constexpr DWORD kEverything3IpcTimeoutMs = 1000;
+
+static BOOL _everything3_wait_for_overlapped_io(_everything3_client_t *client,
+                                                OVERLAPPED *overlapped) {
+	HANDLE wait_handles[2] = {client->shutdown_event, overlapped->hEvent};
+	DWORD wait_ret = WaitForMultipleObjects(2, wait_handles, FALSE,
+	                                        kEverything3IpcTimeoutMs);
+	if (wait_ret == WAIT_OBJECT_0 + 1) {
+		return TRUE;
+	}
+
+	DWORD error = wait_ret == WAIT_OBJECT_0 ? EVERYTHING3_ERROR_SHUTDOWN
+	            : wait_ret == WAIT_TIMEOUT ? EVERYTHING3_ERROR_CANCELLED
+	                                       : EVERYTHING3_ERROR_SERVER;
+	// CancelIoEx can race with completion. Drain before the OVERLAPPED state
+	// or its associated buffer is reused; requesting cancellation alone is
+	// not evidence that the kernel operation has finished.
+	CancelIoEx(client->pipe_handle, overlapped);
+	DWORD transferred = 0;
+	GetOverlappedResult(client->pipe_handle, overlapped, &transferred, TRUE);
+	SetLastError(error);
+	return FALSE;
+}
+
 static BOOL _everything3_write_pipe(_everything3_client_t *client, const void *in_data, DWORD in_size) {
 	const BYTE *send_p;
 	DWORD send_run;
@@ -835,30 +860,7 @@ static BOOL _everything3_write_pipe(_everything3_client_t *client, const void *i
 			last_error = GetLastError();
 
 			if ((last_error == ERROR_IO_INCOMPLETE) || (last_error == ERROR_IO_PENDING)) {
-				HANDLE wait_handles[2];
-				DWORD wait_ret;
-
-				wait_handles[0] = client->shutdown_event;
-				wait_handles[1] = client->send_event;
-
-				wait_ret = WaitForMultipleObjects(2, wait_handles, FALSE, INFINITE);
-
-				if (wait_ret == WAIT_OBJECT_0) {
-					SetLastError(EVERYTHING3_ERROR_SHUTDOWN);
-
-					// cancel pending IO and wait for it to complete.
-					CancelIo(client->pipe_handle);
-					GetOverlappedResult(client->pipe_handle, &client->send_overlapped, &numwritten, TRUE);
-
-					return FALSE;
-				}
-
-				if (wait_ret != WAIT_OBJECT_0 + 1) {
-					SetLastError(EVERYTHING3_ERROR_SERVER);
-
-					CancelIo(client->pipe_handle);
-					GetOverlappedResult(client->pipe_handle, &client->send_overlapped, &numwritten, TRUE);
-
+				if (!_everything3_wait_for_overlapped_io(client, &client->send_overlapped)) {
 					return FALSE;
 				}
 
@@ -987,30 +989,7 @@ static BOOL _everything3_recv_data(_everything3_client_t *client, void *buf, SIZ
 			last_error = GetLastError();
 
 			if ((last_error == ERROR_IO_INCOMPLETE) || (last_error == ERROR_IO_PENDING)) {
-				HANDLE wait_handles[2];
-				DWORD wait_ret;
-
-				wait_handles[0] = client->shutdown_event;
-				wait_handles[1] = client->recv_event;
-
-				wait_ret = WaitForMultipleObjects(2, wait_handles, FALSE, INFINITE);
-
-				if (wait_ret == WAIT_OBJECT_0) {
-					SetLastError(EVERYTHING3_ERROR_SHUTDOWN);
-
-					// cancel pending IO and wait for it to complete.
-					CancelIo(client->pipe_handle);
-					GetOverlappedResult(client->pipe_handle, &client->recv_overlapped, &numread, TRUE);
-
-					break;
-				}
-
-				if (wait_ret != WAIT_OBJECT_0 + 1) {
-					SetLastError(EVERYTHING3_ERROR_SHUTDOWN);
-
-					CancelIo(client->pipe_handle);
-					GetOverlappedResult(client->pipe_handle, &client->recv_overlapped, &numread, TRUE);
-
+				if (!_everything3_wait_for_overlapped_io(client, &client->recv_overlapped)) {
 					break;
 				}
 
@@ -1569,18 +1548,30 @@ unsigned Everything4Wh_GetFileSize(PCWSTR folderPath,
         if (!g_everything4Wh_Thread) {
             g_everything4Wh_ThreadReadyEvent =
                 CreateEvent(nullptr, TRUE, FALSE, nullptr);
-
-            g_everything4Wh_Thread = CreateThread(
-                nullptr, 0, Everything4Wh_Thread, nullptr, 0, nullptr);
-            if (g_everything4Wh_Thread) {
-                // Wait for a message queue to be created.
-                WaitForSingleObject(g_everything4Wh_ThreadReadyEvent, INFINITE);
-                CloseHandle(g_everything4Wh_ThreadReadyEvent);
+            if (!g_everything4Wh_ThreadReadyEvent) {
+                Wh_Log(L"CreateEvent failed: %d", GetLastError());
             } else {
-                Wh_Log(L"CreateThread failed: %d", GetLastError());
-            }
+                g_everything4Wh_Thread = CreateThread(
+                    nullptr, 0, Everything4Wh_Thread, nullptr, 0, nullptr);
+                if (g_everything4Wh_Thread) {
+                    // All startup exits signal readiness, including failures.
+                    WaitForSingleObject(g_everything4Wh_ThreadReadyEvent,
+                                        INFINITE);
+                    CloseHandle(g_everything4Wh_ThreadReadyEvent);
+                    g_everything4Wh_ThreadReadyEvent = nullptr;
 
-            g_everything4Wh_ThreadReadyEvent = nullptr;
+                    if (!g_gsReceiverWnd) {
+                        // The failed worker has signaled and is exiting.
+                        WaitForSingleObject(g_everything4Wh_Thread, INFINITE);
+                        CloseHandle(g_everything4Wh_Thread);
+                        g_everything4Wh_Thread = nullptr;
+                    }
+                } else {
+                    Wh_Log(L"CreateThread failed: %d", GetLastError());
+                    CloseHandle(g_everything4Wh_ThreadReadyEvent);
+                    g_everything4Wh_ThreadReadyEvent = nullptr;
+                }
+            }
         }
     }
 
@@ -1709,6 +1700,7 @@ DWORD WINAPI Everything4Wh_Thread(void* parameter) {
     HANDLE hEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
     if (!hEvent) {
         Wh_Log(L"CreateEvent failed");
+        SetEvent(g_everything4Wh_ThreadReadyEvent);
         return 1;
     }
 
@@ -1722,6 +1714,7 @@ DWORD WINAPI Everything4Wh_Thread(void* parameter) {
     if (!RegisterClassEx(&wc)) {
         Wh_Log(L"RegisterClassEx failed");
         CloseHandle(hEvent);
+        SetEvent(g_everything4Wh_ThreadReadyEvent);
         return 1;
     }
 
@@ -1732,6 +1725,7 @@ DWORD WINAPI Everything4Wh_Thread(void* parameter) {
         Wh_Log(L"CreateWindowEx failed");
         UnregisterClass(wc.lpszClassName, wc.hInstance);
         CloseHandle(hEvent);
+        SetEvent(g_everything4Wh_ThreadReadyEvent);
         return 1;
     }
 
