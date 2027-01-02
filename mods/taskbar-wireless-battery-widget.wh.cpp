@@ -89,7 +89,9 @@ devices twice.
 - Sony Bluetooth headphones and earbuds, such as the WH-1000XM3, are only
   asked for their battery level when enabled in settings, at most every 5
   minutes, over the Bluetooth channel of the Sony Headphones Connect app. They
-  may not answer while that app on a phone is connected to them.
+  may not answer while that app on a phone is connected to them. Their answer is
+  shown instead of the level from Windows, if there is one. The WH-1000XM6 isn't
+  asked; its level is read from Windows.
 - Standard Bluetooth battery readings depend on what Windows exposes.
 - A phone's battery is read from the status file of Microsoft Phone Link, when
   Phone Link is set up. The phone itself isn't contacted.
@@ -134,9 +136,10 @@ devices twice.
   VGN, VXE and IQUNIX keyboards and of the AJAZZ AK992 are asked every 10
   minutes, also after a failed query.
 - The Logitech G435 on its newer dongle is read only when enabled in settings,
-  at most every 10 minutes while an app uses its audio, and the dongle's mode
-  is set back after each read. Its voltage curve, measured down to the
-  headset's shutdown, reads lower than BatteryHub's near empty.
+  at most every 10 minutes (sooner after a read without an answer) while an app
+  uses its audio, and the dongle's mode is set back after each read. Its
+  voltage curve, measured down to the headset's shutdown, reads lower than
+  BatteryHub's near empty.
 - Sony Bluetooth headphones are read only when enabled in settings.
 - AirPods are read by the mod's own receiver, which is off by default (see
   below).
@@ -184,9 +187,10 @@ Battery) and the [Chinese / G87 adaptation](https://git.krisgfx.com/krisgfx/Wire
 The original port to a Windhawk mod was done by [yaoiyiXu](https://github.com/yaoiyiXu)
 in [windhawk-mods#7564](https://github.com/ramensoftware/windhawk-mods/pull/7564).
 AirPods protocol reference: [SpriteOvO/AirPodsDesktop](https://github.com/SpriteOvO/AirPodsDesktop)
-(GPL-3.0-or-later). Logitech G435 voltage curve and mode replies:
-[minchiki/g435-hub](https://github.com/minchiki/g435-hub) (MIT). Sony
-headphones protocol: [Gadgetbridge](https://codeberg.org/Freeyourgadget/Gadgetbridge).
+(GPL-3.0-or-later). Logitech G435 voltage curve:
+[minchiki/g435-hub](https://github.com/minchiki/g435-hub) (MIT), and dongle
+replies: [DsGrilo/G435-Battery-app](https://github.com/DsGrilo/G435-Battery-app)
+(MIT). Sony headphones protocol: [Gadgetbridge](https://codeberg.org/Freeyourgadget/Gadgetbridge).
 The dedicated host follows the official Windhawk "Mods as tools" example.
 */
 // ==/WindhawkModReadme==
@@ -227,9 +231,11 @@ The dedicated host follows the official Windhawk "Mods as tools" example.
 - enableSonyHeadphones: false
   $name: Read Sony Bluetooth headphones and earbuds
   $description: >-
-    For models such as the WH-1000XM3, which Windows shows no battery level
-    for. They are asked at most every 5 minutes, over the Bluetooth channel of
-    the Sony Headphones Connect app.
+    For models that Windows shows no battery level for, such as the
+    WH-1000XM3, and for the levels of each earbud and the case. All connected
+    models except the WH-1000XM6 are asked, also those that Windows shows a
+    level for, at most every 5 minutes, over the Bluetooth channel of the Sony
+    Headphones Connect app.
 - ignoredDevices: [""]
   $name: Devices to exclude
   $description: >-
@@ -279,10 +285,12 @@ The dedicated host follows the official Windhawk "Mods as tools" example.
 //    Nape Pro, BM25 and M6, and not D068.
 //  * logitech reads the MX Master 4 like other mice, and has no charging curve for the PRO X Wireless.
 //  * logitech_g435_0adf only runs when enabled in the settings. It sets the dongle's remote mode back after a
-//    read, reads a headset that answered at most every 10 minutes and only while its audio is in use, uses
+//    read, and doesn't read when the headset isn't linked or the mode isn't known. It reads the headset at most
+//    every 10 minutes (sooner after a read without an answer) and only while its audio is in use, uses
 //    minchiki/g435-hub's voltage curve and infers charging like logitech_g435_0acb.
 //  * sony_headphones only runs when enabled in the settings. It sends nothing after an unknown init reply, keys
-//    the headphones like the Bluetooth fallback and skips the devices to exclude.
+//    the headphones like the Bluetooth fallback, and skips the devices to exclude and those without an audio
+//    profile (PlayStation controllers).
 //  * The BlackShark V3 / V3 X rate limit also applies to queries that fail, and atk_keyboard does not ask a
 //    receiver again 30 s after a failed query.
 //  * ajazz_ak992 asks the receiver at most every 10 minutes rather than every poll, waits up to 1 s for a reply
@@ -331,6 +339,7 @@ The dedicated host follows the official Windhawk "Mods as tools" example.
 #include <set>
 #include <setupapi.h>
 #include <shellapi.h>
+#include <span>
 #include <string>
 #include <thread>
 #include <tlhelp32.h>
@@ -9292,23 +9301,29 @@ namespace wb_driver_logitech_g435 {
 // FF00:0001 (unnumbered 64-byte reports) carries frames <cmd> <body length> <CRC lo> <CRC hi> <body...>,
 // zero-padded, with a CRC-16/XMODEM over the whole frame (CRC field zeroed). A read session:
 //   84 01, 85 01, 80 <OTA IOCTL_READ_MAX_LEN>          open, as captured
-//   80 50 41 <category> <seq> <length field> <command>  "PA" command for the radio SoC:
-//     REMOTE_GET_MODE  0E E0         reply ... 02 00 E0 <mode>
-//     REMOTE_SET_MODE  0E E1 <mode>  status only
-//     GET_BATTERY      06 00 31      reply ... 07 00 06 <seq> 00 <mV lo> <mV hi>
+//   80 50 41 <category> <seq> <length field> <command>  "PA" command for the radio SoC, and its reply:
+//     GET_CONNECT_STATUS  0E E6         E6 <status>, bit 3 = the headset is linked
+//     REMOTE_GET_MODE     0E E0         E0 <mode>
+//     REMOTE_SET_MODE     0E E1 <mode>  status only
+//     GET_BATTERY         06 00 31      06 <seq | 80> 00 <mV lo> <mV hi>
 //   85 02                                               close
+// Input reports are <length> <frames>, followed by leftovers of earlier reports. A frame is 50 49 <type> <seq>
+// <timestamp, 4 bytes> <reply length, 2 bytes little-endian> <reply>.
 // GET_BATTERY reaches the headset only in remote mode 1; in mode 0, which the dongle starts in, the dongle
 // answers it itself. The mode only selects where the dongle routes commands, and it is set back after the
 // read. There is no charging flag.
-// Protocol: github.com/portyporty/g435-battery-percentage, via BatteryHub. The mode reply, the voltage curve
-// and the charging rule are from github.com/minchiki/g435-hub (MIT), measured on the older 0ACB dongle,
-// which passes the same PA commands. Untested here.
+// Protocol: github.com/portyporty/g435-battery-percentage, via BatteryHub. The input reports and the connect
+// status are from github.com/DsGrilo/G435-Battery-app (MIT), which has captures of this dongle. The voltage
+// curve and the charging rule are from github.com/minchiki/g435-hub (MIT), measured on the older 0ACB dongle.
+// Untested here.
 namespace {
 
 constexpr USHORT kVid = 0x046D, kPid = 0x0ADF;
-constexpr BYTE kCatOta = 0x06, kCatWireless = 0x0E, kGetMode = 0xE0, kSetMode = 0xE1;
+constexpr BYTE kCatOta = 0x06, kCatWireless = 0x0E, kGetMode = 0xE0, kSetMode = 0xE1, kGetConnectStatus = 0xE6;
 // Each read reaches the headset over the radio, which may keep it from switching itself off when idle.
 constexpr ULONGLONG kReadIntervalMs = 10 * 60 * 1000;
+// After a read without an answer the interval is 1, 2, 4, 8, then 10 minutes.
+constexpr ULONGLONG kFirstRetryMs = 60 * 1000;
 const std::vector<BYTE> kSessionInit = { 0x50, 0x41, 0x06, 0x01, 0x0D, 0x00, 0x25, 0x34, 0x12, 0x5A,
                                          0x5A, 0x01, 0x00, 0x00, 0x00, 0xF0, 0x00, 0x00, 0x00 };
 // PKEY_Device_ContainerId
@@ -9338,30 +9353,36 @@ bool Send(HidDev& d, BYTE cmd, const std::vector<BYTE>& body, int waitMs) {
     return true;
 }
 
-// Sends a frame and returns the first value `parse` finds (>= 0) in a reply within `waitMs`, or -1.
+// Returns the first value `parse` finds (>= 0) in the replies of an input report, or -1.
 template <class Parse>
-int Ask(HidDev& d, BYTE cmd, const std::vector<BYTE>& body, int waitMs, Parse parse) {
-    int v = -1;
-    AskHid(d, Frame(cmd, body), waitMs, [&](const std::vector<BYTE>& r) { return (v = parse(r)) >= 0; });
-    return v;
-}
-
-int ParseMode(const std::vector<BYTE>& r) {
-    for (size_t i = 0; i + 4 <= r.size(); i++)
-        if (r[i] == 0x02 && r[i + 1] == 0x00 && r[i + 2] == kGetMode) return r[i + 3];
-    return -1;
-}
-
-int ParseMillivolts(const std::vector<BYTE>& r) {
-    for (size_t i = 0; i + 8 <= r.size(); i++) {
-        if (r[i] || r[i + 1] != 0x07 || r[i + 2] || r[i + 3] != kCatOta || r[i + 5]) continue;
-        int mv = r[i + 6] | (r[i + 7] << 8);
-        if (mv >= 2500 && mv <= 4500) return mv;
+int ParseReport(std::span<const BYTE> r, Parse parse) {
+    if (r.empty()) return -1;
+    r = r.subspan(1, std::min<size_t>(r[0], r.size() - 1));
+    while (r.size() >= 10 && r[0] == 0x50 && r[1] == 0x49) {
+        size_t len = r[8] | (r[9] << 8);
+        if (len > r.size() - 10) break;
+        int v = parse(r.subspan(10, len));
+        if (v >= 0) return v;
+        r = r.subspan(10 + len);
     }
     return -1;
 }
 
-// The headset's battery voltage, or -1 without an answer (headset off or out of range).
+// Sends a frame and returns the first value `parse` finds (>= 0) in a reply within `waitMs`, or -1.
+template <class Parse>
+int Ask(HidDev& d, BYTE cmd, const std::vector<BYTE>& body, int waitMs, Parse parse) {
+    int v = -1;
+    AskHid(d, Frame(cmd, body), waitMs, [&](const std::vector<BYTE>& r) { return (v = ParseReport(r, parse)) >= 0; });
+    return v;
+}
+
+int ParseMillivolts(std::span<const BYTE> reply) {
+    if (reply.size() < 5 || reply[0] != kCatOta || reply[2]) return -1;
+    int mv = reply[3] | (reply[4] << 8);
+    return mv >= 2500 && mv <= 4500 ? mv : -1;
+}
+
+// The headset's battery voltage, or -1 when it's off or out of range, or the dongle's mode can't be read.
 int ReadMillivolts(HidDev& d) {
     if (!Send(d, 0x84, { 0x01 }, 50)) return -1;
     struct Session {
@@ -9377,14 +9398,21 @@ int ReadMillivolts(HidDev& d) {
         seq = (BYTE)(seq % 127 + 1);
         return body;
     };
-    // A reply that isn't recognized is taken as mode 0.
-    bool remote = Ask(d, 0x80, pa(kCatWireless, 1, { kGetMode }), 120, ParseMode) == 1;
-    if (!remote) {
+    auto get = [&](BYTE command) {
+        return Ask(d, 0x80, pa(kCatWireless, 1, { command }), 600, [&](std::span<const BYTE> reply) {
+            return reply.size() >= 2 && reply[0] == command ? reply[1] : -1;
+        });
+    };
+    int status = get(kGetConnectStatus);
+    if (status >= 0 && !(status & 0x08)) return -1;
+    int mode = get(kGetMode);
+    if (mode < 0) return -1;  // it couldn't be set back
+    if (mode != 1) {
         Send(d, 0x80, pa(kCatWireless, 2, { kSetMode, 0x01 }), 120);
         Send(d, 0x80, pa(kCatWireless, 1, { kGetMode }), 120);
     }
     int mv = Ask(d, 0x80, pa(kCatOta, 1, { 0x00, 0x31 }), 250, ParseMillivolts);
-    if (!remote) Send(d, 0x80, pa(kCatWireless, 2, { kSetMode, 0x00 }), 120);
+    if (mode != 1) Send(d, 0x80, pa(kCatWireless, 2, { kSetMode, (BYTE)mode }), 120);
     return mv;
 }
 
@@ -9467,9 +9495,14 @@ bool AudioInUse(const GUID& container) {
 }
 
 struct State {
-    ULONGLONG readAt = 0;  // the last read, if the headset answered it
+    ULONGLONG readAt = 0;  // the last read, answered or not
+    int failures = 0;      // reads in a row without an answer
     DeviceStatus last;
     ChargeInference charge;
+
+    ULONGLONG IntervalMs() const {
+        return failures ? std::min(kFirstRetryMs << std::min(failures - 1, 4), kReadIntervalMs) : kReadIntervalMs;
+    }
 };
 
 }  // namespace
@@ -9487,7 +9520,7 @@ void PollLogitechG435(PollContext& ctx) {
     const HidColl& c = *colls[0];
     const ULONGLONG now = GetTickCount64();
     if (st.readAt) {
-        if (now - st.readAt < kReadIntervalMs) {
+        if (now - st.readAt < st.IntervalMs()) {
             ctx.Add(st.last, kVid, kPid);
             return;
         }
@@ -9512,10 +9545,12 @@ void PollLogitechG435(PollContext& ctx) {
         s.millivolts = mv;
         s.percent = Percent(mv);
         s.charging = st.charge.Observe(mv, now);
+        st.failures = 0;
     } else {
         s.connected = false;  // headset off or out of range
+        st.failures++;
     }
-    st.readAt = mv >= 0 ? now : 0;
+    st.readAt = now;
     st.last = s;
     ctx.Add(s, kVid, kPid);
 }
@@ -14247,8 +14282,8 @@ namespace wb_driver_sony_headphones {
 // Sony Bluetooth headphones and earbuds (WH-1000XM3 / XM4 / XM5, WF-1000XM3 / XM4 / XM5, LinkBuds, ...), when
 // enabled in the settings. Windows shows no battery level for many of them, so they are asked over the RFCOMM
 // service of the Sony Headphones Connect app, {96cc203e-5068-46ad-b32d-e316f5e069ba}, or
-// {956c7b26-d49a-4ba8-b03f-b17d393cb6e2} on newer models. Only connected devices with Sony's vendor id on a
-// Bluetooth profile node are tried.
+// {956c7b26-d49a-4ba8-b03f-b17d393cb6e2} on newer models. Only connected devices with Sony's vendor id on an
+// audio profile node are tried, which leaves out PlayStation controllers.
 // Frame: 3E <type> <seq> <payload length, 4 bytes big-endian> <payload> <checksum> 3C
 //   checksum = low 8 bits of the sum of the bytes from <type> to the end of <payload>; inside the frame
 //   3C / 3D / 3E are escaped as 3D followed by (byte & EF)
@@ -14380,7 +14415,12 @@ std::wstring Upper(std::wstring s) {
     return s;
 }
 
-// Connected Bluetooth devices with Sony's vendor id, except the devices to exclude. Profile nodes look like
+// Whether an uppercase instance id is the profile node of an A2DP sink (110B) or a Hands-Free device (111E).
+bool IsAudioProfileNode(const std::wstring& id) {
+    return id.starts_with(L"BTHENUM\\{0000110B-") || id.starts_with(L"BTHENUM\\{0000111E-");
+}
+
+// Connected Bluetooth audio devices with Sony's vendor id, except the devices to exclude. Profile nodes look like
 // BTHENUM\{uuid}_VID&0002054C_PID&0CD3\...&<address>_C00000000 (0001054C on models with a Bluetooth SIG vendor id,
 // such as the WF-C510), the device node like BTHENUM\DEV_<address>\....
 std::vector<Headphones> FindConnected() {
@@ -14393,6 +14433,7 @@ std::vector<Headphones> FindConnected() {
     for (DWORD i = 0; SetupDiEnumDeviceInfo(di, i, &dd); i++) {
         if (!SetupDiGetDeviceInstanceIdW(di, &dd, inst, 512, nullptr)) continue;
         std::wstring id = Upper(inst);
+        if (!IsAudioProfileNode(id)) continue;
         size_t vid = id.find(L"_VID&0002054C_PID&");
         if (vid == std::wstring::npos) vid = id.find(L"_VID&0001054C_PID&");
         size_t tail = id.rfind(L"_C00000000");
@@ -15023,7 +15064,7 @@ struct Slot {
 std::mutex g_mutex;
 Slot g_slots[kCount];
 // Polling thread only. Never destroyed: a std::thread still joinable at exit would terminate the process.
-[[clang::no_destroy]] std::thread g_listeners[kCount];
+[[clang::no_destroy]] std::optional<std::thread> g_listeners[kCount];
 
 void Remember(size_t i, const std::vector<BYTE>& r) {
     if (r.size() < 8 || r[0] != 0xB0) return;
@@ -15078,9 +15119,9 @@ void EnsureListener(size_t i, const HidColl& c) {
         s.path = c.path;
     }
     // A previous listener sees the new generation and ends within its 2 s read.
-    if (g_listeners[i].joinable()) g_listeners[i].join();
+    if (g_listeners[i]) g_listeners[i]->join();
     try {
-        g_listeners[i] = std::thread(Listen, i, generation, c);
+        g_listeners[i].emplace(Listen, i, generation, c);
     } catch (...) {
         std::lock_guard<std::mutex> lock(g_mutex);
         if (g_slots[i].generation == generation) g_slots[i].path.clear();
@@ -15097,8 +15138,11 @@ void StopListener(size_t i, bool forget) {
 
 void StopSonyPulse3d() {
     for (size_t i = 0; i < kCount; i++) StopListener(i, false);
-    for (std::thread& t : g_listeners)
-        if (t.joinable()) t.join();
+    for (auto& t : g_listeners) {
+        if (!t) continue;
+        t->join();
+        t.reset();
+    }
 }
 
 void PollSonyPulse3d(PollContext& ctx) {
