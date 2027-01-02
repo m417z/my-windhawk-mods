@@ -285,7 +285,7 @@ The dedicated host follows the official Windhawk "Mods as tools" example.
 //    Nape Pro, BM25 and M6, and not D068.
 //  * logitech reads the MX Master 4 like other mice, and has no charging curve for the PRO X Wireless.
 //  * logitech_g435_0adf only runs when enabled in the settings. It sets the dongle's remote mode back after a
-//    read, and doesn't read when the headset isn't linked or the mode isn't known. It reads the headset at most
+//    read, and doesn't read when the headset isn't linked or the mode isn't confirmed. It reads the headset at most
 //    every 10 minutes (sooner after a read without an answer) and only while its audio is in use, uses
 //    minchiki/g435-hub's voltage curve and infers charging like logitech_g435_0acb.
 //  * sony_headphones only runs when enabled in the settings. It sends nothing after an unknown init reply, keys
@@ -9382,7 +9382,7 @@ int ParseMillivolts(std::span<const BYTE> reply) {
     return mv >= 2500 && mv <= 4500 ? mv : -1;
 }
 
-// The headset's battery voltage, or -1 when it's off or out of range, or the dongle's mode can't be read.
+// The headset's battery voltage, or -1 when it's off or out of range, or the dongle doesn't confirm its mode.
 int ReadMillivolts(HidDev& d) {
     if (!Send(d, 0x84, { 0x01 }, 50)) return -1;
     struct Session {
@@ -9407,11 +9407,9 @@ int ReadMillivolts(HidDev& d) {
     if (status >= 0 && !(status & 0x08)) return -1;
     int mode = get(kGetMode);
     if (mode < 0) return -1;  // it couldn't be set back
-    if (mode != 1) {
-        Send(d, 0x80, pa(kCatWireless, 2, { kSetMode, 0x01 }), 120);
-        Send(d, 0x80, pa(kCatWireless, 1, { kGetMode }), 120);
-    }
-    int mv = Ask(d, 0x80, pa(kCatOta, 1, { 0x00, 0x31 }), 250, ParseMillivolts);
+    if (mode != 1) Send(d, 0x80, pa(kCatWireless, 2, { kSetMode, 0x01 }), 120);
+    int mv = -1;
+    if (mode == 1 || get(kGetMode) == 1) mv = Ask(d, 0x80, pa(kCatOta, 1, { 0x00, 0x31 }), 250, ParseMillivolts);
     if (mode != 1) Send(d, 0x80, pa(kCatWireless, 2, { kSetMode, (BYTE)mode }), 120);
     return mv;
 }
